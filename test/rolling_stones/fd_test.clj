@@ -1,0 +1,1783 @@
+(ns rolling-stones.fd-test
+  (:require [clojure.set :as set]
+            [clojure.test :refer [deftest is testing]]
+            [rolling-stones.core :as sat :refer [! AND OR NOT IMP IFF XOR IF COND
+                                                 at-most at-least exactly]]
+            [rolling-stones.fd :as fd]))
+
+;; ---------------------------------------------------------------------------
+;; Domains, Validation, Solution Map, Helpers
+;; ---------------------------------------------------------------------------
+
+(deftest domains-and-solution-shape-test
+  (testing "Basic range, sparse domain, negative range, singleton, empty"
+    (let [sol (fd/solve [(fd/in :x 1 5) (fd/in :y 1 5) (fd/= (fd/+ :x :y) 7) :flag])]
+      (is (= 7 (+ (:x sol) (:y sol))))
+      (is (true? (:flag sol)))
+      (is (= #{:flag} (fd/true-bools sol)))
+      (is (= {:x (:x sol) :y (:y sol)} (fd/int-values sol)))
+      (is (map? (meta sol)))
+      (is (contains? (meta sol) :sat-vars)))
+
+    ;; Sparse domain
+    (let [sols (set (fd/solutions [(fd/in :p #{2 3 5 7 11})
+                                   (fd/> :p 3)
+                                   (fd/< :p 10)]))]
+      (is (= #{{:p 5} {:p 7}} sols)))
+
+    ;; Negative domain
+    (let [sols (set (fd/solutions [(fd/in :x -5 -1) (fd/in :y -5 5)
+                                   (fd/= (fd/+ :x :y) 0)
+                                   (fd/<= :y 3)]))]
+      (is (= #{{:x -3 :y 3} {:x -2 :y 2} {:x -1 :y 1}} sols)))
+
+    ;; Intersection of multiple fd/in on same var
+    (let [sols (set (fd/solutions [(fd/in :x 1 10)
+                                   (fd/in :x 5 15)
+                                   (fd/in :x #{3 5 7 9 12})]))]
+      (is (= #{{:x 5} {:x 7} {:x 9}} sols)))
+
+    ;; Disjoint domain intersection -> UNSAT
+    (is (nil? (fd/solve [(fd/in :x 1 3) (fd/in :x 5 8)])))
+    (is (empty? (fd/solutions [(fd/in :x 1 3) (fd/in :x 5 8)])))
+
+    ;; Empty domain -> UNSAT
+    (is (nil? (fd/solve [(fd/in :x 5 2)])))
+    (is (nil? (fd/solve [(fd/in :x #{})])))
+
+    ;; Singleton domain (0 SAT vars) -> exactly 1 solution
+    (is (= [{:x 42}] (vec (fd/solutions [(fd/in :x 42 42)]))))
+
+    ;; Unconstrained 2-value direct var -> 2 solutions
+    (is (= #{{:b 0} {:b 1}} (set (fd/solutions [(fd/in :b 0 1)]))))
+
+    ;; Empty constraint collection -> 1 empty map
+    (is (= {} (fd/solve [])))
+    (is (= [{}] (vec (fd/solutions []))))))
+
+(deftest compile-time-validation-test
+  (testing "Rejects key used as both FD var and Boolean var (§8.1)"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"both an FD integer variable and a Boolean variable"
+                          (fd/solve [(fd/in :x 1 5) :x])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"both an FD integer variable and a Boolean variable"
+                          (fd/solve [(fd/in :x 1 5) (IMP :x (fd/= :x 2))]))))
+
+  (testing "Rejects undeclared FD variable in arithmetic"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 1 5) (fd/= (fd/+ :x :undeclared) 7)])))))
+
+;; ---------------------------------------------------------------------------
+;; Arithmetic, Mixed Direct/Binary Encodings, Reified Relations
+;; ---------------------------------------------------------------------------
+
+(deftest arithmetic-and-binary-encoding-test
+  (testing "Large domains automatically use binary encoding and solve fast"
+    (let [sol (fd/solve [(fd/in :x 0 10000)
+                         (fd/in :y -5000 5000)
+                         (fd/= (fd/+ (fd/* 3 :x) (fd/* 2 :y)) 12345)
+                         (fd/= (fd/- :x :y) 1115)])]
+      ;; 3x + 2y = 12345, x - y = 1115 => 5x = 14575 => x = 2915, y = 1800
+      (is (= {:x 2915 :y 1800} sol))))
+
+  (testing "Mixed direct + binary variables in one linear equation"
+    (let [sol (fd/solve [(fd/in :small 1 10)          ; direct
+                         (fd/in :big 0 1000)          ; binary
+                         (fd/in :forced 1 10 {:encoding :binary})
+                         (fd/= (fd/+ :small :big :forced) 515)
+                         (fd/= :small 7)
+                         (fd/= :forced 8)])]
+      (is (= {:small 7 :big 500 :forced 8} sol))))
+
+  (testing "Sparse domain explicitly forced to binary encoding forbids holes"
+    (let [sols (set (fd/solutions [(fd/in :x #{2 5 9} {:encoding :binary})]))]
+      (is (= #{{:x 2} {:x 5} {:x 9}} sols))))
+
+  (testing "Multi-arity chains, unary minus, scalar-product"
+    (let [sols (set (fd/solutions [(fd/in-all [:a :b :c] 1 4)
+                                   (fd/< :a :b :c)]))]
+      (is (= 4 (count sols)))
+      (is (every? (fn [{:keys [a b c]}] (< a b c)) sols)))
+
+    (let [sol (fd/solve [(fd/in :x -10 10)
+                         (fd/in :y -10 10)
+                         (fd/= (fd/- :x) 4)
+                         (fd/= (fd/scalar-product [2 -3] [:x :y]) 1)])]
+      ;; x = -4, 2*(-4) - 3*y = 1 => -3y = 9 => y = -3
+      (is (= {:x -4 :y -3} sol)))))
+
+(deftest reified-relations-and-hybrid-logic-test
+  (testing "Hybrid Boolean + cardinality + FD arithmetic example (§3.3)"
+    (let [constraints [(fd/in :x 0 10)
+                       (fd/in :y 0 10)
+                       (IMP :use-fast-mode (fd/<= :x 3))
+                       (OR (fd/< (fd/+ :x 2) :y)
+                           (fd/< (fd/+ :y 2) :x))
+                       (at-least 2 [(fd/= :x 0) (fd/= :y 0) :fallback])
+                       (fd/<= (fd/sum [(fd/bool->int :a) (fd/bool->int :b) :x]) 12)]
+          sol (fd/solve constraints)]
+      (is (some? sol))
+      (is (or (not (:use-fast-mode sol)) (<= (:x sol) 3)))
+      (is (or (< (+ (:x sol) 2) (:y sol)) (< (+ (:y sol) 2) (:x sol))))
+      (is (>= (+ (if (= (:x sol) 0) 1 0)
+                 (if (= (:y sol) 0) 1 0)
+                 (if (:fallback sol) 1 0))
+              2))
+      (is (<= (+ (if (:a sol) 1 0) (if (:b sol) 1 0) (:x sol)) 12))))
+
+  (testing "Exhaustive verification of reified relations inside IFF/OR/IMP/NOT"
+    ;; Enumerate (x in 1..4, y in 1..4, flag in bool) with (IFF :flag (fd/< (fd/+ :x 1) :y))
+    (let [sols (fd/solutions [(fd/in :x 1 4)
+                              (fd/in :y 1 4)
+                              (IFF :flag (fd/< (fd/+ :x 1) :y))])
+          expected (into #{}
+                         (for [x (range 1 5) y (range 1 5)]
+                           {:x x :y y :flag (< (+ x 1) y)}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))
+
+    ;; Reified fd/member inside IFF
+    (let [sols (fd/solutions [(fd/in :x 1 6)
+                              (IFF :even (fd/member :x #{2 4 6}))])
+          expected (into #{} (for [x (range 1 7)] {:x x :even (even? x)}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))
+
+    ;; bool->int over complex FD relations
+    (let [sols (fd/solutions [(fd/in-all [:x :y :z] 1 3)
+                              (fd/in :eq2 0 3)
+                              (fd/= :eq2 (fd/sum [(fd/bool->int (fd/= :x 2))
+                                                  (fd/bool->int (fd/= :y 2))
+                                                  (fd/bool->int (fd/= :z 2))]))])
+          expected (into #{}
+                         (for [x [1 2 3] y [1 2 3] z [1 2 3]]
+                           {:x x :y y :z z
+                            :eq2 (count (filter #(= % 2) [x y z]))}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1 Global Constraints
+;; ---------------------------------------------------------------------------
+
+(deftest all-different-test
+  (testing "all-different exact count (permutations of 4 = 24)"
+    (let [sols (fd/solutions [(fd/in-all [:a :b :c :d] 1 4)
+                              (fd/all-different [:a :b :c :d])])]
+      (is (= 24 (count sols)))
+      (is (= 24 (count (set sols))))
+      (is (every? #(= 4 (count (set (vals %)))) sols))))
+
+  (testing "all-different pigeonhole UNSAT and duplicate var UNSAT"
+    (is (nil? (fd/solve [(fd/in-all [:a :b :c :d] 1 3)
+                         (fd/all-different [:a :b :c :d])])))
+    (is (nil? (fd/solve [(fd/in :a 1 5) (fd/all-different [:a :a])]))))
+
+  (testing "all-different with binary large domains"
+    (let [sol (fd/solve [(fd/in-all [:a :b :c] 0 500)
+                         (fd/all-different [:a :b :c])
+                         (fd/= (fd/+ :a :b :c) 600)
+                         (fd/>= :a 199)
+                         (fd/<= :a 201)
+                         (fd/>= :b 199)
+                         (fd/<= :b 201)])]
+      (is (some? sol))
+      (is (= 3 (count (set (vals sol)))))
+      (is (= 600 (apply + (vals sol))))))
+
+  (testing "all-different-except-0 exact enumeration"
+    (let [sols (fd/solutions [(fd/in-all [:a :b :c] 0 2)
+                              (fd/all-different-except-0 [:a :b :c])])
+          expected (into #{}
+                         (for [a [0 1 2] b [0 1 2] c [0 1 2]
+                               :let [nz (remove zero? [a b c])]
+                               :when (= (count nz) (count (set nz)))]
+                           {:a a :b b :c c}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))))
+
+(deftest count-and-gcc-test
+  (testing "fd/count with constant val, FD var val, and reification"
+    (let [sols (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                              (fd/in :n 0 3)
+                              (fd/count [:a :b :c] 2 :n)])
+          expected (into #{}
+                         (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                           {:a a :b b :c c :n (count (filter #(= % 2) [a b c]))}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))
+
+    ;; FD variable as target value
+    (let [sols (fd/solutions [(fd/in-all [:a :b :c] 1 2)
+                              (fd/in :v 1 2)
+                              (fd/count [:a :b :c] :v 2)])
+          expected (into #{}
+                         (for [a [1 2] b [1 2] c [1 2] v [1 2]
+                               :when (= 2 (count (filter #(= % v) [a b c])))]
+                           {:a a :b b :c c :v v}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "fd/cardinality open and closed"
+    ;; 4 vars in 1..4, value 1 appears twice, value 2 appears once
+    (let [open-sols (fd/solutions [(fd/in-all [:a :b :c :d] 1 4)
+                                   (fd/cardinality [:a :b :c :d] {1 2, 2 1})])
+          closed-sols (fd/solutions [(fd/in-all [:a :b :c :d] 1 4)
+                                     (fd/cardinality [:a :b :c :d] {1 2, 2 2} {:closed true})])]
+      ;; Open: choose 2 positions for 1 (6), 1 of remaining 2 for 2 (2), last pos can be 3 or 4 (2) -> 24
+      (is (= 24 (count open-sols)))
+      ;; Closed: choose 2 positions for 1, other 2 must be 2 -> C(4,2) = 6
+      (is (= 6 (count closed-sols)))
+      (is (every? #(every? #{1 2} (vals %)) closed-sols)))))
+
+(deftest element-constraint-test
+  (testing "element over constant array (0-based and 1-based)"
+    (let [arr [10 20 10 30]
+          sols (fd/solutions [(fd/in :i 0 5)
+                              (fd/in :v 0 40)
+                              (fd/element :i arr :v)])
+          expected #{{:i 0 :v 10} {:i 1 :v 20} {:i 2 :v 10} {:i 3 :v 30}}]
+      (is (= 4 (count sols)))
+      (is (= expected (set sols))))
+
+    ;; 1-based indexing
+    (let [arr [10 20 30]
+          sols (fd/solutions [(fd/in :i 0 5)
+                              (fd/in :v 0 40)
+                              (fd/element :i arr :v {:base 1})])
+          expected #{{:i 1 :v 10} {:i 2 :v 20} {:i 3 :v 30}}]
+      (is (= 3 (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "element over FD-variable array"
+    (let [sols (fd/solutions [(fd/in-all [:x0 :x1] 1 2)
+                              (fd/in :idx 0 1)
+                              (fd/in :v 1 2)
+                              (fd/element :idx [:x0 :x1] :v)])
+          expected (into #{}
+                         (for [x0 [1 2] x1 [1 2] idx [0 1]
+                               :let [v (if (zero? idx) x0 x1)]]
+                           {:x0 x0 :x1 x1 :idx idx :v v}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))))
+
+(deftest table-constraints-test
+  (testing "table-in exact enumeration"
+    (let [tuples [[1 2 3] [1 3 2] [2 1 3] [3 3 3]]
+          sols (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                              (fd/table-in [:a :b :c] tuples)
+                              (fd/!= :b 3)])
+          expected #{{:a 1 :b 2 :c 3} {:a 2 :b 1 :c 3}}]
+      (is (= 2 (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "table-notin and negated table-in"
+    (let [forbidden [[1 1] [2 2] [1 2]]
+          sols (fd/solutions [(fd/in-all [:a :b] 1 2)
+                              (fd/table-notin [:a :b] forbidden)])]
+      (is (= [{:a 2 :b 1}] (vec sols))))
+
+    ;; Negated table-in acts as table-notin
+    (let [sols (fd/solutions [(fd/in-all [:a :b] 1 2)
+                              (NOT (fd/table-in [:a :b] [[1 1] [2 2] [1 2]]))])]
+      (is (= [{:a 2 :b 1}] (vec sols))))))
+
+;; ---------------------------------------------------------------------------
+;; Optimization & Classic Puzzles (§4 Examples)
+;; ---------------------------------------------------------------------------
+
+(deftest optimization-test
+  (testing "Minimize and maximize linear FD expressions"
+    (let [sol-max (fd/solve [(fd/in :x 0 10)
+                             (fd/in :y 0 10)
+                             (fd/<= (fd/+ :x :y) 10)
+                             (fd/<= (fd/+ (fd/* 2 :x) :y) 14)]
+                            {:maximize (fd/+ (fd/* 3 :x) (fd/* 2 :y))})]
+      ;; Vertices of x+y<=10, 2x+y<=14, x,y>=0:
+      ;; (0,10)->20, (4,6)->24, (7,0)->21 => optimal (4,6) with obj=24
+      (is (= {:x 4 :y 6} sol-max))
+      (is (= 24 (:objective (meta sol-max))))
+      (is (true? (:optimal? (meta sol-max)))))
+
+    ;; Hybrid button-press optimization (§4 Example 3 style)
+    (let [n 4
+          counter-specs [[10 [0 1]]
+                         [7  [1 2]]
+                         [9  [2 3]]
+                         [6  [0 3]]]
+          sol (fd/solve
+                (concat
+                  [(fd/in-all (for [i (range n)] [:press i]) 0 20)
+                   (fd/in :total 0 80)
+                   (fd/= :total (fd/sum (for [i (range n)] [:press i])))]
+                  (for [[target idxs] counter-specs]
+                    (fd/= (fd/sum (map #(vector :press %) idxs)) target))
+                  [(IMP (fd/> [:press 0] 0) (fd/<= [:press 3] 4))])
+                {:minimize :total})]
+      ;; Wait: p0+p1=10, p1+p2=7, p2+p3=9, p0+p3=6
+      ;; Notice (p0+p1)+(p2+p3) = 19, so total is always 16? Wait: 10+9=19, 7+6=13!
+      ;; Oh! Check: (p0+p1)+(p2+p3) = p0+p1+p2+p3 = 19, while (p1+p2)+(p0+p3) = 13 -> UNSAT!
+      ;; Let's verify UNSAT returns nil, then test a feasible one!
+      (is (nil? sol)))
+
+    ;; Feasible button-press optimization
+    (let [n 4
+          counter-specs [[10 [0 1 2]]
+                         [8  [1 2 3]]
+                         [5  [0 3]]]
+          sol (fd/solve
+                (concat
+                  [(fd/in-all (for [i (range n)] [:press i]) 0 20)
+                   (fd/in :total 0 80)
+                   (fd/= :total (fd/sum (for [i (range n)] [:press i])))]
+                  (for [[target idxs] counter-specs]
+                    (fd/= (fd/sum (map #(vector :press %) idxs)) target))
+                  [(at-most 3 (for [i (range n)] (fd/> [:press i] 0)))])
+                {:minimize :total})]
+      ;; p0+p1+p2=10, p1+p2+p3=8, p0+p3=5 => p0-p3=2 => p0=3.5? No!
+      ;; Wait: (p0+p1+p2)-(p1+p2+p3) = p0-p3 = 2 and p0+p3 = 5 => 2*p0=7 (odd, UNSAT)!
+      ;; Use 6 instead of 5: p0+p3=6, p0-p3=2 => p0=4, p3=2, p1+p2=6 => total = 4+6+2 = 12!
+      (is (nil? sol)))
+
+    (let [n 4
+          counter-specs [[10 [0 1 2]]
+                         [8  [1 2 3]]
+                         [6  [0 3]]]
+          sol (fd/solve
+                (concat
+                  [(fd/in-all (for [i (range n)] [:press i]) 0 20)
+                   (fd/in :total 0 80)
+                   (fd/= :total (fd/sum (for [i (range n)] [:press i])))]
+                  (for [[target idxs] counter-specs]
+                    (fd/= (fd/sum (map #(vector :press %) idxs)) target))
+                  [(at-most 3 (for [i (range n)] (fd/> [:press i] 0)))])
+                {:minimize :total})]
+      (is (some? sol))
+      (is (= 12 (:total sol)))
+      (is (= 12 (:objective (meta sol))))
+      (is (= 4 (get sol [:press 0])))
+      (is (= 2 (get sol [:press 3])))
+      (is (= 6 (+ (get sol [:press 1]) (get sol [:press 2]))))
+      ;; At most 3 nonzero buttons -> one of p1, p2 must be 0
+      (is (<= (count (filter #(pos? (get sol [:press %])) (range n))) 3)))))
+
+(deftest send-more-money-test
+  (testing "SEND + MORE = MONEY has unique solution"
+    (let [letters [:s :e :n :d :m :o :r :y]
+          num (fn [digits]
+                (fd/scalar-product
+                  (reverse (take (count digits) (iterate #(* 10 %) 1)))
+                  digits))
+          sols (vec (fd/solutions
+                      [(fd/in-all letters 0 9)
+                       (fd/!= :s 0)
+                       (fd/!= :m 0)
+                       (fd/all-different letters)
+                       (fd/= (fd/+ (num [:s :e :n :d])
+                                   (num [:m :o :r :e]))
+                             (num [:m :o :n :e :y]))]))]
+      (is (= 1 (count sols)))
+      (is (= {:s 9 :e 5 :n 6 :d 7 :m 1 :o 0 :r 8 :y 2} (first sols))))))
+
+(deftest sudoku-9x9-test
+  (testing "9x9 Sudoku solves accurately"
+    (let [grid [[5 3 0 0 7 0 0 0 0]
+                [6 0 0 1 9 5 0 0 0]
+                [0 9 8 0 0 0 0 6 0]
+                [8 0 0 0 6 0 0 0 3]
+                [4 0 0 8 0 3 0 0 1]
+                [7 0 0 0 2 0 0 0 6]
+                [0 6 0 0 0 0 2 8 0]
+                [0 0 0 4 1 9 0 0 5]
+                [0 0 0 0 8 0 0 7 9]]
+          cell (fn [r c] [:c r c])
+          sol (fd/solve
+                (concat
+                  [(fd/in-all (for [r (range 9) c (range 9)] (cell r c)) 1 9)]
+                  (for [r (range 9) c (range 9)
+                        :let [v (get-in grid [r c])]
+                        :when (pos? v)]
+                    (fd/= (cell r c) v))
+                  (for [r (range 9)] (fd/all-different (for [c (range 9)] (cell r c))))
+                  (for [c (range 9)] (fd/all-different (for [r (range 9)] (cell r c))))
+                  (for [br (range 0 9 3) bc (range 0 9 3)]
+                    (fd/all-different (for [dr (range 3) dc (range 3)]
+                                        (cell (+ br dr) (+ bc dc)))))))]
+      (is (some? sol))
+      ;; Verify givens
+      (doseq [r (range 9) c (range 9)
+              :let [v (get-in grid [r c])]
+              :when (pos? v)]
+        (is (= v (get sol (cell r c)))))
+      ;; Verify rows, cols, boxes
+      (doseq [r (range 9)]
+        (is (= (set (range 1 10)) (set (for [c (range 9)] (get sol (cell r c)))))))
+      (doseq [c (range 9)]
+        (is (= (set (range 1 10)) (set (for [r (range 9)] (get sol (cell r c)))))))
+      (doseq [br (range 0 9 3) bc (range 0 9 3)]
+        (is (= (set (range 1 10))
+               (set (for [dr (range 3) dc (range 3)] (get sol (cell (+ br dr) (+ bc dc)))))))))))
+
+(deftest eight-queens-all-solutions-test
+  (testing "8-Queens via affine all-different finds all 92 distinct solutions"
+    (let [n 8
+          qs (mapv #(vector :q %) (range n))
+          sols (vec (fd/solutions
+                      [(fd/in-all qs 0 (dec n))
+                       (fd/all-different qs)
+                       (fd/all-different (map-indexed (fn [i q] (fd/+ q i)) qs))
+                       (fd/all-different (map-indexed (fn [i q] (fd/- q i)) qs))]))]
+      (is (= 92 (count sols)))
+      (is (= 92 (count (set sols)))))))
+
+(deftest magic-square-3x3-test
+  (testing "3x3 Magic Square finds all 8 distinct solutions"
+    (let [cells (for [r (range 3) c (range 3)] [:m r c])
+          sols (vec (fd/solutions
+                      (concat
+                        [(fd/in-all cells 1 9)
+                         (fd/all-different cells)]
+                        (for [r (range 3)]
+                          (fd/= (fd/sum (for [c (range 3)] [:m r c])) 15))
+                        (for [c (range 3)]
+                          (fd/= (fd/sum (for [r (range 3)] [:m r c])) 15))
+                        [(fd/= (fd/sum (for [i (range 3)] [:m i i])) 15)
+                         (fd/= (fd/sum (for [i (range 3)] [:m i (- 2 i)])) 15)])))]
+      (is (= 8 (count sols)))
+      (is (= 8 (count (set sols)))))))
+
+(deftest guarded-fd-and-advanced-edge-cases-test
+  (testing "Zero-Tseitin guarded FD inequality inside IMP"
+    ;; :x in 1..4 (order: 3 vars), :y in 1..4 (order: 3 vars), :p bool (1 var) => 7 vars total, 0 aux vars!
+    (let [constraints [(fd/in :x 1 4)
+                       (fd/in :y 1 4)
+                       (IMP :p (fd/<= (fd/+ :x :y) 5))]
+          sol (fd/solve constraints)
+          sols (vec (fd/solutions constraints))
+          expected (into #{}
+                         (for [x (range 1 5) y (range 1 5) p [false true]
+                               :when (or (not p) (<= (+ x y) 5))]
+                           {:x x :y y :p p}))]
+      (is (= 7 (:sat-vars (meta sol))))
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "Reified fd/count inside IFF"
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (IFF :two-ones (fd/count [:a :b :c] 1 2))]))
+          expected (into #{}
+                         (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                           {:a a :b b :c c
+                            :two-ones (= 2 (count (filter #(= % 1) [a b c])))}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "element with compound expressions in idx, coll, and val"
+    (let [sols (vec (fd/solutions [(fd/in :i 0 1)
+                                   (fd/in :a 1 2)
+                                   (fd/in :b 1 2)
+                                   (fd/in :v 0 5)
+                                   (fd/element (fd/+ :i 1) [99 :a (fd/+ :b 1)] (fd/+ :v 1))]))
+          expected (into #{}
+                         (for [i [0 1] a [1 2] b [1 2] v (range 6)
+                               :let [arr [99 a (+ b 1)]]
+                               :when (= (nth arr (+ i 1)) (+ v 1))]
+                           {:i i :a a :b b :v v}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "table-in with compound column expressions and binary-encoded vars"
+    (let [sols (vec (fd/solutions [(fd/in :x 1 4)
+                                   (fd/in :y 1 4)
+                                   (fd/in :z 1 3)
+                                   (fd/table-in [(fd/+ :x :y) :z] [[3 1] [7 2]])]))
+          expected (into #{}
+                         (for [x (range 1 5) y (range 1 5) z [1 2 3]
+                               :when (contains? #{[3 1] [7 2]} [(+ x y) z])]
+                           {:x x :y y :z z}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))
+
+    ;; table-in & table-notin with binary-encoded variables
+    (let [sols (vec (fd/solutions [(fd/in :x 0 200 {:encoding :binary})
+                                   (fd/in :y 0 200 {:encoding :binary})
+                                   (fd/table-in [:x :y] [[10 150] [100 50] [180 180]])
+                                   (fd/table-notin [:x :y] [[100 50]])]))]
+      (is (= #{{:x 10 :y 150} {:x 180 :y 180}} (set sols)))))
+
+  (testing "Negative-domain binary optimization returns negative objective"
+    (let [sol (fd/solve [(fd/in :x -1000 1000)
+                         (fd/in :y -1000 1000)
+                         (fd/>= (fd/+ :x :y) -500)
+                         (fd/>= :x -300)
+                         (fd/>= :y -300)]
+                        {:minimize (fd/+ (fd/* 2 :x) :y)})]
+      ;; To minimize 2x + y subject to x >= -300, y >= -300, x + y >= -500:
+      ;; x = -300, y = -200 => 2(-300) + (-200) = -800
+      (is (= {:x -300 :y -200} sol))
+      (is (= -800 (:objective (meta sol))))
+      (is (true? (:optimal? (meta sol))))))
+
+  (testing "Hard 9x9 Sudoku (Arto Inkala) solves cleanly"
+    (let [grid [[8 0 0 0 0 0 0 0 0]
+                [0 0 3 6 0 0 0 0 0]
+                [0 7 0 0 9 0 2 0 0]
+                [0 5 0 0 0 7 0 0 0]
+                [0 0 0 0 4 5 7 0 0]
+                [0 0 0 1 0 0 0 3 0]
+                [0 0 1 0 0 0 0 6 8]
+                [0 0 8 5 0 0 0 1 0]
+                [0 9 0 0 0 0 4 0 0]]
+          cell (fn [r c] [:c r c])
+          sol (fd/solve
+                (concat
+                  [(fd/in-all (for [r (range 9) c (range 9)] (cell r c)) 1 9)]
+                  (for [r (range 9) c (range 9)
+                        :let [v (get-in grid [r c])]
+                        :when (pos? v)]
+                    (fd/= (cell r c) v))
+                  (for [r (range 9)] (fd/all-different (for [c (range 9)] (cell r c))))
+                  (for [c (range 9)] (fd/all-different (for [r (range 9)] (cell r c))))
+                  (for [br (range 0 9 3) bc (range 0 9 3)]
+                    (fd/all-different (for [dr (range 3) dc (range 3)]
+                                        (cell (+ br dr) (+ bc dc)))))))]
+      (is (some? sol))
+      (doseq [r (range 9)]
+        (is (= (set (range 1 10)) (set (for [c (range 9)] (get sol (cell r c)))))))
+      (doseq [c (range 9)]
+        (is (= (set (range 1 10)) (set (for [r (range 9)] (get sol (cell r c))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Order Encoding, min/max/abs, Ordering/Lex, Scheduling & Diffn
+;; ---------------------------------------------------------------------------
+
+(deftest order-encoding-and-channeling-test
+  (testing "Explicit :order encoding on contiguous and sparse domains"
+    ;; Sparse order-encoded variable
+    (let [sols (vec (fd/solutions [(fd/in :x #{2 5 9 14} {:encoding :order})
+                                   (fd/in :y #{3 6 10 15} {:encoding :order})
+                                   (fd/< :x :y)
+                                   (fd/<= (fd/+ :x :y) 20)]))
+          expected (into #{}
+                         (for [x [2 5 9 14] y [3 6 10 15]
+                               :when (and (< x y) (<= (+ x y) 20))]
+                           {:x x :y y}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "Pure order-encoded inequality model auto-dispatches to :sat with 0 PB constraints"
+    (let [sol (fd/solve [(fd/in-all [:a :b :c :d] 1 20)
+                         (fd/< :a :b :c :d)
+                         (fd/<= (fd/+ :a 5) :c)])]
+      (is (some? sol))
+      (is (< (:a sol) (:b sol) (:c sol) (:d sol)))
+      (is (<= (+ (:a sol) 5) (:c sol)))
+      (is (= :sat (:solver (meta sol))))
+      (is (= 0 (:pb-constraints (meta sol))))))
+
+  (testing "Automatic direct <-> order channeling when a variable uses both"
+    ;; all-different (direct) + < (order) + sparse domain
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] #{1 3 5 7})
+                                   (fd/all-different [:a :b :c])
+                                   (fd/< :a :b)
+                                   (fd/<= (fd/+ :a 2) :c)]))
+          expected (into #{}
+                         (for [a [1 3 5 7] b [1 3 5 7] c [1 3 5 7]
+                               :when (and (= 3 (count (set [a b c])))
+                                          (< a b)
+                                          (<= (+ a 2) c))]
+                           {:a a :b b :c c}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "Direct <-> order channeling on 2-value domains"
+    (let [sols (vec (fd/solutions [(fd/in :a 0 1)
+                                   (fd/in :b 0 1)
+                                   (fd/all-different [:a :b])
+                                   (fd/< :a :b)]))]
+      (is (= [{:a 0 :b 1}] sols)))))
+
+(deftest min-max-abs-test
+  (testing "min-of and max-of exhaustive verification & :sat dispatch"
+    (let [sols-min (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                       (fd/in :m 1 3)
+                                       (fd/= :m (fd/min-of [:a :b :c]))]))
+          exp-min (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                              {:a a :b b :c c :m (min a b c)}))]
+      (is (= (count exp-min) (count sols-min)))
+      (is (= exp-min (set sols-min)))
+      (is (= :sat (:solver (meta (first sols-min))))))
+
+    (let [sols-max (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                       (fd/in :M 1 3)
+                                       (fd/= :M (fd/max-of :a :b :c))]))
+          exp-max (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                              {:a a :b b :c c :M (max a b c)}))]
+      (is (= (count exp-max) (count sols-max)))
+      (is (= exp-max (set sols-max)))
+      (is (= :sat (:solver (meta (first sols-max)))))))
+
+  (testing "abs exhaustive verification, Manhattan ball, reification, and optimization"
+    (let [sols (vec (fd/solutions [(fd/in :x -3 3)
+                                   (fd/in :d 0 3)
+                                   (fd/= :d (fd/abs :x))]))
+          expected (into #{} (for [x (range -3 4)] {:x x :d (Math/abs (int x))}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Manhattan ball |x - 3| + |y - 2| <= 2 has 13 lattice points
+    (let [sols (vec (fd/solutions [(fd/in :x 0 6)
+                                   (fd/in :y 0 6)
+                                   (fd/<= (fd/+ (fd/abs (fd/- :x 3))
+                                                (fd/abs (fd/- :y 2)))
+                                          2)]))
+          expected (into #{} (for [x (range 7) y (range 7)
+                                   :when (<= (+ (Math/abs (- x 3)) (Math/abs (- y 2))) 2)]
+                               {:x x :y y}))]
+      (is (= 13 (count sols)))
+      (is (= expected (set sols))))
+
+    ;; Reified abs inside IMP
+    (let [sols (vec (fd/solutions [(fd/in :x 1 3)
+                                   (fd/in :y 1 3)
+                                   (IMP :close (fd/<= (fd/abs (fd/- :x :y)) 1))]))
+          expected (into #{} (for [x [1 2 3] y [1 2 3] close [false true]
+                                   :when (or (not close) (<= (Math/abs (- x y)) 1))]
+                               {:x x :y y :close close}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols))))
+
+    ;; Direct optimization of an abs / max-of objective expression
+    (let [sol (fd/solve [(fd/in :x -10 10)
+                         (fd/in :y -10 10)
+                         (fd/= (fd/+ :x :y) 7)]
+                        {:minimize (fd/max-of (fd/abs :x) (fd/abs :y))})]
+      ;; x + y = 7 => min max(|x|, |y|) is 4 (at (3,4) or (4,3))
+      (is (= 4 (:objective (meta sol))))
+      (is (= 4 (max (Math/abs (int (:x sol))) (Math/abs (int (:y sol))))))))
+
+  (testing "Binary-encoded large-domain min-of, max-of, and abs"
+    (let [sol (fd/solve [(fd/in :x -500 500)
+                         (fd/in :y -500 500)
+                         (fd/= :x -320)
+                         (fd/= (fd/abs :x) (fd/max-of [:x :y]))])]
+      ;; |x| = 320, max(-320, y) = 320 => y = 320
+      (is (= {:x -320 :y 320} sol)))))
+
+(deftest ordering-and-lex-test
+  (testing "increasing, increasing-strict, decreasing, decreasing-strict"
+    ;; 3 vars in 1..4:
+    ;; non-decreasing: C(4+3-1, 3) = C(6,3) = 20
+    ;; strictly increasing: C(4, 3) = 4
+    (is (= 20 (count (fd/solutions [(fd/in-all [:a :b :c] 1 4) (fd/increasing [:a :b :c])]))))
+    (is (= 4  (count (fd/solutions [(fd/in-all [:a :b :c] 1 4) (fd/increasing-strict [:a :b :c])]))))
+    (is (= 20 (count (fd/solutions [(fd/in-all [:a :b :c] 1 4) (fd/decreasing [:a :b :c])]))))
+    (is (= 4  (count (fd/solutions [(fd/in-all [:a :b :c] 1 4) (fd/decreasing-strict [:a :b :c])]))))
+    (is (= :sat (:solver (meta (fd/solve [(fd/in-all [:a :b :c] 1 4) (fd/increasing [:a :b :c])]))))))
+
+  (testing "lex<=, lex<, and their negations verified exhaustively"
+    (let [xs [:x0 :x1 :x2]
+          ys [:y0 :y1 :y2]
+          all-pairs (for [x0 [1 2] x1 [1 2] x2 [1 2]
+                          y0 [1 2] y1 [1 2] y2 [1 2]]
+                      [[x0 x1 x2] [y0 y1 y2]])
+          to-map (fn [[x0 x1 x2] [y0 y1 y2]]
+                   {:x0 x0 :x1 x1 :x2 x2 :y0 y0 :y1 y1 :y2 y2})
+          sols-le (vec (fd/solutions [(fd/in-all (concat xs ys) 1 2)
+                                      (fd/lex<= xs ys)]))
+          exp-le (into #{} (for [[xv yv] all-pairs :when (<= (compare xv yv) 0)]
+                             (to-map xv yv)))
+          sols-lt (vec (fd/solutions [(fd/in-all (concat xs ys) 1 2)
+                                      (fd/lex< xs ys)]))
+          exp-lt (into #{} (for [[xv yv] all-pairs :when (< (compare xv yv) 0)]
+                             (to-map xv yv)))
+          sols-not-le (vec (fd/solutions [(fd/in-all (concat xs ys) 1 2)
+                                          (NOT (fd/lex<= xs ys))]))
+          exp-not-le (into #{} (for [[xv yv] all-pairs :when (> (compare xv yv) 0)]
+                                 (to-map xv yv)))]
+      (is (= (count exp-le) (count sols-le)))
+      (is (= exp-le (set sols-le)))
+      (is (= :sat (:solver (meta (first sols-le)))))
+      (is (= (count exp-lt) (count sols-lt)))
+      (is (= exp-lt (set sols-lt)))
+      (is (= (count exp-not-le) (count sols-not-le)))
+      (is (= exp-not-le (set sols-not-le))))))
+
+(deftest disjunctive-test
+  (testing "disjunctive exhaustive verification & :sat dispatch"
+    (let [durs [2 3 2]
+          sols (vec (fd/solutions [(fd/in :s0 0 5)
+                                   (fd/in :s1 0 4)
+                                   (fd/in :s2 0 5)
+                                   (fd/disjunctive [:s0 :s1 :s2] durs)]))
+          non-overlap? (fn [sa da sb db] (or (<= (+ sa da) sb) (<= (+ sb db) sa)))
+          expected (into #{}
+                         (for [s0 (range 6) s1 (range 5) s2 (range 6)
+                               :when (and (non-overlap? s0 2 s1 3)
+                                          (non-overlap? s0 2 s2 2)
+                                          (non-overlap? s1 3 s2 2))]
+                           {:s0 s0 :s1 s1 :s2 s2}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "disjunctive with zero-duration & variable-duration tasks and makespan minimization"
+    (let [starts [:s0 :s1 :s2 :s3]
+          durs [3 4 0 2]
+          sol (fd/solve [(fd/in-all starts 0 15)
+                         (fd/in :makespan 0 20)
+                         (fd/disjunctive starts durs)
+                         (fd/<= (fd/max-of (map fd/+ starts durs)) :makespan)]
+                        {:minimize :makespan})]
+      ;; Sum of positive durations = 3 + 4 + 2 = 9
+      (is (= 9 (:makespan sol)))
+      (is (= 9 (:objective (meta sol)))))
+
+    ;; Variable durations (including 0)
+    (let [sols (vec (fd/solutions [(fd/in :s0 0 2)
+                                   (fd/in :s1 0 2)
+                                   (fd/in :d0 0 2)
+                                   (fd/disjunctive [:s0 :s1] [:d0 2])]))
+          expected (into #{}
+                         (for [s0 [0 1 2] s1 [0 1 2] d0 [0 1 2]
+                               :when (or (zero? d0) (<= (+ s0 d0) s1) (<= (+ s1 2) s0))]
+                           {:s0 s0 :s1 s1 :d0 d0}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "disjunctive on large binary-encoded domains"
+    (let [sol (fd/solve [(fd/in-all [:s0 :s1 :s2] 0 1000)
+                         (fd/in :ms 0 1500)
+                         (fd/disjunctive [:s0 :s1 :s2] [100 200 150])
+                         (fd/<= (fd/max-of [(fd/+ :s0 100) (fd/+ :s1 200) (fd/+ :s2 150)]) :ms)]
+                        {:minimize :ms})]
+      (is (= 450 (:ms sol))))))
+
+(deftest diffn-test
+  (testing "diffn exhaustive verification (both 4-arg and rects form) & :sat dispatch"
+    (let [sols (vec (fd/solutions [(fd/in :x0 0 2) (fd/in :y0 0 2)
+                                   (fd/in :x1 0 2) (fd/in :y1 0 2)
+                                   (fd/diffn [:x0 :x1] [:y0 :y1] [2 2] [1 2])]))
+          expected (into #{}
+                         (for [x0 [0 1 2] y0 [0 1 2] x1 [0 1 2] y1 [0 1 2]
+                               :when (or (<= (+ x0 2) x1) (<= (+ x1 2) x0)
+                                         (<= (+ y0 1) y1) (<= (+ y1 2) y0))]
+                           {:x0 x0 :y0 y0 :x1 x1 :y1 y1}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "2D square packing into 5x6 bounding box using 1-arg rects form"
+    (let [sizes [3 3 2 2 1]
+          n (count sizes)
+          xs (mapv #(vector :x %) (range n))
+          ys (mapv #(vector :y %) (range n))
+          sol (fd/solve
+                (concat
+                  (for [i (range n)]
+                    (fd/in (xs i) 0 (- 6 (sizes i))))
+                  (for [i (range n)]
+                    (fd/in (ys i) 0 (- 5 (sizes i))))
+                  [(fd/diffn (for [i (range n)] [(xs i) (ys i) (sizes i) (sizes i)]))]))]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      ;; Verify pairwise non-overlap
+      (doseq [i (range n) j (range (inc i) n)]
+        (let [xi (get sol (xs i)) yi (get sol (ys i)) si (sizes i)
+              xj (get sol (xs j)) yj (get sol (ys j)) sj (sizes j)]
+          (is (or (<= (+ xi si) xj) (<= (+ xj sj) xi)
+                  (<= (+ yi si) yj) (<= (+ yj sj) yi)))))))
+
+  (testing "Impossible packing returns nil"
+    ;; Two 3x3 squares cannot fit inside a 5x5 box (3+3 > 5 in both dimensions)
+    (is (nil? (fd/solve [(fd/in-all [:x0 :x1 :y0 :y1] 0 2)
+                         (fd/diffn [:x0 :x1] [:y0 :y1] [3 3] [3 3])])))))
+
+(deftest cumulative-test
+  (testing "cumulative exhaustive verification against time-by-time load check"
+    (let [durs [2 2 1]
+          ress [2 2 1]
+          cap 3
+          sols (vec (fd/solutions [(fd/in :s0 0 3)
+                                   (fd/in :s1 0 3)
+                                   (fd/in :s2 0 4)
+                                   (fd/cumulative [:s0 :s1 :s2] durs ress cap)]))
+          valid? (fn [s0 s1 s2]
+                   (every? (fn [t]
+                             (<= (+ (if (<= s0 t (+ s0 1)) 2 0)
+                                    (if (<= s1 t (+ s1 1)) 2 0)
+                                    (if (= s2 t) 1 0))
+                                 cap))
+                           (range 0 6)))
+          expected (into #{} (for [s0 (range 4) s1 (range 4) s2 (range 5)
+                                   :when (valid? s0 s1 s2)]
+                               {:s0 s0 :s1 s1 :s2 s2}))]
+      (is (= (count expected) (count sols)))
+      (is (= expected (set sols)))))
+
+  (testing "RCPSP makespan minimization (§4 Example 4 pattern)"
+    ;; 5 tasks: durations [3 2 4 2 3], resources [2 3 2 2 1], capacity 4
+    ;; Total work = 6 + 6 + 8 + 4 + 3 = 27 => lower bound ceil(27/4) = 7
+    (let [starts [:s0 :s1 :s2 :s3 :s4]
+          durs   [3 2 4 2 3]
+          ress   [2 3 2 2 1]
+          cap    4
+          sol (fd/solve [(fd/in-all starts 0 12)
+                         (fd/in :makespan 0 15)
+                         (fd/cumulative starts durs ress cap)
+                         (fd/<= (fd/max-of (map fd/+ starts durs)) :makespan)]
+                        {:minimize :makespan})]
+      (is (some? sol))
+      (is (= 7 (:makespan sol)))
+      (is (= 7 (:objective (meta sol))))
+      ;; Verify capacity at every time instant
+      (doseq [t (range 0 (:makespan sol))]
+        (let [load (reduce + (for [i (range 5)
+                                   :let [si (get sol (starts i))]
+                                   :when (and (<= si t) (< t (+ si (durs i))))]
+                               (ress i)))]
+          (is (<= load cap))))))
+
+  (testing "cumulative with FD variable capacity & FD variable resources"
+    ;; 3 unit-duration tasks forced to run at t=0, resources [2 3 1], minimize capacity -> 6
+    (let [sol (fd/solve [(fd/in-all [:s0 :s1 :s2] 0 0)
+                         (fd/in :r0 2 4)
+                         (fd/in :cap 1 10)
+                         (fd/cumulative [:s0 :s1 :s2] [1 1 1] [:r0 3 1] :cap)]
+                        {:minimize :cap})]
+      (is (= 6 (:cap sol)))
+      (is (= 2 (:r0 sol)))))
+
+  (testing "cumulative event-point fallback for huge time horizons (> 1000)"
+    ;; 3 tasks of duration 1000, resource 2 each, capacity 3 => no two can overlap => min makespan = 3000
+    (let [starts [:s0 :s1 :s2]
+          durs [1000 1000 1000]
+          ress [2 2 2]
+          sol (fd/solve [(fd/in-all starts 0 3000)
+                         (fd/in :ms 0 4000)
+                         (fd/cumulative starts durs ress 3)
+                         (fd/<= (fd/max-of (map fd/+ starts durs)) :ms)]
+                        {:minimize :ms})]
+      (is (some? sol))
+      (is (= 3000 (:ms sol)))
+      (is (= 3000 (:objective (meta sol)))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Nonlinear Arithmetic Tests (fd/*, fd/quot, fd/rem, fd/mod, fd/pow)
+;; ---------------------------------------------------------------------------
+
+(deftest nonlinear-mul-test
+  (testing "Exhaustive small direct multiplication & squaring"
+    (let [sols (vec (fd/solutions [(fd/in-all [:x :y] 1 4)
+                                   (fd/in :z 1 16)
+                                   (fd/= :z (fd/* :x :y))]))
+          exp (into #{} (for [x (range 1 5) y (range 1 5)]
+                          {:x x :y y :z (* x y)}))]
+      (is (= 16 (count sols)))
+      (is (= exp (set sols))))
+
+    (let [sols (vec (fd/solutions [(fd/in :x -5 5)
+                                   (fd/in :z 0 25)
+                                   (fd/= :z (fd/* :x :x))]))
+          exp (into #{} (for [x (range -5 6)] {:x x :z (* x x)}))]
+      (is (= 11 (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "Mixed small x large operand fast path"
+    ;; 735 = 3 * 5 * 7 * 7; with x in 1..10, y in 1..200:
+    ;; x=5 -> y=147, x=7 -> y=105 (x=3 -> y=245 > 200)
+    (let [sols (vec (fd/solutions [(fd/in :x 1 10)
+                                   (fd/in :y 1 200)
+                                   (fd/= (fd/* :x :y) 735)]))]
+      (is (= #{{:x 5 :y 147} {:x 7 :y 105}} (set sols)))
+      (is (= 2 (count sols)))))
+
+  (testing "Large binary shift-and-add factoring (pure SAT auto-dispatch!)"
+    ;; 391 = 17 * 23 (both > 16, triggers binary multiplier)
+    (let [sol (fd/solve [(fd/in-all [:x :y] 2 50)
+                         (fd/= (fd/* :x :y) 391)])]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= 391 (* (:x sol) (:y sol))))
+      (is (= #{17 23} #{(:x sol) (:y sol)})))
+
+    ;; 10403 = 101 * 103
+    (let [sol (fd/solve [(fd/in-all [:x :y] 2 200)
+                         (fd/= (fd/* :x :y) 10403)
+                         (fd/<= :x :y)])]
+      (is (= {:x 101 :y 103} sol))))
+
+  (testing "Signed and straddling-zero multiplication"
+    ;; Exhaustive small signed
+    (let [sols (vec (fd/solutions [(fd/in-all [:x :y] -3 3)
+                                   (fd/in :z -9 9)
+                                   (fd/= :z (fd/* :x :y))]))
+          exp (into #{} (for [x (range -3 4) y (range -3 4)]
+                          {:x x :y y :z (* x y)}))]
+      (is (= 49 (count sols)))
+      (is (= exp (set sols))))
+
+    ;; Larger signed binary multiplier (domain size > 16 on both sides, straddling 0)
+    ;; -221 = (-13) * 17 or (-17) * 13
+    (let [sols (vec (fd/solutions [(fd/in-all [:x :y] -25 25)
+                                   (fd/= (fd/* :x :y) -221)
+                                   (fd/< :x 0)]))]
+      (is (= #{{:x -13 :y 17} {:x -17 :y 13}} (set sols)))
+      (is (= 2 (count sols)))))
+
+  (testing "Multi-factor product, reified product, and nonlinear optimization"
+    ;; a * b * c = 30 with 1 <= a <= b <= c <= 30
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 30)
+                                   (fd/<= :a :b :c)
+                                   (fd/= (fd/* :a :b :c) 30)]))
+          exp (into #{} (for [a (range 1 31) b (range a 31) c (range b 31)
+                              :when (= (* a b c) 30)]
+                          {:a a :b b :c c}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols))))
+
+    ;; Reified nonlinear equality inside IMP
+    (let [sols (vec (fd/solutions [(fd/in-all [:x :y] 1 4)
+                                   (IFF :eq6 (fd/= (fd/* :x :y) 6))]))
+          exp (into #{} (for [x (range 1 5) y (range 1 5)]
+                          {:x x :y y :eq6 (= (* x y) 6)}))]
+      (is (= 16 (count sols)))
+      (is (= exp (set sols))))
+
+    ;; Maximize x * y subject to x + y = 20 => 10 * 10 = 100
+    (let [sol (fd/solve [(fd/in-all [:x :y] 0 20)
+                         (fd/= (fd/+ :x :y) 20)]
+                        {:maximize (fd/* :x :y)})]
+      (is (= {:x 10 :y 10} sol))
+      (is (= 100 (:objective (meta sol)))))))
+
+(deftest quot-rem-mod-test
+  (testing "fd/quot, fd/rem, fd/mod with constant divisors across all 4 sign quadrants"
+    (doseq [d [-3 3]]
+      (let [sols-q (vec (fd/solutions [(fd/in :x -7 7)
+                                       (fd/in :q -7 7)
+                                       (fd/= :q (fd/quot :x d))]))
+            exp-q (into #{} (for [x (range -7 8)] {:x x :q (quot x d)}))
+            sols-r (vec (fd/solutions [(fd/in :x -7 7)
+                                       (fd/in :r -7 7)
+                                       (fd/= :r (fd/rem :x d))]))
+            exp-r (into #{} (for [x (range -7 8)] {:x x :r (rem x d)}))
+            sols-m (vec (fd/solutions [(fd/in :x -7 7)
+                                       (fd/in :m -7 7)
+                                       (fd/= :m (fd/mod :x d))]))
+            exp-m (into #{} (for [x (range -7 8)] {:x x :m (mod x d)}))]
+        (is (= 15 (count sols-q)))
+        (is (= exp-q (set sols-q)))
+        (is (= 15 (count sols-r)))
+        (is (= exp-r (set sols-r)))
+        (is (= 15 (count sols-m)))
+        (is (= exp-m (set sols-m))))))
+
+  (testing "fd/quot, fd/rem, fd/mod with variable divisors across all 4 sign quadrants & y != 0"
+    (let [xs (range -5 6)
+          ys (remove zero? (range -3 4))
+          sols-q (vec (fd/solutions [(fd/in :x -5 5)
+                                     (fd/in :y -3 3)
+                                     (fd/in :q -5 5)
+                                     (fd/= :q (fd/quot :x :y))]))
+          exp-q (into #{} (for [x xs y ys] {:x x :y y :q (quot x y)}))
+          sols-r (vec (fd/solutions [(fd/in :x -5 5)
+                                     (fd/in :y -3 3)
+                                     (fd/in :r -5 5)
+                                     (fd/= :r (fd/rem :x :y))]))
+          exp-r (into #{} (for [x xs y ys] {:x x :y y :r (rem x y)}))
+          sols-m (vec (fd/solutions [(fd/in :x -5 5)
+                                     (fd/in :y -3 3)
+                                     (fd/in :m -5 5)
+                                     (fd/= :m (fd/mod :x :y))]))
+          exp-m (into #{} (for [x xs y ys] {:x x :y y :m (mod x y)}))]
+      (is (= (count exp-q) (count sols-q)))
+      (is (= exp-q (set sols-q)))
+      (is (= (count exp-r) (count sols-r)))
+      (is (= exp-r (set sols-r)))
+      (is (= (count exp-m) (count sols-m)))
+      (is (= exp-m (set sols-m)))))
+
+  (testing "Division by zero is UNSAT"
+    (is (nil? (fd/solve [(fd/in :x 1 5) (fd/= (fd/quot :x 0) 1)])))
+    (is (nil? (fd/solve [(fd/in :x 1 5) (fd/in :y 0 0) (fd/= (fd/rem :x :y) 0)])))
+    (is (nil? (fd/solve [(fd/in :x 1 5) (fd/in :y 0 0) (fd/= (fd/mod :x :y) 0)])))))
+
+(deftest pow-test
+  (testing "Constant exponent edge cases (0, 1, 2, 3, negative UNSAT)"
+    (is (= {:x 5 :r 1} (fd/solve [(fd/in :x 5 5) (fd/in :r 0 10) (fd/= :r (fd/pow :x 0))])))
+    (is (= {:x 5 :r 5} (fd/solve [(fd/in :x 5 5) (fd/in :r 0 10) (fd/= :r (fd/pow :x 1))])))
+    (is (nil? (fd/solve [(fd/in :x 2 5) (fd/= (fd/pow :x -1) 1)])))
+    ;; Larger domain (> 64) triggers binary exponentiation: 33^3 = 35937
+    (let [sol (fd/solve [(fd/in :x 1 100)
+                         (fd/= (fd/pow :x 3) 35937)])]
+      (is (= {:x 33} sol))))
+
+  (testing "Variable exponent verified exhaustively (both constant base and variable base)"
+    (let [sols-cb (vec (fd/solutions [(fd/in :e -2 5)
+                                      (fd/in :r 0 40)
+                                      (fd/= :r (fd/pow 2 :e))]))
+          exp-cb (into #{} (for [e (range 0 6)] {:e e :r (long (Math/pow 2 e))}))]
+      (is (= 6 (count sols-cb)))
+      (is (= exp-cb (set sols-cb))))
+
+    (let [sols-vb (vec (fd/solutions [(fd/in :b -2 3)
+                                      (fd/in :e -1 3)
+                                      (fd/in :r -10 30)
+                                      (fd/= :r (fd/pow :b :e))]))
+          pow-int (fn [b e] (reduce * 1 (repeat e b)))
+          exp-vb (into #{} (for [b (range -2 4) e (range 0 4)]
+                             {:b b :e e :r (pow-int b e)}))]
+      (is (= (count exp-vb) (count sols-vb)))
+      (is (= exp-vb (set sols-vb)))))
+
+  (testing "Pythagorean triples a^2 + b^2 = c^2 (1 <= a < b < c <= 20)"
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 20)
+                                   (fd/< :a :b :c)
+                                   (fd/= (fd/+ (fd/pow :a 2) (fd/pow :b 2))
+                                         (fd/pow :c 2))]))
+          exp (into #{} (for [a (range 1 21) b (range (inc a) 21) c (range (inc b) 21)
+                              :when (= (+ (* a a) (* b b)) (* c c))]
+                          {:a a :b b :c c}))]
+      (is (= 6 (count sols)))
+      (is (= exp (set sols)))))
+
+  (testing "Hardy-Ramanujan taxicab number: smallest a^3 + b^3 = c^3 + d^3 = 1729"
+    (let [sol (fd/solve [(fd/in-all [:a :b :c :d] 1 15)
+                         (fd/in :n 1 7000)
+                         (fd/< :a :c :d :b)
+                         (fd/= :n (fd/+ (fd/pow :a 3) (fd/pow :b 3)))
+                         (fd/= :n (fd/+ (fd/pow :c 3) (fd/pow :d 3)))]
+                        {:minimize :n})]
+      (is (some? sol))
+      (is (= 1729 (:n sol)))
+      (is (= {:a 1 :b 12 :c 9 :d 10 :n 1729} sol)))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: Graph & Automata Global Constraints Tests
+;; ---------------------------------------------------------------------------
+
+(defn- brute-undirected-connected? [nodes edges]
+  (let [ns (set nodes)]
+    (if (<= (count ns) 1)
+      true
+      (let [adj (reduce (fn [m [u v]]
+                          (-> m (update u (fnil conj #{}) v) (update v (fnil conj #{}) u)))
+                        {}
+                        edges)
+            start (first ns)]
+        (loop [q [start] visited #{start}]
+          (if (empty? q)
+            (= (count visited) (count ns))
+            (let [u (first q)
+                  nxt (remove visited (get adj u))]
+              (recur (into (subvec q 1) nxt) (into visited nxt)))))))))
+
+(defn- brute-strongly-connected? [nodes edges]
+  (let [ns (set nodes)]
+    (if (<= (count ns) 1)
+      true
+      (let [fwd (reduce (fn [m [u v]] (update m u (fnil conj #{}) v)) {} edges)
+            bwd (reduce (fn [m [u v]] (update m v (fnil conj #{}) u)) {} edges)
+            reach-all? (fn [adj]
+                         (let [start (first ns)]
+                           (loop [q [start] vis #{start}]
+                             (if (empty? q)
+                               (= (count vis) (count ns))
+                               (let [u (first q)
+                                     nxt (remove vis (get adj u))]
+                                 (recur (into (subvec q 1) nxt) (into vis nxt)))))))]
+        (and (reach-all? fwd) (reach-all? bwd))))))
+
+(defn- brute-directed-acyclic? [nodes edges]
+  (let [indeg0 (into {} (map (fn [n] [n 0]) nodes))
+        indeg (reduce (fn [m [_ v]] (update m v (fnil inc 0))) indeg0 edges)
+        out (reduce (fn [m [u v]] (update m u (fnil conj []) v)) {} edges)]
+    (loop [q (vec (keep (fn [[n d]] (when (zero? d) n)) indeg))
+           ind indeg
+           visited 0]
+      (if (empty? q)
+        (= visited (count nodes))
+        (let [u (first q)
+              [q2 ind2] (reduce (fn [[qq idm] v]
+                                  (let [d (dec (get idm v))]
+                                    [(if (zero? d) (conj qq v) qq) (assoc idm v d)]))
+                                [(subvec q 1) ind]
+                                (get out u))]
+          (recur q2 ind2 (inc visited)))))))
+
+(defn- brute-undirected-acyclic? [nodes edges]
+  ;; Forest iff no edge connects two already-connected vertices (union-find)
+  (let [find-root (fn [p x]
+                    (loop [cur x]
+                      (let [par (get p cur cur)]
+                        (if (= par cur) cur (recur par)))))]
+    (loop [es (seq edges) parent {}]
+      (if-let [[u v] (first es)]
+        (let [ru (find-root parent u)
+              rv (find-root parent v)]
+          (if (= ru rv)
+            false
+            (recur (next es) (assoc parent ru rv))))
+        true))))
+
+(deftest graph-inits-and-helpers-test
+  (testing "Ubergraph-style inits, inspection helpers, and subgraph / subgraph-inits extraction"
+    ;; Bidirectional undirected adjacency map deduplicates and exposes chosen edge vars
+    (let [t (fd/tree {:a [:b :c], :b [:a :c], :c [:a :b]} {:spanning true})]
+      (is (= #{:a :b :c} (fd/node-vars t)))
+      (is (= 3 (count (fd/edge-vars t))))
+      (is (= {:nodes (fd/node-vars t) :edges (fd/edge-vars t)} (fd/graph-vars t))))
+
+    ;; Set-valued undirected edge vars via :edge-var-fn
+    (let [t (fd/tree {:a [:b :c], :b [:a :c], :c [:a :b]}
+                     {:spanning true :edge-var-fn (fn [[u v]] #{u v})})]
+      (is (= #{#{:a :b} #{:a :c} #{:b :c}} (fd/edge-vars t)))
+      (let [sols (vec (fd/solutions [t]))]
+        (is (= 3 (count sols)))
+        ;; 1-arg subgraph & subgraph-inits work directly on sol
+        (doseq [s sols]
+          (let [sg (fd/subgraph s)
+                inits (fd/subgraph-inits s)]
+            (is (= #{:a :b :c} (:nodes sg)))
+            (is (= 2 (count (:edges sg))))
+            (is (= 2 (count inits)))))))
+
+    ;; Ubergraph-style map edges (with :mirror? true skipped automatically when undirected)
+    (let [uber-edges [{:id 1 :src :a :dest :b :weight 4 :mirror? false}
+                      {:id 1 :src :b :dest :a :weight 4 :mirror? true}
+                      {:id 2 :src :b :dest :c :weight 2 :mirror? false}
+                      {:id 2 :src :c :dest :b :weight 2 :mirror? true}
+                      {:id 3 :src :a :dest :c :weight 7 :mirror? false}
+                      {:id 3 :src :c :dest :a :weight 7 :mirror? true}]
+          t (fd/tree uber-edges {:spanning true})
+          sol (fd/solve [t] {:minimize (fd/+ (fd/* 4 [:a :b]) (fd/* 2 [:b :c]) (fd/* 7 [:a :c]))})]
+      ;; Simple mode (:multigraph false) drops map-edge fields for clean [u v] var keys
+      (is (= #{[:a :b] [:b :c] [:a :c]} (fd/edge-vars t)))
+      (is (= 6 (:objective (meta sol))))
+      ;; subgraph preserves original map-edge objects, while subgraph-inits emits Ubergraph vectors
+      (let [sg (fd/subgraph sol)
+            inits (fd/subgraph-inits sol)]
+        (is (= #{:a :b :c} (:nodes sg)))
+        (is (= #{1 2} (set (map :id (:edges sg)))))
+        (is (= [[:a :b {:id 1 :weight 4}] [:b :c {:id 2 :weight 2}]] inits))))
+
+    ;; Isolated vector node [0 0] tagged ^:node in subgraph-inits
+    (let [g [[^:node [0 0]] [[0 0] [0 1]]]
+          sol (fd/solve [(fd/tree [^{:node true} [0 0] [[0 0] [0 1]]])
+                         [0 0]
+                         (! [0 1])])]
+      (is (= {:nodes #{[0 0]} :edges []} (fd/subgraph sol)))
+      (let [inits (fd/subgraph-inits sol)]
+        (is (= [[0 0]] inits))
+        (is (true? (:node (meta (first inits)))))))
+
+    ;; Multiple graph constraints in one solve (edge-disjoint spanning trees) + indirection mapping back
+    (let [k4 [[:a :b] [:a :c] [:a :d] [:b :c] [:b :d] [:c :d]]
+          t1 (fd/tree k4 {:spanning true
+                          :node-var-fn #(vector :t1 %)
+                          :edge-var-fn (fn [[u v]] [:t1 u v])})
+          t2 (fd/tree k4 {:spanning true
+                          :node-var-fn #(vector :t2 %)
+                          :edge-var-fn (fn [[u v]] [:t2 u v])})
+          sol (fd/solve (into [t1 t2]
+                              (for [[u v] k4]
+                                (at-most 1 [[:t1 u v] [:t2 u v]]))))]
+      (is (some? sol))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"2 graph constraints" (fd/subgraph sol)))
+      (let [[sg1 sg2] (fd/subgraphs sol)]
+        (is (= sg1 (fd/subgraph t1 sol)))
+        (is (= sg2 (fd/subgraph t2 sol)))
+        (is (= #{:a :b :c :d} (:nodes sg1) (:nodes sg2)))
+        (is (= 3 (count (:edges sg1))))
+        (is (= 3 (count (:edges sg2))))
+        ;; Edges are mapped back to original [:u :v] descriptors and are disjoint!
+        (is (empty? (clojure.set/intersection (set (:edges sg1)) (set (:edges sg2))))))))
+
+  (testing "Validation errors on bad graph inputs"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown node in :spanning"
+                          (fd/tree [[:a :b]] {:spanning [:a :z]})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown path source"
+                          (fd/path [[:a :b]] :z :b)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown path destination"
+                          (fd/path [[:a :b]] :a :z)))
+    (is (nil? (fd/subgraph nil)))
+    (is (nil? (fd/subgraph-inits nil)))))
+
+(deftest graph-connected-acyclic-tree-test
+  (testing "fd/connected undirected & strongly connected (:directed true) verified exhaustively"
+    ;; 4-node diamond with diagonal: 5 undirected edges
+    (let [nodes [:a :b :c :d]
+          edges [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c]]
+          sols (vec (fd/solutions [(fd/connected edges)]))
+          exp (into #{}
+                    (for [nmask (range 16)
+                          emask (range 32)
+                          :let [ns (set (keep-indexed (fn [i n] (when (bit-test nmask i) n)) nodes))
+                                es (vec (keep-indexed (fn [i e] (when (bit-test emask i) e)) edges))]
+                          :when (and (every? (fn [[u v]] (and (contains? ns u) (contains? ns v))) es)
+                                     (brute-undirected-connected? ns es))]
+                      {:nodes ns :edges es}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set (map fd/subgraph sols))))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; 3-node directed graph with 5 arcs -> strongly connected exhaustive check
+    (let [nodes [:a :b :c]
+          edges [[:a :b] [:b :c] [:c :a] [:b :a] [:c :b]]
+          sols (vec (fd/solutions [(fd/connected edges {:directed true})]))
+          exp (into #{}
+                    (for [nmask (range 8)
+                          emask (range 32)
+                          :let [ns (set (keep-indexed (fn [i n] (when (bit-test nmask i) n)) nodes))
+                                es (vec (keep-indexed (fn [i e] (when (bit-test emask i) e)) edges))]
+                          :when (and (every? (fn [[u v]] (and (contains? ns u) (contains? ns v))) es)
+                                     (brute-strongly-connected? ns es))]
+                      {:nodes ns :edges es}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set (map fd/subgraph sols))))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "fd/acyclic undirected (forest) and directed (DAG) verified exhaustively"
+    (let [nodes [:a :b :c :d]
+          edges [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c]]
+          sols-f (vec (fd/solutions [(fd/acyclic edges {:spanning true})]))
+          exp-f (into #{}
+                      (for [emask (range 32)
+                            :let [es (vec (keep-indexed (fn [i e] (when (bit-test emask i) e)) edges))]
+                            :when (brute-undirected-acyclic? nodes es)]
+                        es))]
+      (is (= (count exp-f) (count sols-f)))
+      (is (= exp-f (set (map #(:edges (fd/subgraph %)) sols-f))))
+      (is (= :sat (:solver (meta (first sols-f))))))
+
+    ;; Directed acyclic (DAG) on 3-node complete digraph (6 arcs)
+    (let [nodes [:a :b :c]
+          edges [[:a :b] [:b :a] [:b :c] [:c :b] [:a :c] [:c :a]]
+          sols-d (vec (fd/solutions [(fd/acyclic edges {:directed true :spanning true})]))
+          exp-d (into #{}
+                      (for [emask (range 64)
+                            :let [es (vec (keep-indexed (fn [i e] (when (bit-test emask i) e)) edges))]
+                            :when (brute-directed-acyclic? nodes es)]
+                        es))]
+      ;; 3-node labeled DAGs = 25!
+      (is (= 25 (count exp-d)))
+      (is (= 25 (count sols-d)))
+      (is (= exp-d (set (map #(:edges (fd/subgraph %)) sols-d))))
+      (is (= :sat (:solver (meta (first sols-d)))))))
+
+  (testing "fd/tree: Cayley's 16 spanning trees of K4, MST, Steiner tree, arborescence, multigraph"
+    ;; K4 has 4^(4-2) = 16 spanning trees!
+    (let [k4 [[:a :b] [:a :c] [:a :d] [:b :c] [:b :d] [:c :d]]
+          sols (vec (fd/solutions [(fd/tree k4 {:spanning true})]))]
+      (is (= 16 (count sols)))
+      (is (= 16 (count (set (map fd/subgraph sols)))))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Steiner tree with weighted adjacency map: connect :a and :d via cheapest route
+    ;; Direct [:a :d] costs 10; [:a :b] (2) + [:b :c] (2) + [:c :d] (2) costs 6!
+    (let [wg {:a {:b 2, :d 10}, :b {:c 2}, :c {:d 2}}
+          t (fd/tree wg {:spanning #{:a :d}})
+          sol (fd/solve [t]
+                        {:minimize (fd/+ (fd/* 2 [:a :b]) (fd/* 10 [:a :d])
+                                         (fd/* 2 [:b :c]) (fd/* 2 [:c :d]))})]
+      (is (= 6 (:objective (meta sol))))
+      (is (= #{:a :b :c :d} (:nodes (fd/subgraph sol))))
+      (is (= [[:a :b 2] [:b :c 2] [:c :d 2]] (fd/subgraph-inits sol))))
+
+    ;; Directed rooted tree (arborescence) spanning 3 nodes:
+    ;; Each of 3 roots can have 2-edge chain (2 ways) or star (1 way) = 3 * 3 = 9 spanning arborescences!
+    (let [edges [[:a :b] [:b :a] [:b :c] [:c :b] [:a :c] [:c :a]]
+          sols (vec (fd/solutions [(fd/tree edges {:directed true :spanning true})]))]
+      (is (= 9 (count sols)))
+      (is (= 9 (count (set (map fd/subgraph sols)))))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Multigraph MST: parallel roads between :a and :b (cost 8 vs cost 3) + [:b :c] (cost 2)
+    (let [mg [[:a :b {:id :slow :w 8}]
+              [:a :b {:id :fast :w 3}]
+              [:b :c {:id :main :w 2}]]
+          t (fd/tree mg {:multigraph true :spanning true})
+          sol (fd/solve [t]
+                        {:minimize (fd/sum (for [[_ _ {:keys [w]} :as e] (fd/edge-vars t)]
+                                             (fd/* w e)))})]
+      (is (= 5 (:objective (meta sol))))
+      (is (= [[:a :b {:id :fast :w 3}] [:b :c {:id :main :w 2}]]
+             (:edges (fd/subgraph sol)))))))
+
+(deftest graph-path-test
+  (testing "Undirected path, 2D grid vector nodes, multi-destination, and directed Hamiltonian path"
+    ;; 2x2 grid with vector nodes [r c]: two simple paths from [0 0] to [1 1]
+    (let [grid [[[0 0] [0 1]] [[0 0] [1 0]] [[0 1] [1 1]] [[1 0] [1 1]]]
+          sols (vec (fd/solutions [(fd/path grid [0 0] [1 1])]))]
+      (is (= 2 (count sols)))
+      (is (= #{#{[0 0] [0 1] [1 1]} #{[0 0] [1 0] [1 1]}}
+             (set (map #(:nodes (fd/subgraph %)) sols)))))
+
+    ;; Multi-destination shortest path: :s -> #{:t1 :t2}
+    ;; :s -> :a (2) -> :t1 (5) = 7; :s -> :b (3) -> :t2 (1) = 4
+    (let [edges [[:s :a 2] [:a :t1 5] [:s :b 3] [:b :t2 1]]
+          sol (fd/solve [(fd/path edges :s #{:t1 :t2})]
+                        {:minimize (fd/+ (fd/* 2 [:s :a]) (fd/* 5 [:a :t1])
+                                         (fd/* 3 [:s :b]) (fd/* 1 [:b :t2]))})]
+      (is (= 4 (:objective (meta sol))))
+      (is (= #{:s :b :t2} (:nodes (fd/subgraph sol)))))
+
+    ;; src == dest yields unique 0-length path
+    (let [sols (vec (fd/solutions [(fd/path [[:a :b] [:b :c]] :a :a)]))]
+      (is (= 1 (count sols)))
+      (is (= {:nodes #{:a} :edges []} (fd/subgraph (first sols)))))
+
+    ;; Directed Hamiltonian path on 4-node DAG + back-edge
+    (let [edges [[:a :b] [:b :c] [:c :d] [:a :c] [:b :d] [:d :a]]
+          sols (vec (fd/solutions [(fd/path edges :a :d {:directed true :spanning true})]))]
+      (is (= 1 (count sols)))
+      (is (= [[:a :b] [:b :c] [:c :d]] (:edges (fd/subgraph (first sols)))))
+      (is (= :sat (:solver (meta (first sols))))))))
+
+(deftest graph-hcp-test
+  (testing "Undirected HCP: K4 has 3 full cycles; optional cycles; multigraph 2-cycle"
+    (let [k4 [[:a :b] [:a :c] [:a :d] [:b :c] [:b :d] [:c :d]]
+          sols-full (vec (fd/solutions [(fd/hcp k4 {:spanning true})]))]
+      ;; Undirected K4 has (4-1)!/2 = 3 distinct Hamiltonian cycles
+      (is (= 3 (count sols-full)))
+      (is (= 3 (count (set (map fd/subgraph sols-full)))))
+      (is (= :sat (:solver (meta (first sols-full))))))
+
+    ;; Optional undirected HCP on K4: 1 empty + 4 singletons + 4 triangles + 3 4-cycles = 12!
+    (let [k4 [[:a :b] [:a :c] [:a :d] [:b :c] [:b :d] [:c :d]]
+          sols-opt (vec (fd/solutions [(fd/hcp k4)]))]
+      (is (= 12 (count sols-opt)))
+      (is (= 12 (count (set (map fd/subgraph sols-opt))))))
+
+    ;; Multigraph 2-vertex undirected cycle using 2 parallel edges
+    (let [mg [[:a :b :e1] [:a :b :e2]]
+          sol (fd/solve [(fd/hcp mg {:multigraph true :spanning true})])]
+      (is (some? sol))
+      (is (= #{:a :b} (:nodes (fd/subgraph sol))))
+      (is (= 2 (count (:edges (fd/subgraph sol)))))))
+
+  (testing "Directed HCP: complete digraph K4 has 6 full cycles; TSP optimization"
+    (let [nodes [:a :b :c :d]
+          edges (vec (for [u nodes v nodes :when (not= u v)] [u v]))
+          sols (vec (fd/solutions [(fd/hcp edges {:directed true :spanning true})]))]
+      ;; Directed K4 has (4-1)! = 6 Hamiltonian cycles!
+      (is (= 6 (count sols)))
+      (is (= 6 (count (set (map fd/subgraph sols)))))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Directed 2-cycle allowed when optional (not requiring >= 3 vertices)
+    (let [sol (fd/solve [(fd/hcp [[:a :b] [:b :a]] {:directed true :spanning true})])]
+      (is (= {:nodes #{:a :b} :edges [[:a :b] [:b :a]]} (fd/subgraph sol))))
+
+    ;; Asymmetric TSP on 4 cities using directed HCP
+    (let [costs {[:a :b] 1, [:b :c] 1, [:c :d] 1, [:d :a] 1
+                 [:a :c] 10, [:c :b] 10, [:b :d] 10, [:d :b] 10
+                 [:b :a] 10, [:a :d] 10, [:d :c] 10, [:c :a] 10}
+          sol (fd/solve [(fd/hcp (keys costs) {:directed true :spanning true})]
+                        {:minimize (fd/sum (for [[e w] costs] (fd/* w e)))})]
+      (is (= 4 (:objective (meta sol))))
+      (is (= #{[:a :b] [:b :c] [:c :d] [:d :a]}
+             (set (:edges (fd/subgraph sol))))))))
+
+(deftest circuit-and-subcircuit-test
+  (testing "fd/circuit (0-based and 1-based) and TSP with fd/element"
+    ;; 4 nodes => (4-1)! = 6 Hamiltonian circuits
+    (let [sols0 (vec (fd/solutions [(fd/in-all [:s0 :s1 :s2 :s3] 0 3)
+                                    (fd/circuit [:s0 :s1 :s2 :s3])]))
+          sols1 (vec (fd/solutions [(fd/in-all [:s1 :s2 :s3 :s4] 1 4)
+                                    (fd/circuit [:s1 :s2 :s3 :s4] {:base 1})]))]
+      (is (= 6 (count sols0)))
+      (is (= 6 (count (set sols0))))
+      (is (= :sat (:solver (meta (first sols0)))))
+      (is (= 6 (count sols1)))
+      (is (= 6 (count (set sols1)))))
+
+    ;; TSP on 4 cities via circuit + element
+    (let [dist [[0 2 9 10]
+                [1 0 6 4]
+                [15 7 0 8]
+                [6 3 12 0]]
+          succs [:s0 :s1 :s2 :s3]
+          costs [:c0 :c1 :c2 :c3]
+          sol (fd/solve (concat [(fd/in-all succs 0 3)
+                                 (fd/in-all costs 0 20)
+                                 (fd/circuit succs)]
+                                (for [i (range 4)]
+                                  (fd/element (succs i) (dist i) (costs i))))
+                        {:minimize (fd/sum costs)})]
+      ;; Optimal tour: 0 -> 1 (2) -> 3 (4) -> 2? Wait: 0->2(9)->1(7)->3(4)->0(6)=26;
+      ;; 0->1(2)->3(4)->2(12)->0(15)=33; 0->1(2)->2(6)->3(8)->0(6)=22;
+      ;; 0->2(9)->3(8)->1(3)->0(1)=21!
+      (is (= 21 (:objective (meta sol))))
+      (is (= {:s0 2 :s1 0 :s2 3 :s3 1} (select-keys sol succs)))))
+
+  (testing "fd/subcircuit exhaustive count on 4 nodes (1 empty + 6 2-cycles + 8 3-cycles + 6 4-cycles = 21)"
+    (let [sols (vec (fd/solutions [(fd/in-all [:s0 :s1 :s2 :s3] 0 3)
+                                   (fd/subcircuit [:s0 :s1 :s2 :s3])]))]
+      (is (= 21 (count sols)))
+      (is (= 21 (count (set sols))))
+      (is (= :sat (:solver (meta (first sols))))))))
+
+(deftest regular-test
+  (testing "DFA: binary strings of length 5 with no consecutive 1s (Fibonacci F7 = 13)"
+    (let [dfa {:start :q0
+               :accept #{:q0 :q1}
+               :transitions {:q0 {0 :q0, 1 :q1}
+                             :q1 {0 :q0}}}
+          vars [:x0 :x1 :x2 :x3 :x4]
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/regular vars dfa)]))]
+      (is (= 13 (count sols)))
+      (is (= 13 (count (set sols))))
+      (is (= :sat (:solver (meta (first sols)))))
+      (doseq [s sols]
+        (let [bits (mapv s vars)]
+          (is (not-any? #(= [1 1] %) (partition 2 1 bits)))))))
+
+  (testing "DFA: Nonogram row clue [2 1] on length 6"
+    ;; Pattern: 0* 1 1 0+ 1 0*
+    (let [dfa {:start :s0
+               :accept #{:s4}
+               :transitions {:s0 {0 :s0, 1 :s1}
+                             :s1 {1 :s2}
+                             :s2 {0 :s3}
+                             :s3 {0 :s3, 1 :s4}
+                             :s4 {0 :s4}}}
+          vars [:x0 :x1 :x2 :x3 :x4 :x5]
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/regular vars dfa)]))
+          exp (into #{}
+                    (for [b0 [0 1] b1 [0 1] b2 [0 1] b3 [0 1] b4 [0 1] b5 [0 1]
+                          :let [v [b0 b1 b2 b3 b4 b5]
+                                runs (->> (partition-by identity v)
+                                          (filter #(= 1 (first %)))
+                                          (map count))]
+                          :when (= runs [2 1])]
+                      (zipmap vars v)))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))))
+
+  (testing "NFA with nondeterministic set transitions produces exact distinct solutions (zero duplicates!)"
+    ;; NFA accepting length-4 binary strings that contain "11" OR end in "1"
+    (let [nfa {:start :start
+               :accept #{:done :hit2}
+               :transitions {:start {0 #{:start}
+                                     1 #{:start :hit1 :done}}
+                             :hit1  {1 #{:hit2}}
+                             :hit2  {0 #{:hit2}, 1 #{:hit2}}}}
+          vars [:x0 :x1 :x2 :x3]
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/regular vars nfa)]))
+          exp (into #{}
+                    (for [b0 [0 1] b1 [0 1] b2 [0 1] b3 [0 1]
+                          :let [v [b0 b1 b2 b3]]
+                          :when (or (= b3 1)
+                                    (some #(= [1 1] %) (partition 2 1 v)))]
+                      (zipmap vars v)))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))))
+
+  (testing "Empty exprs and unsatisfiable DFA edge cases"
+    (is (some? (fd/solve [(fd/regular [] {:start :q0 :accept #{:q0} :transitions {}})])))
+    (is (nil? (fd/solve [(fd/regular [] {:start :q0 :accept #{:q1} :transitions {}})])))
+    (is (nil? (fd/solve [(fd/in-all [:x0 :x1] 0 1)
+                         (fd/regular [:x0 :x1] {:start :q0 :accept #{:q2}
+                                                :transitions {:q0 {0 :q0}}})])))))
+
+(deftest if-cond-test
+  (testing "IF (2-arg and 3-arg) and COND (cascading, :else, keyword Boolean vars)"
+    ;; Exhaustive 3-arg IF
+    (let [sols (vec (fd/solutions [(fd/in :x 0 2)
+                                   (IF :flag (fd/= :x 1) (fd/= :x 2))]))
+          exp #{{:flag true :x 1} {:flag false :x 2}}]
+      (is (= 2 (count sols)))
+      (is (= exp (set sols))))
+
+    ;; Cascading COND with keyword Boolean variables (:a, :b) AND :else fallback
+    (let [sols (vec (fd/solutions [(fd/in :x 1 3)
+                                   (COND :a (fd/= :x 1)
+                                         :b (fd/= :x 2)
+                                         :else (fd/= :x 3))]))
+          exp (into #{}
+                    (for [a [false true] b [false true]]
+                      {:a a :b b :x (cond a 1 b 2 :else 3)}))]
+      (is (= 4 (count sols)))
+      (is (= exp (set sols))))
+
+    ;; COND without :else leaves remaining branch unconstrained
+    (let [sols (vec (fd/solutions [(fd/in :x 1 2)
+                                   (COND :a (fd/= :x 1))]))]
+      (is (= #{{:a true :x 1} {:a false :x 1} {:a false :x 2}} (set sols))))
+
+    ;; Odd number of args throws clear error
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"even number"
+                          (COND :a :b :c)))))
+
+(deftest regex-automaton-and-combinators-test
+  (testing "string->automaton & direct regex string in fd/regular"
+    ;; Nonogram [2 1] on length 6 via regex string (with readable whitespace!)
+    (let [row [:c0 :c1 :c2 :c3 :c4 :c5]
+          sols (vec (fd/solutions [(fd/in-all row 0 1)
+                                   (fd/regular row "0* 1{2} 0+ 1 0*")]))]
+      (is (= 6 (count sols)))
+      (is (= #{[1 1 0 1 0 0] [1 1 0 0 1 0] [1 1 0 0 0 1]
+               [0 1 1 0 1 0] [0 1 1 0 0 1] [0 0 1 1 0 1]}
+             (set (map #(mapv % row) sols))))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Multi-digit & negative integer tokens <n>, character classes [0-2], wildcard ., {lo,hi}
+    (let [vars [:a :b :c :d]
+          sols (vec (fd/solutions [(fd/in-all vars -2 12)
+                                   (fd/regular vars "<-1><10>[0-2]{1,2}")]))]
+      ;; Length 4 forces [0-2]{2} => 3 * 3 = 9 solutions
+      (is (= 9 (count sols)))
+      (is (= (into #{} (for [c [0 1 2] d [0 1 2]] {:a -1 :b 10 :c c :d d}))
+             (set sols))))
+
+    ;; Wildcard '.' matches any symbol in variable's domain
+    (let [vars [:a :b :c]
+          sols (vec (fd/solutions [(fd/in-all vars 1 3)
+                                   (fd/regular vars ".2.")]))]
+      (is (= 9 (count sols)))
+      (is (= (into #{} (for [a [1 2 3] c [1 2 3]] {:a a :b 2 :c c}))
+             (set sols)))))
+
+  (testing "automaton-cat, automaton-union, automaton-intersect"
+    ;; cat: "1+" + "2+" on length 4 => [1 2 2 2], [1 1 2 2], [1 1 1 2]
+    (let [vars [:a :b :c :d]
+          a (fd/automaton-cat "1+" "2+")
+          sols (vec (fd/solutions [(fd/in-all vars 1 2)
+                                   (fd/regular vars a)]))]
+      (is (= #{[1 2 2 2] [1 1 2 2] [1 1 1 2]}
+             (set (map #(mapv % vars) sols)))))
+
+    ;; union: "0+" | "1+" on length 3 => [0 0 0], [1 1 1]
+    (let [vars [:a :b :c]
+          a (fd/automaton-union "0+" "1+")
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/regular vars a)]))]
+      (is (= #{[0 0 0] [1 1 1]}
+             (set (map #(mapv % vars) sols)))))
+
+    ;; intersect: (contains "11") AND (ends with "0") on length 4 binary strings
+    (let [vars [:x0 :x1 :x2 :x3]
+          a (fd/automaton-intersect ".*11.*" ".*0")
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/regular vars a)]))
+          exp (into #{} (for [x0 [0 1] x1 [0 1] x2 [0 1] x3 [0 1]
+                              :let [v [x0 x1 x2 x3]]
+                              :when (and (= x3 0)
+                                         (some #(= [1 1] %) (partition 2 1 v)))]
+                          v))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set (map #(mapv % vars) sols)))))))
+
+(deftest nth-expr-test
+  (testing "Expression-valued fd/nth (0-based, 1-based, FD coll, and concise TSP)"
+    ;; Basic 0-based & 1-based inside arithmetic
+    (let [sol (fd/solve [(fd/in :i 0 3)
+                         (fd/in :j 1 4)
+                         (fd/= (fd/+ (fd/nth [10 20 30 40] :i)
+                                     (fd/nth [1 2 3 4] :j {:base 1}))
+                               34)])]
+      ;; 30 (i=2) + 4 (j=4) = 34
+      (is (= {:i 2 :j 4} sol)))
+
+    ;; Concise TSP using fd/nth directly in :minimize (no aux :c0..:c3 vars!)
+    (let [dist [[0 2 9 10]
+                [1 0 6 4]
+                [15 7 0 8]
+                [6 3 12 0]]
+          succs [:s0 :s1 :s2 :s3]
+          sol (fd/solve [(fd/in-all succs 0 3)
+                         (fd/circuit succs)]
+                        {:minimize (fd/sum (for [i (range 4)]
+                                             (fd/nth (dist i) (succs i))))})]
+      (is (= 21 (:objective (meta sol))))
+      (is (= {:s0 2 :s1 0 :s2 3 :s3 1} sol)))))
+
+(deftest path-symmetric-endpoints-test
+  (testing "Predicate start/end functions and empty predicate match -> UNSAT"
+    ;; 3x3 grid: path from any cell on top row (r=0) to any cell on bottom row (r=2),
+    ;; minimizing number of edges => length 2 vertical column (3 possibilities)
+    (let [grid (vec (concat (for [r (range 3) c (range 2)] [[r c] [r (inc c)]])
+                            (for [r (range 2) c (range 3)] [[r c] [(inc r) c]])))
+          p (fd/path grid (fn [[r _]] (= r 0)) (fn [[r _]] (= r 2)))
+          sol (fd/solve [p] {:minimize (fd/sum (fd/edge-vars p))})]
+      (is (= 2 (:objective (meta sol))))
+      (is (= 3 (count (:nodes (fd/subgraph sol))))))
+
+    ;; Predicate matching 0 nodes => UNSAT
+    (is (nil? (fd/solve [(fd/path [[:a :b] [:b :c]] :a (fn [_] false))]))))
+
+  (testing "Dynamic {node bool-expr} eligibility: joint facility location + routing"
+    ;; Road network: :factory --(2)-- :a --(3)-- :b, :factory --(4)-- :c
+    ;; Warehouse build costs: :a costs 10, :b costs 1, :c costs 2
+    ;; Must build at least 1 warehouse and route from :factory to a built warehouse!
+    ;; Totals: :a -> 2+10=12, :b -> 5+1=6, :c -> 4+2=6; with :b cost 2 => :c wins at 6 vs 7!
+    (let [roads [[:factory :a 2] [:a :b 3] [:factory :c 4]]
+          wh-costs {:a 10 :b 2 :c 2}
+          elig {:a [:wh :a], :b [:wh :b], :c [:wh :c]}
+          sol (fd/solve [(fd/path roads :factory elig)]
+                        {:minimize (fd/+ (fd/* 2 [:factory :a])
+                                         (fd/* 3 [:a :b])
+                                         (fd/* 4 [:factory :c])
+                                         (fd/* 10 [:wh :a])
+                                         (fd/* 2 [:wh :b])
+                                         (fd/* 2 [:wh :c]))})]
+      ;; :factory -> :c (4) + build :c (2) = 6 (beats :a=12 and :b=7)
+      (is (= 6 (:objective (meta sol))))
+      (is (true? (get sol [:wh :c])))
+      (is (= #{:factory :c} (:nodes (fd/subgraph sol))))))
+
+  (testing "Chained directed relay paths meeting at a solver-chosen handoff node"
+    ;; Graph 1 (directed): :s -> :m1 -> :m2, :s -> :m3
+    ;; Graph 2 (directed): :m2 -> :t, :m3 -> :dead
+    ;; Only :m2 can bridge both paths!
+    (let [g1 [[:s :m1] [:m1 :m2] [:s :m3]]
+          g2 [[:m2 :t] [:m3 :dead]]
+          handoff {:m1 [:h :m1] :m2 [:h :m2] :m3 [:h :m3]}
+          p1 (fd/path g1 :s handoff {:directed true
+                                     :node-var-fn #(vector :p1 %)
+                                     :edge-var-fn (fn [[u v]] [:p1 u v])})
+          p2 (fd/path g2 (select-keys handoff [:m2 :m3]) :t
+                      {:directed true
+                       :node-var-fn #(vector :p2 %)
+                       :edge-var-fn (fn [[u v]] [:p2 u v])})
+          sol (fd/solve [(exactly 1 (vals handoff)) p1 p2])]
+      (is (some? sol))
+      (is (true? (get sol [:h :m2])))
+      (is (= [[:s :m1] [:m1 :m2]] (:edges (fd/subgraph p1 sol))))
+      (is (= [[:m2 :t]] (:edges (fd/subgraph p2 sol)))))))
+
+(deftest cse-and-additional-globals-test
+  (testing "Stage 1 CSE shares aux vars for commutative products and quot/rem pairs"
+    ;; Repeating (fd/* :x :y) and (fd/* :y :x) should not increase SAT variable count
+    (let [s1 (fd/solve [(fd/in-all [:x :y] 2 50)
+                        (fd/= (fd/* :x :y) 391)])
+          s2 (fd/solve [(fd/in-all [:x :y] 2 50)
+                        (fd/= (fd/* :x :y) 391)
+                        (fd/<= (fd/* :y :x) 400)])]
+      (is (= 391 (* (:x s1) (:y s1))))
+      (is (= 391 (* (:x s2) (:y s2))))
+      (is (= (:vars (meta s1)) (:vars (meta s2)))))
+
+    ;; Sharing quot and rem of the same (:x, :y) reuses the single division decomposition
+    (let [s1 (fd/solve [(fd/in :x 10 30) (fd/in :y 3 7)
+                        (fd/= (fd/quot :x :y) 4)])
+          s2 (fd/solve [(fd/in :x 10 30) (fd/in :y 3 7)
+                        (fd/= (fd/quot :x :y) 4)
+                        (fd/= (fd/rem :x :y) 2)])]
+      (is (= 4 (quot (:x s2) (:y s2))))
+      (is (= 2 (rem (:x s2) (:y s2))))
+      (is (= (:vars (meta s1)) (:vars (meta s2))))))
+
+  (testing "fd/nvalue (small union encoding, large binary fallback, and chromatic minimization)"
+    ;; Exhaustive on 3 vars in 1..3
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (fd/in :n 1 3)
+                                   (fd/nvalue [:a :b :c] :n)]))
+          exp (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                          {:a a :b b :c c :n (count (set [a b c]))}))]
+      (is (= 27 (count sols)))
+      (is (= exp (set sols))))
+
+    ;; Large domain (> 256) triggers O(k^2) first-occurrence fallback
+    (let [sol (fd/solve [(fd/in-all [:x :y :z] 0 1000)
+                         (fd/= :x 500)
+                         (fd/= :y 500)
+                         (fd/> :z 600)
+                         (fd/nvalue [:x :y :z] 2)])]
+      (is (= 500 (:x sol) (:y sol)))
+      (is (> (:z sol) 600)))
+
+    ;; Minimize colors on K3 + leaf (chromatic number = 3)
+    (let [sol (fd/solve [(fd/in-all [:c0 :c1 :c2 :c3] 1 4)
+                         (fd/in :k 1 4)
+                         (fd/!= :c0 :c1) (fd/!= :c1 :c2) (fd/!= :c0 :c2)
+                         (fd/!= :c2 :c3)
+                         (fd/nvalue [:c0 :c1 :c2 :c3] :k)]
+                        {:minimize :k})]
+      (is (= 3 (:k sol)))))
+
+  (testing "fd/assignment (0-based and 1-based inverse permutations, pure :sat)"
+    (let [xs [:x0 :x1 :x2 :x3]
+          ys [:y0 :y1 :y2 :y3]
+          sols (vec (fd/solutions [(fd/in-all (concat xs ys) 0 3)
+                                   (fd/assignment xs ys)]))]
+      ;; 4! = 24 inverse permutation pairs
+      (is (= 24 (count sols)))
+      (is (= 24 (count (set sols))))
+      (is (= :sat (:solver (meta (first sols)))))
+      (doseq [s sols]
+        (let [xv (mapv s xs)
+              yv (mapv s ys)]
+          (dotimes [i 4]
+            (is (= i (nth yv (nth xv i))))))))
+
+    ;; 1-based assignment on 3 elements: 3! = 6
+    (let [xs [:x1 :x2 :x3]
+          ys [:y1 :y2 :y3]
+          sols (vec (fd/solutions [(fd/in-all (concat xs ys) 1 3)
+                                   (fd/assignment xs ys {:base 1})]))]
+      (is (= 6 (count sols)))
+      (doseq [s sols]
+        (let [xv (mapv s xs)
+              yv (mapv s ys)]
+          (dotimes [i 3]
+            (is (= (inc i) (nth yv (dec (nth xv i))))))))))
+
+  (testing "fd/value-precede & fd/value-precede-chain (symmetry breaking, pure :sat)"
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 0 2)
+                                   (fd/value-precede 1 2 [:a :b :c])]))
+          exp (into #{}
+                    (for [a [0 1 2] b [0 1 2] c [0 1 2]
+                          :let [v [a b c]
+                                i1 (.indexOf v 1)
+                                i2 (.indexOf v 2)]
+                          :when (or (= i2 -1) (and (not= i1 -1) (< i1 i2)))]
+                      {:a a :b b :c c}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Canonical set partitions of 4 elements into <= 3 unlabeled groups:
+    ;; S(4,1) + S(4,2) + S(4,3) = 1 + 7 + 6 = 14!
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c :d] 0 2)
+                                   (fd/value-precede-chain [0 1 2] [:a :b :c :d])]))]
+      (is (= 14 (count sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "fd/sliding-sum (including reification)"
+    (let [vars [:d0 :d1 :d2 :d3 :d4]
+          sols (vec (fd/solutions [(fd/in-all vars 0 1)
+                                   (fd/sliding-sum 1 2 3 vars)]))
+          exp (into #{}
+                    (for [d0 [0 1] d1 [0 1] d2 [0 1] d3 [0 1] d4 [0 1]
+                          :let [v [d0 d1 d2 d3 d4]]
+                          :when (every? #(<= 1 (reduce + %) 2) (partition 3 1 v))]
+                      (zipmap vars v)))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))))
+
+  (testing "fd/argmax and fd/argmin (exhaustive with first-index tie-breaking, 0- and 1-based)"
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (fd/in :hi 0 2)
+                                   (fd/in :lo 1 3)
+                                   (fd/= :hi (fd/argmax [:a :b :c]))
+                                   (fd/= :lo (fd/argmin [:a :b :c] {:base 1}))]))
+          first-idx (fn [v target] (first (keep-indexed (fn [i x] (when (= x target) i)) v)))
+          exp (into #{}
+                    (for [a [1 2 3] b [1 2 3] c [1 2 3]
+                          :let [v [a b c]]]
+                      {:a a :b b :c c
+                       :hi (first-idx v (apply max v))
+                       :lo (inc (first-idx v (apply min v)))}))]
+      (is (= 27 (count sols)))
+      (is (= exp (set sols))))))

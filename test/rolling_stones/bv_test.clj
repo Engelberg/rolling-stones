@@ -1,0 +1,191 @@
+(ns rolling-stones.bv-test
+  (:require [clojure.test :refer :all]
+            [rolling-stones.core :refer [! NOT AND OR XOR IMP IFF at-most exactly]]
+            [rolling-stones.bv :as bv]))
+
+(deftest bv-bitwise-ops-test
+  (testing "bv/and, bv/or, bv/xor, bv/not verified exhaustively on 3-bit vectors"
+    (let [sols-and (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                       (bv/= :c (bv/and :a :b))]))
+          exp-and (into #{} (for [a (range 8) b (range 8)]
+                              {:a a :b b :c (bit-and a b)}))
+          sols-or (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                      (bv/= :c (bv/or :a :b))]))
+          exp-or (into #{} (for [a (range 8) b (range 8)]
+                             {:a a :b b :c (bit-or a b)}))
+          sols-xor (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                       (bv/= :c (bv/xor :a :b))]))
+          exp-xor (into #{} (for [a (range 8) b (range 8)]
+                              {:a a :b b :c (bit-xor a b)}))
+          sols-not (vec (bv/solutions [(bv/in-all [:a :b] 3)
+                                       (bv/= :b (bv/not :a))]))
+          exp-not (into #{} (for [a (range 8)]
+                              {:a a :b (bit-xor a 7)}))]
+      (is (= 64 (count sols-and)))
+      (is (= exp-and (set sols-and)))
+      (is (= :sat (:solver (meta (first sols-and)))))
+      (is (= 64 (count sols-or)))
+      (is (= exp-or (set sols-or)))
+      (is (= 64 (count sols-xor)))
+      (is (= exp-xor (set sols-xor)))
+      (is (= 8 (count sols-not)))
+      (is (= exp-not (set sols-not))))))
+
+(deftest bv-arithmetic-test
+  (testing "bv/+, bv/- (sub & neg), bv/* modular arithmetic verified exhaustively on 3-bit vectors"
+    (let [sols-add (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                       (bv/= :c (bv/+ :a :b))]))
+          exp-add (into #{} (for [a (range 8) b (range 8)]
+                              {:a a :b b :c (mod (+ a b) 8)}))
+          sols-sub (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                       (bv/= :c (bv/- :a :b))]))
+          exp-sub (into #{} (for [a (range 8) b (range 8)]
+                              {:a a :b b :c (mod (- a b) 8)}))
+          sols-neg (vec (bv/solutions [(bv/in-all [:a :b] 3)
+                                       (bv/= :b (bv/- :a))]))
+          exp-neg (into #{} (for [a (range 8)]
+                              {:a a :b (mod (- a) 8)}))
+          sols-mul (vec (bv/solutions [(bv/in-all [:a :b :c] 3)
+                                       (bv/= :c (bv/* :a :b))]))
+          exp-mul (into #{} (for [a (range 8) b (range 8)]
+                              {:a a :b b :c (mod (* a b) 8)}))]
+      (is (= 64 (count sols-add)))
+      (is (= exp-add (set sols-add)))
+      (is (= :sat (:solver (meta (first sols-add)))))
+      (is (= 64 (count sols-sub)))
+      (is (= exp-sub (set sols-sub)))
+      (is (= 8 (count sols-neg)))
+      (is (= exp-neg (set sols-neg)))
+      (is (= 64 (count sols-mul)))
+      (is (= exp-mul (set sols-mul)))))
+
+  (testing "16-bit modular multiplicative inverse solved in pure SAT"
+    ;; Find x in 0..65535 such that (x * 1337) mod 65536 = 1
+    (let [sol (bv/solve [(bv/in :x 16)
+                         (bv/= (bv/* :x 1337) 1)])]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= 1 (mod (* (:x sol) 1337) 65536))))))
+
+(deftest bv-shift-rotate-slice-concat-test
+  (testing "shl, shr, shift, rol, ror verified exhaustively on 4-bit vectors"
+    (let [sols-shl (vec (bv/solutions [(bv/in-all [:a :b] 4)
+                                       (bv/= :b (bv/shl :a 2))]))
+          exp-shl (into #{} (for [a (range 16)]
+                              {:a a :b (bit-and 15 (bit-shift-left a 2))}))
+          sols-shr (vec (bv/solutions [(bv/in-all [:a :b] 4)
+                                       (bv/= :b (bv/shr :a 1))]))
+          exp-shr (into #{} (for [a (range 16)]
+                              {:a a :b (unsigned-bit-shift-right a 1)}))
+          sols-rol (vec (bv/solutions [(bv/in-all [:a :b] 4)
+                                       (bv/= :b (bv/rol :a 1))]))
+          exp-rol (into #{} (for [a (range 16)]
+                              {:a a :b (bit-or (bit-and 15 (bit-shift-left a 1))
+                                               (unsigned-bit-shift-right a 3))}))
+          sols-ror (vec (bv/solutions [(bv/in-all [:a :b] 4)
+                                       (bv/= :b (bv/ror :a 1))]))
+          exp-ror (into #{} (for [a (range 16)]
+                              {:a a :b (bit-or (unsigned-bit-shift-right a 1)
+                                               (bit-and 15 (bit-shift-left a 3)))}))]
+      (is (= 16 (count sols-shl)))
+      (is (= exp-shl (set sols-shl)))
+      (is (= 16 (count sols-shr)))
+      (is (= exp-shr (set sols-shr)))
+      (is (= 16 (count sols-rol)))
+      (is (= exp-rol (set sols-rol)))
+      (is (= 16 (count sols-ror)))
+      (is (= exp-ror (set sols-ror)))))
+
+  (testing "bv/concat, bv/slice, bv/const, and bv/bit"
+    (let [sol (bv/solve [(bv/in :hi 4)
+                         (bv/in :lo 4)
+                         (bv/in :full 8)
+                         (bv/= :full (bv/concat :hi :lo))
+                         (bv/= (bv/slice :full 2 6) (bv/const 2r1011 4))
+                         (bv/bit :full 0)
+                         (NOT (bv/bit :full 1))
+                         (bv/bit :full 7)
+                         (NOT (bv/bit :full 6))])]
+      ;; bits 7..0 = 1 0 1 0 1 1 0 1 = 0xAD = 173, hi = 0xA = 10, lo = 0xD = 13
+      (is (= {:full 0xAD :hi 0xA :lo 0xD} sol)))))
+
+(deftest bv-comparisons-and-reification-test
+  (testing "<, <=, >, >=, != verified exhaustively on 3-bit vectors"
+    (let [pairs (for [a (range 8) b (range 8)] [a b])]
+      (doseq [[ctor pred] [[bv/< <]
+                           [bv/<= <=]
+                           [bv/> >]
+                           [bv/>= >=]
+                           [bv/!= not=]]]
+        (let [sols (vec (bv/solutions [(bv/in-all [:a :b] 3)
+                                       (ctor :a :b)]))
+              exp (into #{} (for [[a b] pairs :when (pred a b)] {:a a :b b}))]
+          (is (= (count exp) (count sols)))
+          (is (= exp (set sols)))))))
+
+  (testing "Reified BV relations inside Boolean connectives & cardinality"
+    (let [sols (vec (bv/solutions [(bv/in :a 3)
+                                   (bv/in :b 3)
+                                   (IFF :lt (bv/< :a :b))
+                                   (IMP :lt (bv/= (bv/+ :a :b) 7))
+                                   (at-most 1 [:lt (bv/= :a 0)])]))
+          exp (into #{} (for [a (range 8) b (range 8) lt [false true]
+                              :when (and (= lt (< a b))
+                                         (or (not lt) (= (mod (+ a b) 8) 7))
+                                         (<= (+ (if lt 1 0) (if (= a 0) 1 0)) 1))]
+                          {:a a :b b :lt lt}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols))))))
+
+(deftest bv-optimization-and-crypto-inversion-test
+  (testing "Optimization (:minimize and :maximize) including expressions with constant bits"
+    ;; Maximize (x XOR 5) subject to x <= 6 on 4-bit vector:
+    ;; x=2 => 2 XOR 5 = 7; x=3 => 6; x=6 => 3; max is 7 at x=2!
+    (let [sol (bv/solve [(bv/in :x 4)
+                         (bv/<= :x 6)]
+                        {:maximize (bv/xor :x 5)})]
+      (is (= 2 (:x sol)))
+      (is (= 7 (:objective (meta sol)))))
+
+    ;; Minimize (x OR 5) subject to x >= 2 on 4-bit vector:
+    ;; x=4 => 4 OR 5 = 5, x=5 => 5 OR 5 = 5; minimum is 5 (tests constant-true bit offset!)
+    (let [sol (bv/solve [(bv/in :x 4)
+                         (bv/>= :x 2)]
+                        {:minimize (bv/or :x 5)})]
+      (is (= 5 (bit-or (:x sol) 5)))
+      (is (= 5 (:objective (meta sol))))))
+
+  (testing "Inverting a multi-step 8-bit ARX + modular multiply round"
+    (let [forward (fn [x]
+                    (let [t1 (bit-and 0xFF (+ (bit-xor x 0x5A) 0x37))
+                          t2 (bit-or (bit-and 0xFF (bit-shift-left t1 3))
+                                     (unsigned-bit-shift-right t1 5))
+                          t3 (bit-xor t2 (unsigned-bit-shift-right t2 2))]
+                      (bit-and 0xFF (* t3 13))))
+          secret 0xC3
+          target (forward secret)
+          t1 (bv/+ (bv/xor :x 0x5A) 0x37)
+          t2 (bv/rol t1 3)
+          t3 (bv/xor t2 (bv/shr t2 2))
+          out (bv/* t3 13)
+          sol (bv/solve [(bv/in :x 8)
+                         (bv/= out target)])]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= target (forward (:x sol))))
+      ;; All steps are bijective on 8 bits (13 is odd, x -> x XOR (x >> 2) is bijective!), so unique!
+      (is (= secret (:x sol))))))
+
+(deftest bv-validation-test
+  (testing "Collision between BV and Boolean variable throws clear exception"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"both a bitvector and a Boolean"
+                          (bv/solve [(bv/in :x 4)
+                                     (OR :x (bv/= :x 1))]))))
+
+  (testing "Width mismatch throws clear exception"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"width mismatch"
+                          (bv/solve [(bv/in :x 4)
+                                     (bv/in :y 8)
+                                     (bv/= :x :y)])))))

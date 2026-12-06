@@ -1,0 +1,740 @@
+(ns rolling-stones.bv
+  (:refer-clojure :exclude [= != < <= > >= + - * and or not concat])
+  (:require [better-cond.core :as b]
+            [rolling-stones.sat :as sat]
+            [rolling-stones.pb :as pb]))
+
+;; ---------------------------------------------------------------------------
+;; Low-level Tseitin bit-circuit primitives (operating on a pb compile ctx)
+;; Shared by rolling-stones.bv and rolling-stones.fd (nonlinear multiplication)
+;; ---------------------------------------------------------------------------
+
+(defn lit-not
+  "Negate a symbolic literal or boolean constant."
+  [l]
+  (cond
+    (true? l) false
+    (false? l) true
+    :else (sat/negate l)))
+
+(defn bit-and!
+  "Emit full Tseitin CNF for (a AND b) and return resulting literal/boolean."
+  [ctx a b]
+  (cond
+    (clojure.core/or (false? a) (false? b)) false
+    (true? a) b
+    (true? b) a
+    (clojure.core/= a b) a
+    (clojure.core/= a (lit-not b)) false
+    :else
+    (let [r (pb/fresh-aux! ctx)]
+      (pb/emit-clause! ctx [(sat/! r) a])
+      (pb/emit-clause! ctx [(sat/! r) b])
+      (pb/emit-clause! ctx [r (lit-not a) (lit-not b)])
+      r)))
+
+(defn bit-or!
+  "Emit full Tseitin CNF for (a OR b) and return resulting literal/boolean."
+  [ctx a b]
+  (cond
+    (clojure.core/or (true? a) (true? b)) true
+    (false? a) b
+    (false? b) a
+    (clojure.core/= a b) a
+    (clojure.core/= a (lit-not b)) true
+    :else
+    (let [r (pb/fresh-aux! ctx)]
+      (pb/emit-clause! ctx [(sat/! r) a b])
+      (pb/emit-clause! ctx [r (lit-not a)])
+      (pb/emit-clause! ctx [r (lit-not b)])
+      r)))
+
+(defn bit-xor!
+  "Emit full Tseitin CNF for (a XOR b) and return resulting literal/boolean."
+  [ctx a b]
+  (cond
+    (false? a) b
+    (false? b) a
+    (true? a) (lit-not b)
+    (true? b) (lit-not a)
+    (clojure.core/= a b) false
+    (clojure.core/= a (lit-not b)) true
+    :else
+    (let [r (pb/fresh-aux! ctx)]
+      (pb/emit-clause! ctx [(sat/! r) (lit-not a) (lit-not b)])
+      (pb/emit-clause! ctx [(sat/! r) a b])
+      (pb/emit-clause! ctx [r (lit-not a) b])
+      (pb/emit-clause! ctx [r a (lit-not b)])
+      r)))
+
+(defn half-add!
+  "Half-adder: returns [sum carry] for bits a and b."
+  [ctx a b]
+  [(bit-xor! ctx a b) (bit-and! ctx a b)])
+
+(defn full-add!
+  "Full-adder: returns [sum cout] for bits a, b, cin.
+   Uses direct 3-input XOR + majority clauses with zero intermediate aux vars."
+  [ctx a b cin]
+  (cond
+    (false? cin) (half-add! ctx a b)
+    (false? a)   (half-add! ctx b cin)
+    (false? b)   (half-add! ctx a cin)
+    (true? cin)  [(lit-not (bit-xor! ctx a b)) (bit-or! ctx a b)]
+    (true? a)    [(lit-not (bit-xor! ctx b cin)) (bit-or! ctx b cin)]
+    (true? b)    [(lit-not (bit-xor! ctx a cin)) (bit-or! ctx a cin)]
+    :else
+    (let [s (pb/fresh-aux! ctx)
+          cout (pb/fresh-aux! ctx)
+          na (lit-not a) nb (lit-not b) nc (lit-not cin)
+          ns (sat/! s) nco (sat/! cout)]
+      ;; s <=> a XOR b XOR cin (8 clauses)
+      (pb/emit-clause! ctx [ns a b cin])
+      (pb/emit-clause! ctx [ns a nb nc])
+      (pb/emit-clause! ctx [ns na b nc])
+      (pb/emit-clause! ctx [ns na nb cin])
+      (pb/emit-clause! ctx [s a b nc])
+      (pb/emit-clause! ctx [s a nb cin])
+      (pb/emit-clause! ctx [s na b cin])
+      (pb/emit-clause! ctx [s na nb nc])
+      ;; cout <=> MAJ(a, b, cin) (6 ternary clauses)
+      (pb/emit-clause! ctx [nco a b])
+      (pb/emit-clause! ctx [nco a cin])
+      (pb/emit-clause! ctx [nco b cin])
+      (pb/emit-clause! ctx [cout na nb])
+      (pb/emit-clause! ctx [cout na nc])
+      (pb/emit-clause! ctx [cout nb nc])
+      [s cout])))
+
+(defn add-unsigned-bits!
+  "Ripple-carry unsigned adder for LSB-first bit vectors xs and ys.
+   If max-width is provided, truncates output to max-width bits (modular addition);
+   otherwise includes the final carry bit if non-false."
+  ([ctx xs ys] (add-unsigned-bits! ctx xs ys nil))
+  ([ctx xs ys max-width]
+   (let [nx (count xs)
+         ny (count ys)
+         n (if max-width (int max-width) (max nx ny))]
+     (loop [i 0
+            cin false
+            acc (transient [])]
+       (if (clojure.core/< i n)
+         (let [a (if (clojure.core/< i nx) (nth xs i) false)
+               b (if (clojure.core/< i ny) (nth ys i) false)
+               [s cout] (full-add! ctx a b cin)]
+           (recur (inc i) cout (conj! acc s)))
+         (let [res (if (clojure.core/and (nil? max-width) (clojure.core/not (false? cin)))
+                     (conj! acc cin)
+                     acc)]
+           (persistent! res)))))))
+
+(defn mul-unsigned-bits!
+  "Shift-and-add unsigned multiplier for LSB-first bit vectors a-bits and b-bits.
+   Uses a balanced binary tree of ripple-carry adders.
+   If max-width is provided, truncates to max-width bits (modular multiplication);
+   otherwise returns exact product bitvector (up to |a| + |b| bits)."
+  ([ctx a-bits b-bits] (mul-unsigned-bits! ctx a-bits b-bits nil))
+  ([ctx a-bits b-bits max-width]
+   (let [na (count a-bits)
+         nb (count b-bits)
+         limit (if max-width (int max-width) (clojure.core/+ na nb))
+         partials
+         (into []
+               (for [j (range (min nb limit))
+                     :let [bj (nth b-bits j)]
+                     :when (clojure.core/not (false? bj))
+                     :let [row-len (min (clojure.core/+ j na) limit)
+                           row (into (vec (repeat j false))
+                                     (for [i (range (clojure.core/- row-len j))]
+                                       (bit-and! ctx (nth a-bits i) bj)))]
+                     :when (some #(clojure.core/not (false? %)) row)]
+                 row))]
+     (cond
+       (empty? partials)
+       (if max-width (vec (repeat max-width false)) [false])
+
+       :else
+       ;; Balanced binary tree reduction
+       (loop [rows partials]
+         (if (clojure.core/= (count rows) 1)
+           (let [r (first rows)]
+             (if max-width
+               (if (clojure.core/< (count r) max-width)
+                 (into r (repeat (clojure.core/- max-width (count r)) false))
+                 (subvec r 0 max-width))
+               r))
+           (let [next-rows
+                 (loop [i 0 acc (transient [])]
+                   (cond
+                     (clojure.core/>= i (count rows)) (persistent! acc)
+                     (clojure.core/= i (dec (count rows))) (persistent! (conj! acc (nth rows i)))
+                     :else (recur (clojure.core/+ i 2)
+                                  (conj! acc (add-unsigned-bits! ctx
+                                                                 (nth rows i)
+                                                                 (nth rows (inc i))
+                                                                 max-width)))))]
+             (recur next-rows))))))))
+
+(defn ult-bits!
+  "Emit unsigned less-than (xs < ys) for equal-width LSB-first bit vectors.
+   Returns a symbolic literal / boolean representing (xs < ys)."
+  [ctx xs ys]
+  ;; Borrow chain from LSB to MSB:
+  ;; borrow_0 = false
+  ;; borrow_{i+1} = MAJ(!x_i, y_i, borrow_i)
+  (let [n (max (count xs) (count ys))]
+    (loop [i 0
+           borrow false]
+      (if (clojure.core/< i n)
+        (let [xi (if (clojure.core/< i (count xs)) (nth xs i) false)
+              yi (if (clojure.core/< i (count ys)) (nth ys i) false)
+              nxi (lit-not xi)
+              next-b (cond
+                       (false? borrow) (bit-and! ctx nxi yi)
+                       (true? borrow)  (bit-or! ctx nxi yi)
+                       (false? nxi)    (bit-and! ctx yi borrow)
+                       (true? nxi)     (bit-or! ctx yi borrow)
+                       (false? yi)     (bit-and! ctx nxi borrow)
+                       (true? yi)      (bit-or! ctx nxi borrow)
+                       :else
+                       (let [b (pb/fresh-aux! ctx)
+                             nb (sat/! b)
+                             nbi (lit-not borrow)]
+                         ;; b <=> MAJ(nxi, yi, borrow)
+                         (pb/emit-clause! ctx [nb nxi yi])
+                         (pb/emit-clause! ctx [nb nxi borrow])
+                         (pb/emit-clause! ctx [nb yi borrow])
+                         (pb/emit-clause! ctx [b xi (lit-not yi)])
+                         (pb/emit-clause! ctx [b xi nbi])
+                         (pb/emit-clause! ctx [b (lit-not yi) nbi])
+                         b))]
+          (recur (inc i) next-b))
+        borrow))))
+
+(defn eq-bits!
+  "Emit (xs = ys) as a Boolean formula (or directly post it when posting)."
+  [xs ys]
+  (let [n (max (count xs) (count ys))]
+    (apply sat/AND
+           (for [i (range n)
+                 :let [xi (if (clojure.core/< i (count xs)) (nth xs i) false)
+                       yi (if (clojure.core/< i (count ys)) (nth ys i) false)]]
+             (sat/IFF xi yi)))))
+
+;; ---------------------------------------------------------------------------
+;; Public Bitvector AST & Constructors
+;; ---------------------------------------------------------------------------
+
+(defrecord BVDecl [vars width])
+(defrecord BVConst [val width])
+(defrecord BVAnd [exprs])
+(defrecord BVOr [exprs])
+(defrecord BVXor [exprs])
+(defrecord BVNot [expr])
+(defrecord BVAdd [exprs])
+(defrecord BVSub [lhs rhs])
+(defrecord BVNeg [expr])
+(defrecord BVMul [lhs rhs])
+(defrecord BVShift [expr shift]) ; shift > 0 => shl, shift < 0 => shr
+(defrecord BVRotate [expr shift]) ; shift > 0 => rol, shift < 0 => ror
+(defrecord BVConcat [hi lo])
+(defrecord BVSlice [expr lo hi])
+
+;; Reifiable relations & bit extraction
+(defrecord BVEq [lhs rhs])
+(defrecord BVNe [lhs rhs])
+(defrecord BVUlt [lhs rhs])
+(defrecord BVUle [lhs rhs])
+(defrecord BVUgt [lhs rhs])
+(defrecord BVUge [lhs rhs])
+(defrecord BVBit [expr idx])
+
+;; Internal SAT literal marker for bitvector variables
+(defrecord BVBitLit [var bit])
+
+(extend-protocol pb/IBooleanFormula
+  BVBitLit
+  (post-formula [this ctx polarity]
+    (pb/emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))
+  (reify-formula [this _ctx _polarity] this))
+
+(defn decl?
+  "Returns true if x is a bitvector declaration (created with `bv/in` or `bv/in-all`)."
+  [x]
+  (instance? BVDecl x))
+
+(defn expr?
+  "Returns true if x is a bitvector expression record."
+  [x]
+  (clojure.core/or (instance? BVConst x)
+                   (instance? BVAnd x)
+                   (instance? BVOr x)
+                   (instance? BVXor x)
+                   (instance? BVNot x)
+                   (instance? BVAdd x)
+                   (instance? BVSub x)
+                   (instance? BVNeg x)
+                   (instance? BVMul x)
+                   (instance? BVShift x)
+                   (instance? BVRotate x)
+                   (instance? BVConcat x)
+                   (instance? BVSlice x)))
+
+(defn in
+  "Declare a bitvector variable of `width` bits (unsigned 0 .. 2^width - 1)."
+  [var-key width]
+  (when-not (clojure.core/and (integer? width) (pos? (long width)))
+    (throw (ex-info "Bitvector width must be a positive integer" {:var var-key :width width})))
+  (->BVDecl [var-key] (int width)))
+
+(defn in-all
+  "Bulk-declare bitvector variables of `width` bits."
+  [var-keys width]
+  (when-not (clojure.core/and (integer? width) (pos? (long width)))
+    (throw (ex-info "Bitvector width must be a positive integer" {:width width})))
+  (->BVDecl (vec var-keys) (int width)))
+
+(defn const
+  "Construct a constant bitvector of `width` bits with unsigned value `val`."
+  [val width]
+  (->BVConst (pb/->num val) (int width)))
+
+(defn and
+  "Bitwise AND of one or more bitvector expressions."
+  [& exprs]
+  (->BVAnd (vec exprs)))
+
+(defn or
+  "Bitwise OR of one or more bitvector expressions."
+  [& exprs]
+  (->BVOr (vec exprs)))
+
+(defn xor
+  "Bitwise XOR of one or more bitvector expressions."
+  [& exprs]
+  (->BVXor (vec exprs)))
+
+(defn not
+  "Bitwise NOT (one's complement) of a bitvector expression."
+  [expr]
+  (->BVNot expr))
+
+(defn +
+  "Modular addition (mod 2^width) of one or more bitvector expressions."
+  ([x] x)
+  ([x & more] (->BVAdd (vec (cons x more)))))
+
+(defn -
+  "Two's complement negation (1-arg) or modular subtraction (2+-arg, mod 2^width)."
+  ([x] (->BVNeg x))
+  ([a b] (->BVSub a b))
+  ([a b & more] (->BVSub a (apply + b more))))
+
+(defn *
+  "Modular multiplication (mod 2^width) of bitvector expressions."
+  ([x] x)
+  ([a b] (->BVMul a b))
+  ([a b & more] (reduce ->BVMul (->BVMul a b) more)))
+
+(defn shl
+  "Logical shift left by `n` bits (zero-fill, truncated to width)."
+  [expr n]
+  (->BVShift expr (long n)))
+
+(defn shr
+  "Logical shift right by `n` bits (zero-fill)."
+  [expr n]
+  (->BVShift expr (clojure.core/- (long n))))
+
+(defn shift
+  "Logical shift by `n` bits: positive shifts left, negative shifts right."
+  [expr n]
+  (->BVShift expr (long n)))
+
+(defn rol
+  "Rotate left by `n` bits within the bitvector's width."
+  [expr n]
+  (->BVRotate expr (long n)))
+
+(defn ror
+  "Rotate right by `n` bits within the bitvector's width."
+  [expr n]
+  (->BVRotate expr (clojure.core/- (long n))))
+
+(defn concat
+  "Concatenate high-order bitvector `hi` and low-order bitvector `lo`."
+  [hi lo]
+  (->BVConcat hi lo))
+
+(defn slice
+  "Extract bit slice [lo, hi) (0 = LSB) of width (- hi lo)."
+  [expr lo hi]
+  (when-not (clojure.core/and (integer? lo) (integer? hi)
+                              (clojure.core/<= 0 (long lo))
+                              (clojure.core/< (long lo) (long hi)))
+    (throw (ex-info "Invalid bv/slice bounds [lo, hi)" {:lo lo :hi hi})))
+  (->BVSlice expr (int lo) (int hi)))
+
+(defn =
+  "Bitvector equality constraint (reifiable)."
+  [a b]
+  (->BVEq a b))
+
+(defn !=
+  "Bitvector disequality constraint (reifiable)."
+  [a b]
+  (->BVNe a b))
+
+(defn <
+  "Unsigned bitvector less-than constraint (reifiable)."
+  [a b]
+  (->BVUlt a b))
+
+(defn <=
+  "Unsigned bitvector less-than-or-equal constraint (reifiable)."
+  [a b]
+  (->BVUle a b))
+
+(defn >
+  "Unsigned bitvector greater-than constraint (reifiable)."
+  [a b]
+  (->BVUgt a b))
+
+(defn >=
+  "Unsigned bitvector greater-than-or-equal constraint (reifiable)."
+  [a b]
+  (->BVUge a b))
+
+(defn bit
+  "Boolean formula representing bit `idx` (0 = LSB) of bitvector `expr`."
+  [expr idx]
+  (->BVBit expr (int idx)))
+
+;; ---------------------------------------------------------------------------
+;; Bitvector Compilation & Lowering
+;; ---------------------------------------------------------------------------
+
+(defn- bv-ctx [ctx]
+  (clojure.core/or (:ext ctx)
+                   (throw (ex-info "Bitvector constraints must be solved with rolling-stones.bv/solve or rolling-stones.bv/solutions" {}))))
+
+(defn int->bits
+  "Convert integer `val` to an LSB-first vector of `width` booleans."
+  [val width]
+  (let [^java.math.BigInteger bi (pb/->bigint val)]
+    (mapv (fn [j] (.testBit bi (int j))) (range (int width)))))
+
+(defn- infer-width
+  "Infer bitvector width of expr given declared widths map, or nil if pure integer."
+  [expr widths]
+  (cond
+    (integer? expr) nil
+    (instance? BVConst expr) (:width expr)
+    (contains? widths expr) (get widths expr)
+    (clojure.core/or (instance? BVAnd expr) (instance? BVOr expr)
+                     (instance? BVXor expr) (instance? BVAdd expr))
+    (some #(infer-width % widths) (:exprs expr))
+    (clojure.core/or (instance? BVNot expr) (instance? BVNeg expr)
+                     (instance? BVShift expr) (instance? BVRotate expr))
+    (infer-width (:expr expr) widths)
+    (clojure.core/or (instance? BVSub expr) (instance? BVMul expr))
+    (clojure.core/or (infer-width (:lhs expr) widths) (infer-width (:rhs expr) widths))
+    (instance? BVConcat expr)
+    (let [wh (infer-width (:hi expr) widths)
+          wl (infer-width (:lo expr) widths)]
+      (when (clojure.core/and wh wl) (clojure.core/+ (int wh) (int wl))))
+    (instance? BVSlice expr)
+    (clojure.core/- (int (:hi expr)) (int (:lo expr)))
+    :else
+    (throw (ex-info (str "Undeclared bitvector variable: " (pr-str expr)
+                         " (declare with bv/in or bv/in-all)")
+                    {:expr expr}))))
+
+(defn- lower-bv-expr
+  "Lower a bitvector expression into an LSB-first vector of `width` symbolic literals/booleans."
+  [ctx expr target-width]
+  (let [{:keys [widths]} (bv-ctx ctx)
+        w (clojure.core/or target-width (infer-width expr widths))]
+    (when-not w
+      (throw (ex-info "Cannot infer bitvector width for expression" {:expr expr})))
+    (let [w (int w)]
+      (cond
+        (integer? expr)
+        (int->bits expr w)
+
+        (instance? BVConst expr)
+        (do
+          (when (not= (:width expr) w)
+            (throw (ex-info "Bitvector width mismatch" {:expected w :actual (:width expr)})))
+          (int->bits (:val expr) w))
+
+        (contains? widths expr)
+        (let [vw (int (get widths expr))]
+          (when (not= vw w)
+            (throw (ex-info "Bitvector width mismatch" {:var expr :expected w :actual vw})))
+          (mapv #(->BVBitLit expr %) (range w)))
+
+        (instance? BVNot expr)
+        (mapv lit-not (lower-bv-expr ctx (:expr expr) w))
+
+        (instance? BVAnd expr)
+        (reduce (fn [acc e]
+                  (let [eb (lower-bv-expr ctx e w)]
+                    (mapv #(bit-and! ctx %1 %2) acc eb)))
+                (lower-bv-expr ctx (first (:exprs expr)) w)
+                (rest (:exprs expr)))
+
+        (instance? BVOr expr)
+        (reduce (fn [acc e]
+                  (let [eb (lower-bv-expr ctx e w)]
+                    (mapv #(bit-or! ctx %1 %2) acc eb)))
+                (lower-bv-expr ctx (first (:exprs expr)) w)
+                (rest (:exprs expr)))
+
+        (instance? BVXor expr)
+        (reduce (fn [acc e]
+                  (let [eb (lower-bv-expr ctx e w)]
+                    (mapv #(bit-xor! ctx %1 %2) acc eb)))
+                (lower-bv-expr ctx (first (:exprs expr)) w)
+                (rest (:exprs expr)))
+
+        (instance? BVAdd expr)
+        (reduce (fn [acc e]
+                  (add-unsigned-bits! ctx acc (lower-bv-expr ctx e w) w))
+                (lower-bv-expr ctx (first (:exprs expr)) w)
+                (rest (:exprs expr)))
+
+        (instance? BVNeg expr)
+        ;; Two's complement: (~x + 1) mod 2^w
+        (let [inv (mapv lit-not (lower-bv-expr ctx (:expr expr) w))]
+          (add-unsigned-bits! ctx inv (int->bits 1 w) w))
+
+        (instance? BVSub expr)
+        ;; (a + (~b) + 1) mod 2^w
+        (let [ab (lower-bv-expr ctx (:lhs expr) w)
+              bb (mapv lit-not (lower-bv-expr ctx (:rhs expr) w))]
+          (loop [i 0 cin true acc (transient [])]
+            (if (clojure.core/< i w)
+              (let [[s cout] (full-add! ctx (nth ab i) (nth bb i) cin)]
+                (recur (inc i) cout (conj! acc s)))
+              (persistent! acc))))
+
+        (instance? BVMul expr)
+        (mul-unsigned-bits! ctx
+                            (lower-bv-expr ctx (:lhs expr) w)
+                            (lower-bv-expr ctx (:rhs expr) w)
+                            w)
+
+        (instance? BVShift expr)
+        (let [bs (lower-bv-expr ctx (:expr expr) w)
+              s (long (:shift expr))]
+          (cond
+            (zero? s) bs
+            (pos? s)
+            (if (clojure.core/>= s w)
+              (vec (repeat w false))
+              (into (vec (repeat s false)) (subvec bs 0 (clojure.core/- w s))))
+            :else
+            (let [r (clojure.core/- s)]
+              (if (clojure.core/>= r w)
+                (vec (repeat w false))
+                (into (subvec bs r w) (repeat r false))))))
+
+        (instance? BVRotate expr)
+        (let [bs (lower-bv-expr ctx (:expr expr) w)
+              s (mod (long (:shift expr)) w)]
+          (if (zero? s)
+            bs
+            (into (subvec bs (clojure.core/- w s) w) (subvec bs 0 (clojure.core/- w s)))))
+
+        (instance? BVConcat expr)
+        (let [lo-w (infer-width (:lo expr) widths)
+              hi-w (infer-width (:hi expr) widths)]
+          (when-not (clojure.core/and lo-w hi-w (clojure.core/= (clojure.core/+ (int lo-w) (int hi-w)) w))
+            (throw (ex-info "bv/concat requires explicit/declared widths summing to target width"
+                            {:hi-w hi-w :lo-w lo-w :expected w})))
+          (into (lower-bv-expr ctx (:lo expr) lo-w)
+                (lower-bv-expr ctx (:hi expr) hi-w)))
+
+        (instance? BVSlice expr)
+        (let [src-w (infer-width (:expr expr) widths)
+              lo (int (:lo expr))
+              hi (int (:hi expr))]
+          (when-not (clojure.core/and src-w (clojure.core/<= hi (int src-w))
+                                      (clojure.core/= (clojure.core/- hi lo) w))
+            (throw (ex-info "bv/slice out of bounds or width mismatch"
+                            {:src-w src-w :lo lo :hi hi :expected w})))
+          (subvec (lower-bv-expr ctx (:expr expr) src-w) lo hi))
+
+        :else
+        (throw (ex-info (str "Unsupported bitvector expression: " (pr-str expr)) {:expr expr}))))))
+
+(defn- lower-pair [ctx lhs rhs]
+  (let [{:keys [widths]} (bv-ctx ctx)
+        w (clojure.core/or (infer-width lhs widths) (infer-width rhs widths))]
+    (when-not w
+      (throw (ex-info "Cannot infer bitvector width for comparison" {:lhs lhs :rhs rhs})))
+    [(lower-bv-expr ctx lhs w) (lower-bv-expr ctx rhs w)]))
+
+(extend-protocol pb/IBooleanFormula
+  BVEq
+  (post-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (eq-bits! a b) ctx polarity)))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (eq-bits! a b) ctx polarity)))
+
+  BVNe
+  (post-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (eq-bits! a b) ctx (pb/flip-polarity polarity))))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (sat/NOT (eq-bits! a b)) ctx polarity)))
+
+  BVUlt
+  (post-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (ult-bits! ctx a b) ctx polarity)))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (ult-bits! ctx a b) ctx polarity)))
+
+  BVUle
+  (post-formula [this ctx polarity]
+    ;; a <= b  <=>  NOT (b < a)
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (ult-bits! ctx b a) ctx (pb/flip-polarity polarity))))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (sat/NOT (ult-bits! ctx b a)) ctx polarity)))
+
+  BVUgt
+  (post-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (ult-bits! ctx b a) ctx polarity)))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (ult-bits! ctx b a) ctx polarity)))
+
+  BVUge
+  (post-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/post-formula (ult-bits! ctx a b) ctx (pb/flip-polarity polarity))))
+  (reify-formula [this ctx polarity]
+    (let [[a b] (lower-pair ctx (:lhs this) (:rhs this))]
+      (pb/reify-formula (sat/NOT (ult-bits! ctx a b)) ctx polarity)))
+
+  BVBit
+  (post-formula [this ctx polarity]
+    (let [{:keys [widths]} (bv-ctx ctx)
+          w (infer-width (:expr this) widths)
+          idx (int (:idx this))
+          bs (lower-bv-expr ctx (:expr this) w)]
+      (when (clojure.core/or (neg? idx) (clojure.core/>= idx (count bs)))
+        (throw (ex-info "bv/bit index out of bounds" {:idx idx :width (count bs)})))
+      (pb/post-formula (nth bs idx) ctx polarity)))
+  (reify-formula [this ctx polarity]
+    (let [{:keys [widths]} (bv-ctx ctx)
+          w (infer-width (:expr this) widths)
+          idx (int (:idx this))
+          bs (lower-bv-expr ctx (:expr this) w)]
+      (when (clojure.core/or (neg? idx) (clojure.core/>= idx (count bs)))
+        (throw (ex-info "bv/bit index out of bounds" {:idx idx :width (count bs)})))
+      (pb/reify-formula (nth bs idx) ctx polarity))))
+
+;; ---------------------------------------------------------------------------
+;; Solving, Enumeration & Decoding for rolling-stones.bv
+;; ---------------------------------------------------------------------------
+
+(defn- compile-bv-problem [raw-items opts]
+  (let [items (if (sequential? raw-items) raw-items [raw-items])
+        widths (reduce (fn [m x]
+                         (if (decl? x)
+                           (reduce (fn [acc v] (assoc acc v (:width x))) m (:vars x))
+                           m))
+                       {}
+                       items)
+        constraints (filterv (complement decl?) items)
+        ctx (pb/make-compile-ctx {:widths widths})
+        _ (doseq [c constraints]
+            (pb/post-formula c ctx :pos))
+        obj-sense (cond (:minimize opts) :min
+                        (:maximize opts) :max
+                        :else nil)
+        obj-expr (clojure.core/or (:minimize opts) (:maximize opts))
+        obj-spec (when obj-sense
+                   (let [bs (lower-bv-expr ctx obj-expr nil)
+                         [terms offset]
+                         (reduce-kv (fn [[ts off] j l]
+                                      (cond
+                                        (false? l) [ts off]
+                                        (true? l)  [ts (+' off (pb/pow2 j))]
+                                        :else      [(conj ts [(pb/pow2 j) l]) off]))
+                                    [[] 0]
+                                    bs)]
+                     {:sense obj-sense :terms terms :offset offset}))
+        all-bv-bits (for [[v w] widths, j (range (int w))] (->BVBitLit v j))
+        compiled (assoc (pb/finalize-ctx ctx) :extra-vars all-bv-bits)
+        _ (when-let [col (first (filter #(contains? widths %) (:user-bools compiled)))]
+            (throw (ex-info (str "Variable key cannot be used as both a bitvector and a Boolean variable: "
+                                 (pr-str col))
+                            {:var col})))
+        mapped (pb/compiled->int-ir compiled obj-spec)]
+    (assoc mapped
+           :unsat? (:unsat? (:ir mapped))
+           :widths widths
+           :user-bools (:user-bools compiled))))
+
+(defn- decode-bv-solution [compiled raw-model]
+  (let [{:keys [widths user-bools sym->int]} compiled
+        true-vars (into #{} (filter pos?) raw-model)
+        m1 (reduce (fn [m [v w]]
+                     (let [val (reduce (fn [acc j]
+                                         (if (contains? true-vars (int (get sym->int (->BVBitLit v j))))
+                                           (+' acc (pb/pow2 j))
+                                           acc))
+                                       0
+                                       (range (int w)))]
+                       (assoc! m v (pb/->num val))))
+                   (transient {})
+                   widths)
+        m2 (reduce (fn [m b]
+                     (assoc! m b (contains? true-vars (int (get sym->int b)))))
+                   m1
+                   user-bools)]
+    (persistent! m2)))
+
+(defn solve
+  "Solve a collection of bitvector and Boolean constraints.
+   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :solver-fn.
+   Returns map {var-key unsigned-int-or-bool ...} with stats metadata, or nil."
+  ([constraints] (solve constraints nil))
+  ([constraints opts]
+   (b/cond
+     :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+           compiled (compile-bv-problem constraints opts)]
+     (:unsat? compiled) nil
+     :when-let [res (pb/solve-ir (:ir compiled) (assoc opts :objective (:int-obj compiled)))]
+     (with-meta (decode-bv-solution compiled (:model res))
+                (:stats res)))))
+
+(defn solutions
+  "Return lazy sequence of distinct solutions (maps with stats metadata) for
+   bitvector and Boolean constraints."
+  ([constraints] (solutions constraints nil))
+  ([constraints opts]
+   (b/cond
+     :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+           compiled (compile-bv-problem constraints opts)]
+     (:unsat? compiled) ()
+     :let [{:keys [ir widths user-bools sym->int]} compiled
+           primary-syms (clojure.core/concat (for [[v w] widths, j (range (int w))] (->BVBitLit v j))
+                                             user-bools)
+           block-ids (into [] (keep sym->int) primary-syms)]
+     (map (fn [res]
+            (with-meta (decode-bv-solution compiled (:model res))
+                       (:stats res)))
+          (pb/solutions-ir ir (assoc opts :block-vars block-ids))))))

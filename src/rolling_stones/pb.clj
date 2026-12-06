@@ -1,0 +1,1334 @@
+(ns rolling-stones.pb
+  (:refer-clojure :exclude [<= >= =])
+  (:require [better-cond.core :as b]
+            [rolling-stones.sat :as sat])
+  (:import [java.math BigInteger]
+           [org.sat4j.core Vec VecInt]
+           [org.sat4j.minisat.core Solver SolverStats]
+           [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
+           [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]))
+
+;; ---------------------------------------------------------------------------
+;; Data types
+;; ---------------------------------------------------------------------------
+
+(defrecord PBConstraint [op terms rhs])
+
+(defn <=
+  "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) <= rhs.
+   terms is a collection of [coeff literal] pairs."
+  [terms rhs]
+  (->PBConstraint :<= (vec terms) rhs))
+
+(defn >=
+  "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) >= rhs.
+   terms is a collection of [coeff literal] pairs."
+  [terms rhs]
+  (->PBConstraint :>= (vec terms) rhs))
+
+(defn =
+  "Construct a Pseudo-Boolean equality sum(c_i * lit_i) = rhs.
+   terms is a collection of [coeff literal] pairs."
+  [terms rhs]
+  (->PBConstraint := (vec terms) rhs))
+
+(defn pb-constraint?
+  "Returns true if x is a PBConstraint."
+  [x]
+  (instance? PBConstraint x))
+
+(defrecord AuxVar [id])
+
+(defn aux-var?
+  "Returns true if x is an internal auxiliary variable introduced during compilation."
+  [x]
+  (let [v (if (sat/not? x) (:literal x) x)]
+    (instance? AuxVar v)))
+
+;; ---------------------------------------------------------------------------
+;; Numeric & Sat4j boundary helpers
+;; ---------------------------------------------------------------------------
+
+(defn ^BigInteger ->bigint
+  "Convert a Clojure integer / BigInt / BigInteger to java.math.BigInteger
+   (used only at the Sat4j-PB Java boundary)."
+  [n]
+  (cond
+    (instance? BigInteger n) n
+    (instance? clojure.lang.BigInt n) (.toBigInteger ^clojure.lang.BigInt n)
+    (integer? n) (BigInteger/valueOf (long n))
+    :else (biginteger n)))
+
+(defn ->num
+  "Normalize an integer (including java.math.BigInteger) to Clojure long or BigInt."
+  [n]
+  (cond
+    (instance? BigInteger n)
+    (let [^BigInteger b n]
+      (if (and (clojure.core/<= (.compareTo b (BigInteger/valueOf Long/MAX_VALUE)) 0)
+               (clojure.core/>= (.compareTo b (BigInteger/valueOf Long/MIN_VALUE)) 0))
+        (.longValue b)
+        (bigint b)))
+
+    (instance? clojure.lang.BigInt n)
+    (let [^clojure.lang.BigInt bi n]
+      (if (nil? (.bipart bi))
+        (.lpart bi)
+        (->num (.bipart bi))))
+
+    :else n))
+
+(defn bit-length
+  "Number of bits needed to represent non-negative integer n."
+  ^long [n]
+  (.bitLength (->bigint n)))
+
+(defn pow2
+  "Exact 2^j as a Clojure long (or BigInt if j >= 62)."
+  [j]
+  (let [j (int j)]
+    (if (clojure.core/< j 62)
+      (bit-shift-left 1 j)
+      (->num (.shiftLeft BigInteger/ONE j)))))
+
+(defn- abs-num [n]
+  (if (neg? n) (-' n) n))
+
+(defn- gcd-num [a b]
+  (loop [a (abs-num a)
+         b (abs-num b)]
+    (if (zero? b) a (recur b (rem a b)))))
+
+(defn- ceil-div
+  "Exact ceil(a / b) for positive integers a, b."
+  [a b]
+  (quot (+' a (dec' b)) b))
+
+(defn- ^VecInt vec-int [coll]
+  (VecInt. (int-array coll)))
+
+(defn- ^Vec vec-bigint [coll]
+  (let [^"[Ljava.math.BigInteger;" arr (into-array BigInteger (map ->bigint coll))]
+    (Vec. arr)))
+
+(defn- stats-map [^ISolver solver]
+  (if (instance? Solver solver)
+    (let [^SolverStats stats (.getStats ^Solver solver)]
+      {:starts (.getStarts stats)
+       :decisions (.getDecisions stats)
+       :propagations (.getPropagations stats)
+       :inspects (.getInspects stats)
+       :shortcuts (.getShortcuts stats)
+       :conflicts (.getConflicts stats)
+       :learned-literals (.getLearnedliterals stats)
+       :learned-clauses (.getLearnedclauses stats)
+       :ignored-clauses (.getIgnoredclauses stats)
+       :learned-binary-clauses (.getLearnedbinaryclauses stats)
+       :learned-ternary-clauses (.getLearnedternaryclauses stats)
+       :root-simplifications (.getRootSimplifications stats)
+       :reduced-literals (.getReducedliterals stats)
+       :changed-reason (.getChangedreason stats)
+       :reduced-db (.getReduceddb stats)
+       :update-lbd (.getUpdateLBD stats)
+       :imported-units (.getImportedUnits stats)})
+    (into {} (for [[k v] (.getStat solver)] [(keyword k) v]))))
+
+(defn- configure-timeout! [^ISolver solver timeout]
+  (if timeout
+    (if sat/*timeout-on-conflicts*
+      (.setTimeoutOnConflicts solver (int timeout))
+      (.setTimeoutMs solver (long timeout)))
+    (.setTimeoutOnConflicts solver Integer/MAX_VALUE)))
+
+(defn- set-timeout-atom! [timeout-atom]
+  (when timeout-atom
+    (reset! timeout-atom true))
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Linear & PB normalization
+;; ---------------------------------------------------------------------------
+
+(defn normalize-linear-expr
+  "Normalize an expression `offset + sum(c_i * lit_i)` into strictly positive
+   integer weights over distinct variables.
+   var-fn extracts the underlying variable from a literal,
+   neg?-fn checks if a literal is negated,
+   negate-fn returns the negated literal.
+   Returns {:terms [[coeff lit] ...] :const n :weight-sum w}."
+  [terms offset var-fn neg?-fn negate-fn]
+  (let [init-const (->num offset)
+        [var->coeff const]
+        (reduce
+          (fn [[m cacc] [coeff lit]]
+            (let [c (->num coeff)]
+              (cond
+                (zero? c) [m cacc]
+                (true? lit)  [m (+' cacc c)]
+                (false? lit) [m cacc]
+                (neg?-fn lit)
+                (let [v (var-fn lit)
+                      nxt (-' (get m v 0) c)]
+                  [(if (zero? nxt) (dissoc m v) (assoc m v nxt))
+                   (+' cacc c)])
+                :else
+                (let [v (var-fn lit)
+                      nxt (+' (get m v 0) c)]
+                  [(if (zero? nxt) (dissoc m v) (assoc m v nxt))
+                   cacc]))))
+          [{} init-const]
+          terms)]
+    (loop [kvs (seq var->coeff)
+           pos-terms (transient [])
+           pos-const const
+           wsum (num 0)]
+      (if-let [[v c] (first kvs)]
+        (if (pos? c)
+          (recur (next kvs)
+                 (conj! pos-terms [c v])
+                 pos-const
+                 (+' wsum c))
+          (let [ac (-' c)]
+            (recur (next kvs)
+                   (conj! pos-terms [ac (negate-fn v)])
+                   (-' pos-const ac)
+                   (+' wsum ac))))
+        {:terms (persistent! pos-terms)
+         :const pos-const
+         :weight-sum wsum}))))
+
+(defn- gcd-terms [terms]
+  (reduce (fn [g [c _]]
+            (if (clojure.core/= g 1)
+              (reduced 1)
+              (gcd-num g c)))
+          0
+          terms))
+
+(defn normalize-ge
+  "Normalize `sum(c_i * lit_i) >= rhs` to positive-coeff >= form.
+   Returns one of:
+     {:status :tautology}
+     {:status :contradiction}
+     {:status :ok :terms [[coeff lit] ...] :rhs k :weight-sum w}"
+  [terms rhs var-fn neg?-fn negate-fn]
+  (b/cond
+    :let [{:keys [terms const weight-sum]}
+          (normalize-linear-expr terms 0 var-fn neg?-fn negate-fn)
+          k (-' (->num rhs) const)]
+    (clojure.core/<= k 0) {:status :tautology}
+    (clojure.core/> k weight-sum) {:status :contradiction}
+    :let [g (gcd-terms terms)]
+    (clojure.core/<= g 1) {:status :ok :terms terms :rhs k :weight-sum weight-sum}
+    :let [k' (ceil-div k g)
+          w' (quot weight-sum g)]
+    (clojure.core/> k' w') {:status :contradiction}
+    {:status :ok
+     :terms (mapv (fn [[c l]] [(quot c g) l]) terms)
+     :rhs k'
+     :weight-sum w'}))
+
+(defn normalize-le
+  "Normalize `sum(c_i * lit_i) <= rhs` to positive-coeff >= form."
+  [terms rhs var-fn neg?-fn negate-fn]
+  (let [neg-terms (mapv (fn [[c l]] [(-' (->num c)) l]) terms)
+        neg-rhs (-' (->num rhs))]
+    (normalize-ge neg-terms neg-rhs var-fn neg?-fn negate-fn)))
+
+(defn normalize-pb-constraint
+  "Normalize a PBConstraint into a vector of positive-coeff >= specs,
+   or :tautology / :contradiction."
+  [^PBConstraint pbc var-fn neg?-fn negate-fn]
+  (case (:op pbc)
+    :>=
+    (let [res (normalize-ge (:terms pbc) (:rhs pbc) var-fn neg?-fn negate-fn)]
+      (case (:status res)
+        :tautology :tautology
+        :contradiction :contradiction
+        [res]))
+    :<=
+    (let [res (normalize-le (:terms pbc) (:rhs pbc) var-fn neg?-fn negate-fn)]
+      (case (:status res)
+        :tautology :tautology
+        :contradiction :contradiction
+        [res]))
+    :=
+    (let [ge (normalize-ge (:terms pbc) (:rhs pbc) var-fn neg?-fn negate-fn)
+          le (normalize-le (:terms pbc) (:rhs pbc) var-fn neg?-fn negate-fn)]
+      (cond
+        (or (clojure.core/= (:status ge) :contradiction)
+            (clojure.core/= (:status le) :contradiction))
+        :contradiction
+
+        (and (clojure.core/= (:status ge) :tautology)
+             (clojure.core/= (:status le) :tautology))
+        :tautology
+
+        (clojure.core/= (:status ge) :tautology) [le]
+        (clojure.core/= (:status le) :tautology) [ge]
+        :else [ge le]))))
+
+(defn- int-var-fn [lit] (Math/abs (int lit)))
+(defn- int-neg?-fn [lit] (neg? (int lit)))
+(defn- int-negate-fn [lit] (- (int lit)))
+
+(defn- sym-var-fn [lit] (if (sat/not? lit) (:literal lit) lit))
+(defn- sym-neg?-fn [lit] (sat/not? lit))
+(defn- sym-negate-fn [lit] (sat/negate lit))
+
+;; ---------------------------------------------------------------------------
+;; Polarity-aware compilation context & protocol
+;; ---------------------------------------------------------------------------
+
+(defn flip-polarity [pol]
+  (case pol
+    :pos :neg
+    :neg :pos
+    :both :both))
+
+(defn make-compile-ctx
+  "Create a fresh compilation context for polarity-aware lowering."
+  ([] (make-compile-ctx nil))
+  ([ext]
+   {:clauses    (volatile! (transient []))
+    :cards      (volatile! (transient []))
+    :pbs        (volatile! (transient []))
+    :unsat?     (volatile! false)
+    :aux-ctr    (volatile! 0)
+    :user-bools (volatile! (transient #{}))
+    :ext        ext}))
+
+(defn ctx-unsat! [ctx]
+  (vreset! (:unsat? ctx) true)
+  nil)
+
+(defn ctx-unsat? [ctx]
+  @(:unsat? ctx))
+
+(defn fresh-aux! [ctx]
+  (->AuxVar (vswap! (:aux-ctr ctx) inc)))
+
+(defn record-user-bool! [ctx v]
+  (when-not (or (aux-var? v) (sat/temporary? v))
+    (vswap! (:user-bools ctx) conj! v)))
+
+(defn emit-clause!
+  "Emit a symbolic CNF clause, performing boolean constant folding."
+  [ctx lits]
+  (when-not @(:unsat? ctx)
+    (loop [ls (seq lits)
+           acc (transient [])
+           seen (transient #{})]
+      (if ls
+        (let [l (first ls)]
+          (cond
+            (true? l) nil ; clause is satisfied
+            (false? l) (recur (next ls) acc seen)
+            (contains? seen (sat/negate l)) nil ; tautology (x or !x)
+            (contains? seen l) (recur (next ls) acc seen)
+            :else (recur (next ls) (conj! acc l) (conj! seen l))))
+        (let [cl (persistent! acc)]
+          (if (empty? cl)
+            (ctx-unsat! ctx)
+            (vswap! (:clauses ctx) conj! cl)))))))
+
+(defn emit-card!
+  "Emit a native rolling-stones.core/Constraint over plain symbolic literals."
+  [ctx constraint]
+  (when-not @(:unsat? ctx)
+    (vswap! (:cards ctx) conj! constraint)))
+
+(defn emit-pb-ge!
+  "Emit a normalized positive-coeff PB inequality {:terms [[coeff lit] ...] :rhs k}."
+  [ctx norm]
+  (b/cond
+    @(:unsat? ctx) nil
+    (clojure.core/= (:status norm) :tautology) nil
+    (clojure.core/= (:status norm) :contradiction) (ctx-unsat! ctx)
+    :let [terms (:terms norm)
+          rhs (:rhs norm)]
+    ;; All coefficients equal 1 -> pure cardinality or clause!
+    (every? (fn [[c _]] (clojure.core/= c 1)) terms)
+    (let [lits (mapv second terms)
+          k (int rhs)]
+      (cond
+        (clojure.core/= k 1) (emit-clause! ctx lits)
+        (clojure.core/= k (count lits)) (doseq [l lits] (emit-clause! ctx [l]))
+        :else (emit-card! ctx (sat/at-least k lits))))
+    (vswap! (:pbs ctx) conj! norm)))
+
+(defn finalize-ctx [ctx]
+  {:unsat?     @(:unsat? ctx)
+   :clauses    (persistent! @(:clauses ctx))
+   :cards      (persistent! @(:cards ctx))
+   :pbs        (persistent! @(:pbs ctx))
+   :user-bools (persistent! @(:user-bools ctx))})
+
+(defprotocol IBooleanFormula
+  (post-formula [this ctx polarity]
+    "Assert this formula holds (:pos) or fails (:neg) directly in ctx.")
+  (reify-formula [this ctx polarity]
+    "Return a symbolic literal (or boolean true/false) representing this formula under polarity (:pos, :neg, or :both)."))
+
+;; Helper to check if a collection of literals has distinct underlying variables
+(defn- distinct-vars? [lits]
+  (let [vars (map sym-var-fn lits)]
+    (clojure.core/= (count vars) (count (set vars)))))
+
+;; Emit guarded PB constraint: (OR guard-lits (sum c_i * lit_i >= rhs))
+;; i.e., rhs * g_1 + ... + rhs * g_m + sum c_i * lit_i >= rhs
+(defn emit-guarded-pb-ge! [ctx guard-lits norm]
+  (when-not @(:unsat? ctx)
+    (case (:status norm)
+      :tautology nil
+      :contradiction (emit-clause! ctx guard-lits)
+      :ok
+      (let [k (:rhs norm)
+            guarded-terms (into (mapv (fn [g] [k g]) guard-lits) (:terms norm))
+            combined (normalize-ge guarded-terms k sym-var-fn sym-neg?-fn sym-negate-fn)]
+        (emit-pb-ge! ctx combined)))))
+
+;; Reify a normalized positive-coeff PB >= constraint under polarity (:pos, :neg, :both)
+(defn reify-norm-pb-ge! [ctx norm polarity]
+  (b/cond
+    (clojure.core/= (:status norm) :tautology) true
+    (clojure.core/= (:status norm) :contradiction) false
+    :let [terms (:terms norm)
+          k (:rhs norm)
+          w (:weight-sum norm)]
+    ;; 1 * l >= 1 is literally just l!
+    (and (clojure.core/= (count terms) 1)
+         (clojure.core/= (first (first terms)) 1)
+         (clojure.core/= k 1))
+    (second (first terms))
+    :let [r (fresh-aux! ctx)]
+    ;; Forward: r => (sum c_i l_i >= k)  <=>  k * (!r) + sum c_i l_i >= k
+    :do (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+          (emit-guarded-pb-ge! ctx [(sat/negate r)] norm))
+    ;; Reverse: (sum c_i l_i >= k) => r  <=>  (!r) => (sum c_i l_i <= k - 1)
+    ;; <=> (w - k + 1) * r + sum c_i (!l_i) >= w - k + 1
+    :do (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+          (let [rev-k (inc' (-' w k))
+                rev-terms (into [[rev-k r]]
+                                (map (fn [[c l]] [c (sat/negate l)]) terms))
+                rev-norm (normalize-ge rev-terms rev-k sym-var-fn sym-neg?-fn sym-negate-fn)]
+            (emit-pb-ge! ctx rev-norm)))
+    r))
+
+;; Convert a Constraint (at-least / at-most) to a normalized PB >= spec (or nil if :exactly)
+(defn- reify-constraint-lits [ctx lits child-pol]
+  (mapv #(reify-formula % ctx child-pol) lits))
+
+(defn- constraint->norm-ge [ctx c polarity]
+  (let [t (:type c)
+        n (long (:n c))
+        lits (:literals c)]
+    (case t
+      :at-least
+      (if (clojure.core/= polarity :pos)
+        (let [rlits (reify-constraint-lits ctx lits :pos)]
+          (normalize-ge (mapv (fn [l] [1 l]) rlits) n
+                        sym-var-fn sym-neg?-fn sym-negate-fn))
+        (let [rlits (reify-constraint-lits ctx lits :neg)]
+          (normalize-le (mapv (fn [l] [1 l]) rlits) (dec n)
+                        sym-var-fn sym-neg?-fn sym-negate-fn)))
+      :at-most
+      (if (clojure.core/= polarity :pos)
+        (let [rlits (reify-constraint-lits ctx lits :neg)]
+          (normalize-le (mapv (fn [l] [1 l]) rlits) n
+                        sym-var-fn sym-neg?-fn sym-negate-fn))
+        (let [rlits (reify-constraint-lits ctx lits :pos)]
+          (normalize-ge (mapv (fn [l] [1 l]) rlits) (inc n)
+                        sym-var-fn sym-neg?-fn sym-negate-fn)))
+      nil)))
+
+(defn- reify-pb-terms [ctx terms op polarity]
+  ;; op is :>=, :<=, or :=
+  (mapv (fn [[coeff expr]]
+          (let [c (->num coeff)
+                child-pol (cond
+                            (clojure.core/= op :=) :both
+                            (clojure.core/= polarity :both) :both
+                            (zero? c) :pos
+                            :else
+                            (let [same-sign? (if (clojure.core/= op :>=) (pos? c) (neg? c))]
+                              (if same-sign? polarity (flip-polarity polarity))))]
+            [c (reify-formula expr ctx child-pol)]))
+        terms))
+
+(defn- pb->norm-ge [ctx ^PBConstraint pbc polarity]
+  (case (:op pbc)
+    :>=
+    (if (clojure.core/= polarity :pos)
+      (let [rterms (reify-pb-terms ctx (:terms pbc) :>= :pos)]
+        (normalize-ge rterms (:rhs pbc) sym-var-fn sym-neg?-fn sym-negate-fn))
+      (let [rterms (reify-pb-terms ctx (:terms pbc) :>= :neg)]
+        (normalize-le rterms (dec' (->num (:rhs pbc)))
+                      sym-var-fn sym-neg?-fn sym-negate-fn)))
+    :<=
+    (if (clojure.core/= polarity :pos)
+      (let [rterms (reify-pb-terms ctx (:terms pbc) :<= :pos)]
+        (normalize-le rterms (:rhs pbc) sym-var-fn sym-neg?-fn sym-negate-fn))
+      (let [rterms (reify-pb-terms ctx (:terms pbc) :<= :neg)]
+        (normalize-ge rterms (inc' (->num (:rhs pbc)))
+                      sym-var-fn sym-neg?-fn sym-negate-fn)))
+    nil))
+
+(defprotocol IGuardedPB
+  (single-pb-ineq? [this]
+    "Pure predicate: true if this formula lowers to a single PB >= inequality under :pos or :neg.")
+  (as-norm-ge [this ctx polarity]
+    "Lower this single PB inequality under polarity (:pos or :neg) to a normalized PB >= spec."))
+
+(extend-protocol IGuardedPB
+  Object
+  (single-pb-ineq? [_] false)
+  (as-norm-ge [_ _ _] nil)
+
+  rolling_stones.sat.Not
+  (single-pb-ineq? [this] (single-pb-ineq? (:literal this)))
+  (as-norm-ge [this ctx polarity] (as-norm-ge (:literal this) ctx (flip-polarity polarity)))
+
+  rolling_stones.sat.Constraint
+  (single-pb-ineq? [this]
+    (or (clojure.core/= (:type this) :at-least)
+        (clojure.core/= (:type this) :at-most)))
+  (as-norm-ge [this ctx polarity]
+    (constraint->norm-ge ctx this polarity))
+
+  PBConstraint
+  (single-pb-ineq? [this]
+    (or (clojure.core/= (:op this) :>=)
+        (clojure.core/= (:op this) :<=)))
+  (as-norm-ge [this ctx polarity]
+    (pb->norm-ge ctx this polarity)))
+
+(defn- flatten-or-disjuncts [exprs]
+  (mapcat (fn [e]
+            (cond
+              (sat/or? e) (flatten-or-disjuncts (:literals e))
+              (sat/imp? e) (flatten-or-disjuncts [(sat/NOT (:literal1 e)) (:literal2 e)])
+              :else [e]))
+          exprs))
+
+(defn- post-or-pos! [ctx exprs]
+  (b/cond
+    :let [flat (vec (flatten-or-disjuncts exprs))
+          ineq-idxs (keep-indexed (fn [idx e] (when (single-pb-ineq? e) idx)) flat)]
+    ;; Standard disjunction when not a single PB inequality
+    (not= (count ineq-idxs) 1)
+    (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat))
+    ;; Zero-Tseitin guarded PB constraint!
+    :let [ineq-idx (first ineq-idxs)
+          node (flat ineq-idx)
+          other-exprs (keep-indexed (fn [i e] (when (not= i ineq-idx) e)) flat)
+          guard-lits (mapv #(reify-formula % ctx :pos) other-exprs)]
+    (some true? guard-lits) nil
+    :let [clean-guards (filterv #(not (false? %)) guard-lits)
+          norm (as-norm-ge node ctx :pos)]
+    (nil? norm) (emit-clause! ctx (conj clean-guards (reify-formula node ctx :pos)))
+    (empty? clean-guards) (emit-pb-ge! ctx norm)
+    (emit-guarded-pb-ge! ctx clean-guards norm)))
+
+(defn- post-eq-neg!
+  "Assert (sum c_i l_i != rhs) via 1 aux var and 2 guarded PB constraints."
+  [ctx terms rhs]
+  (b/cond
+    :let [r (->num rhs)
+          lt-norm (normalize-le terms (dec' r) sym-var-fn sym-neg?-fn sym-negate-fn)
+          gt-norm (normalize-ge terms (inc' r) sym-var-fn sym-neg?-fn sym-negate-fn)]
+    (or (clojure.core/= (:status lt-norm) :tautology)
+        (clojure.core/= (:status gt-norm) :tautology))
+    nil
+    (and (clojure.core/= (:status lt-norm) :contradiction)
+         (clojure.core/= (:status gt-norm) :contradiction))
+    (ctx-unsat! ctx)
+    (clojure.core/= (:status lt-norm) :contradiction)
+    (emit-pb-ge! ctx gt-norm)
+    (clojure.core/= (:status gt-norm) :contradiction)
+    (emit-pb-ge! ctx lt-norm)
+    :let [aux (fresh-aux! ctx)]
+    :do (emit-guarded-pb-ge! ctx [(sat/negate aux)] lt-norm)
+    (emit-guarded-pb-ge! ctx [aux] gt-norm)))
+
+(defn- reify-eq!
+  "Reify (sum c_i l_i = rhs) under polarity (:pos, :neg, :both)."
+  [ctx terms rhs polarity]
+  (let [ge-norm (normalize-ge terms rhs sym-var-fn sym-neg?-fn sym-negate-fn)
+        le-norm (normalize-le terms rhs sym-var-fn sym-neg?-fn sym-negate-fn)]
+    (cond
+      (or (clojure.core/= (:status ge-norm) :contradiction)
+          (clojure.core/= (:status le-norm) :contradiction))
+      false
+
+      (and (clojure.core/= (:status ge-norm) :tautology)
+           (clojure.core/= (:status le-norm) :tautology))
+      true
+
+      (clojure.core/= (:status ge-norm) :tautology)
+      (reify-norm-pb-ge! ctx le-norm polarity)
+
+      (clojure.core/= (:status le-norm) :tautology)
+      (reify-norm-pb-ge! ctx ge-norm polarity)
+
+      (clojure.core/= polarity :pos)
+      ;; Positive half-reification: r => (sum >= rhs) AND r => (sum <= rhs), 0 extra aux vars!
+      (let [r (fresh-aux! ctx)]
+        (emit-guarded-pb-ge! ctx [(sat/negate r)] ge-norm)
+        (emit-guarded-pb-ge! ctx [(sat/negate r)] le-norm)
+        r)
+
+      :else
+      ;; :neg or :both -> r <=> (r_ge /\ r_le)
+      (let [r-ge (reify-norm-pb-ge! ctx ge-norm polarity)
+            r-le (reify-norm-pb-ge! ctx le-norm polarity)]
+        (reify-formula (sat/AND r-ge r-le) ctx polarity)))))
+
+(extend-protocol IBooleanFormula
+  Boolean
+  (post-formula [this ctx polarity]
+    (when (or (and (clojure.core/= polarity :pos) (false? this))
+              (and (clojure.core/= polarity :neg) (true? this)))
+      (ctx-unsat! ctx)))
+  (reify-formula [this _ctx _polarity]
+    this)
+
+  Object
+  (post-formula [this ctx polarity]
+    (record-user-bool! ctx this)
+    (emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))
+  (reify-formula [this ctx _polarity]
+    (record-user-bool! ctx this)
+    this)
+
+  rolling_stones.sat.Not
+  (post-formula [this ctx polarity]
+    (post-formula (:literal this) ctx (flip-polarity polarity)))
+  (reify-formula [this ctx polarity]
+    (let [l (reify-formula (:literal this) ctx (flip-polarity polarity))]
+      (cond
+        (true? l) false
+        (false? l) true
+        :else (sat/negate l))))
+
+  rolling_stones.sat.And
+  (post-formula [this ctx polarity]
+    (if (clojure.core/= polarity :pos)
+      (doseq [e (:literals this)]
+        (post-formula e ctx :pos))
+      (post-or-pos! ctx (mapv sat/NOT (:literals this)))))
+  (reify-formula [this ctx polarity]
+    (let [ls (mapv #(reify-formula % ctx polarity) (:literals this))]
+      (cond
+        (some false? ls) false
+        :else
+        (let [clean (filterv #(not (true? %)) ls)]
+          (case (count clean)
+            0 true
+            1 (first clean)
+            (let [r (fresh-aux! ctx)]
+              (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+                (doseq [l clean]
+                  (emit-clause! ctx [(sat/negate r) l])))
+              (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+                (emit-clause! ctx (into [r] (map sat/negate clean))))
+              r))))))
+
+  rolling_stones.sat.Or
+  (post-formula [this ctx polarity]
+    (if (clojure.core/= polarity :pos)
+      (post-or-pos! ctx (:literals this))
+      (doseq [e (:literals this)]
+        (post-formula e ctx :neg))))
+  (reify-formula [this ctx polarity]
+    (let [ls (mapv #(reify-formula % ctx polarity) (:literals this))]
+      (cond
+        (some true? ls) true
+        :else
+        (let [clean (filterv #(not (false? %)) ls)]
+          (case (count clean)
+            0 false
+            1 (first clean)
+            (let [r (fresh-aux! ctx)]
+              (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+                (emit-clause! ctx (into [(sat/negate r)] clean)))
+              (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+                (doseq [l clean]
+                  (emit-clause! ctx [r (sat/negate l)])))
+              r))))))
+
+  rolling_stones.sat.Imp
+  (post-formula [this ctx polarity]
+    (if (clojure.core/= polarity :pos)
+      (post-or-pos! ctx [(sat/NOT (:literal1 this)) (:literal2 this)])
+      (do
+        (post-formula (:literal1 this) ctx :pos)
+        (post-formula (:literal2 this) ctx :neg))))
+  (reify-formula [this ctx polarity]
+    (let [la (reify-formula (:literal1 this) ctx (flip-polarity polarity))
+          lb (reify-formula (:literal2 this) ctx polarity)]
+      (cond
+        (or (false? la) (true? lb)) true
+        (true? la) lb
+        (false? lb) (sat/negate la)
+        :else
+        (let [r (fresh-aux! ctx)]
+          (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+            (emit-clause! ctx [(sat/negate r) (sat/negate la) lb]))
+          (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+            (emit-clause! ctx [r la])
+            (emit-clause! ctx [r (sat/negate lb)]))
+          r))))
+
+  rolling_stones.sat.Iff
+  (post-formula [this ctx polarity]
+    (let [la (reify-formula (:literal1 this) ctx :both)
+          lb (reify-formula (:literal2 this) ctx :both)
+          nla (cond (true? la) false (false? la) true :else (sat/negate la))
+          nlb (cond (true? lb) false (false? lb) true :else (sat/negate lb))]
+      (if (clojure.core/= polarity :pos)
+        (do
+          (emit-clause! ctx [nla lb])
+          (emit-clause! ctx [la nlb]))
+        (do
+          (emit-clause! ctx [la lb])
+          (emit-clause! ctx [nla nlb])))))
+  (reify-formula [this ctx polarity]
+    (let [la (reify-formula (:literal1 this) ctx :both)
+          lb (reify-formula (:literal2 this) ctx :both)]
+      (cond
+        (true? la) lb
+        (false? la) (if (boolean? lb) (not lb) (sat/negate lb))
+        (true? lb) la
+        (false? lb) (sat/negate la)
+        :else
+        (let [r (fresh-aux! ctx)]
+          (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+            (emit-clause! ctx [(sat/negate r) (sat/negate la) lb])
+            (emit-clause! ctx [(sat/negate r) la (sat/negate lb)]))
+          (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+            (emit-clause! ctx [r la lb])
+            (emit-clause! ctx [r (sat/negate la) (sat/negate lb)]))
+          r))))
+
+  rolling_stones.sat.Xor
+  (post-formula [this ctx polarity]
+    (let [la (reify-formula (:literal1 this) ctx :both)
+          lb (reify-formula (:literal2 this) ctx :both)
+          nla (cond (true? la) false (false? la) true :else (sat/negate la))
+          nlb (cond (true? lb) false (false? lb) true :else (sat/negate lb))]
+      (if (clojure.core/= polarity :pos)
+        (do
+          (emit-clause! ctx [la lb])
+          (emit-clause! ctx [nla nlb]))
+        (do
+          (emit-clause! ctx [nla lb])
+          (emit-clause! ctx [la nlb])))))
+  (reify-formula [this ctx polarity]
+    (let [la (reify-formula (:literal1 this) ctx :both)
+          lb (reify-formula (:literal2 this) ctx :both)]
+      (cond
+        (false? la) lb
+        (true? la) (if (boolean? lb) (not lb) (sat/negate lb))
+        (false? lb) la
+        (true? lb) (sat/negate la)
+        :else
+        (let [r (fresh-aux! ctx)]
+          (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+            (emit-clause! ctx [(sat/negate r) (sat/negate la) (sat/negate lb)])
+            (emit-clause! ctx [(sat/negate r) la lb]))
+          (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+            (emit-clause! ctx [r (sat/negate la) lb])
+            (emit-clause! ctx [r la (sat/negate lb)]))
+          r))))
+
+  rolling_stones.sat.Constraint
+  (post-formula [this ctx polarity]
+    (let [t (:type this)
+          n (long (:n this))
+          lits (:literals this)]
+      (cond
+        (and (clojure.core/= t :at-least) (clojure.core/= polarity :pos))
+        (let [rlits (reify-constraint-lits ctx lits :pos)
+              trues (count (filter true? rlits))
+              rem (filterv #(not (boolean? %)) rlits)
+              k (- n trues)]
+          (cond
+            (clojure.core/<= k 0) nil
+            (clojure.core/> k (count rem)) (ctx-unsat! ctx)
+            (not (distinct-vars? rem))
+            (emit-pb-ge! ctx (normalize-ge (mapv (fn [l] [1 l]) rem) k
+                                           sym-var-fn sym-neg?-fn sym-negate-fn))
+            (clojure.core/= k 1) (emit-clause! ctx rem)
+            (clojure.core/= k (count rem)) (doseq [l rem] (emit-clause! ctx [l]))
+            :else (emit-card! ctx (sat/at-least k rem))))
+
+        (and (clojure.core/= t :at-least) (clojure.core/= polarity :neg))
+        (post-formula (sat/at-most (dec n) lits) ctx :pos)
+
+        (and (clojure.core/= t :at-most) (clojure.core/= polarity :pos))
+        (let [rlits (reify-constraint-lits ctx lits :neg)
+              trues (count (filter true? rlits))
+              rem (filterv #(not (boolean? %)) rlits)
+              k (- n trues)]
+          (cond
+            (neg? k) (ctx-unsat! ctx)
+            (clojure.core/>= k (count rem)) nil
+            (not (distinct-vars? rem))
+            (emit-pb-ge! ctx (normalize-le (mapv (fn [l] [1 l]) rem) k
+                                           sym-var-fn sym-neg?-fn sym-negate-fn))
+            (zero? k) (doseq [l rem] (emit-clause! ctx [(sat/negate l)]))
+            :else (emit-card! ctx (sat/at-most k rem))))
+
+        (and (clojure.core/= t :at-most) (clojure.core/= polarity :neg))
+        (post-formula (sat/at-least (inc n) lits) ctx :pos)
+
+        (and (clojure.core/= t :exactly) (clojure.core/= polarity :pos))
+        (let [rlits (reify-constraint-lits ctx lits :both)
+              trues (count (filter true? rlits))
+              rem (filterv #(not (boolean? %)) rlits)
+              k (- n trues)]
+          (cond
+            (or (neg? k) (clojure.core/> k (count rem))) (ctx-unsat! ctx)
+            (not (distinct-vars? rem))
+            (let [terms (mapv (fn [l] [1 l]) rem)]
+              (emit-pb-ge! ctx (normalize-ge terms k sym-var-fn sym-neg?-fn sym-negate-fn))
+              (emit-pb-ge! ctx (normalize-le terms k sym-var-fn sym-neg?-fn sym-negate-fn)))
+            (zero? k) (doseq [l rem] (emit-clause! ctx [(sat/negate l)]))
+            (clojure.core/= k (count rem)) (doseq [l rem] (emit-clause! ctx [l]))
+            :else (emit-card! ctx (sat/exactly k rem))))
+
+        (and (clojure.core/= t :exactly) (clojure.core/= polarity :neg))
+        (let [rlits (reify-constraint-lits ctx lits :both)
+              terms (mapv (fn [l] [1 l]) rlits)]
+          (post-eq-neg! ctx terms n)))))
+
+  (reify-formula [this ctx polarity]
+    (let [t (:type this)
+          n (long (:n this))
+          lits (:literals this)]
+      (case t
+        :at-least
+        (let [rlits (reify-constraint-lits ctx lits polarity)
+              norm (normalize-ge (mapv (fn [l] [1 l]) rlits) n
+                                 sym-var-fn sym-neg?-fn sym-negate-fn)]
+          (reify-norm-pb-ge! ctx norm polarity))
+
+        :at-most
+        (let [rlits (reify-constraint-lits ctx lits (flip-polarity polarity))
+              norm (normalize-le (mapv (fn [l] [1 l]) rlits) n
+                                 sym-var-fn sym-neg?-fn sym-negate-fn)]
+          (reify-norm-pb-ge! ctx norm polarity))
+
+        :exactly
+        (let [rlits (reify-constraint-lits ctx lits :both)
+              terms (mapv (fn [l] [1 l]) rlits)]
+          (reify-eq! ctx terms n polarity)))))
+
+  PBConstraint
+  (post-formula [this ctx polarity]
+    (case (:op this)
+      :>=
+      (if (clojure.core/= polarity :pos)
+        (let [rterms (reify-pb-terms ctx (:terms this) :>= :pos)]
+          (emit-pb-ge! ctx (normalize-ge rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn)))
+        (let [rterms (reify-pb-terms ctx (:terms this) :>= :neg)]
+          (emit-pb-ge! ctx (normalize-le rterms (dec' (->num (:rhs this)))
+                                         sym-var-fn sym-neg?-fn sym-negate-fn))))
+      :<=
+      (if (clojure.core/= polarity :pos)
+        (let [rterms (reify-pb-terms ctx (:terms this) :<= :pos)]
+          (emit-pb-ge! ctx (normalize-le rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn)))
+        (let [rterms (reify-pb-terms ctx (:terms this) :<= :neg)]
+          (emit-pb-ge! ctx (normalize-ge rterms (inc' (->num (:rhs this)))
+                                         sym-var-fn sym-neg?-fn sym-negate-fn))))
+      :=
+      (let [rterms (reify-pb-terms ctx (:terms this) := :both)]
+        (if (clojure.core/= polarity :pos)
+          (do
+            (emit-pb-ge! ctx (normalize-ge rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn))
+            (emit-pb-ge! ctx (normalize-le rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn)))
+          (post-eq-neg! ctx rterms (:rhs this))))))
+
+  (reify-formula [this ctx polarity]
+    (case (:op this)
+      :>=
+      (let [rterms (reify-pb-terms ctx (:terms this) :>= polarity)
+            norm (normalize-ge rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn)]
+        (reify-norm-pb-ge! ctx norm polarity))
+      :<=
+      (let [rterms (reify-pb-terms ctx (:terms this) :<= polarity)
+            norm (normalize-le rterms (:rhs this) sym-var-fn sym-neg?-fn sym-negate-fn)]
+        (reify-norm-pb-ge! ctx norm polarity))
+      :=
+      (let [rterms (reify-pb-terms ctx (:terms this) := :both)]
+        (reify-eq! ctx rterms (:rhs this) polarity)))))
+
+;; ---------------------------------------------------------------------------
+;; Low-level Sat4j IPBSolver execution (integer DIMACS IR)
+;; ---------------------------------------------------------------------------
+
+(defn- add-card-to-solver! [^ISolver solver constraint]
+  (let [lits (vec-int (:literals constraint))
+        n (int (:n constraint))]
+    (case (:type constraint)
+      :at-most (.addAtMost solver lits n)
+      :at-least (.addAtLeast solver lits n)
+      :exactly (.addExactly solver lits n))))
+
+(defn- add-norm-pb-to-solver! [^IPBSolver solver norm]
+  (let [terms (:terms norm)
+        lits (vec-int (map second terms))
+        coeffs (vec-bigint (map first terms))
+        ^BigInteger rhs (->bigint (:rhs norm))]
+    (.addAtLeast solver lits coeffs rhs)))
+
+(defn- build-solver
+  "Create and populate a Sat4j solver from integer-level IR:
+   {:num-vars n, :clauses [...], :cards [...], :pbs [...]}.
+   Automatically dispatches to minisat.SolverFactory/newDefault when no PB
+   constraints or optimization objective are present (and no :solver-fn is given).
+   Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
+  [{:keys [num-vars clauses cards pbs solver-fn needs-pb?]}]
+  (let [^ISolver solver (cond
+                          solver-fn (solver-fn)
+                          needs-pb? (SolverFactory/newDefault)
+                          :else (org.sat4j.minisat.SolverFactory/newDefault))
+        nvars (max 1 (int (or num-vars 1)))]
+    (.newVar solver nvars)
+    (.setExpectedNumberOfClauses solver (+ (count clauses) (count cards) (count pbs)))
+    (try
+      (doseq [cl clauses]
+        (.addClause solver (vec-int cl)))
+      (doseq [c cards]
+        (add-card-to-solver! solver c))
+      (when (seq pbs)
+        (let [^IPBSolver pb-solver solver]
+          (doseq [pb pbs]
+            (add-norm-pb-to-solver! pb-solver pb))))
+      solver
+      (catch ContradictionException _ nil))))
+
+(defn- normalize-objective
+  "Normalize an optimization objective spec into:
+   {:sense :min|:max, :terms [[coeff int-lit] ...], :const n, :negate-result? bool}.
+   Input objective-spec is {:sense :min|:max :terms [[coeff int-lit] ...] :offset n}."
+  [{:keys [sense terms offset]}]
+  (let [off (->num (or offset 0))
+        [adj-terms adj-off neg-res?]
+        (if (clojure.core/= sense :max)
+          [(mapv (fn [[c l]] [(-' (->num c)) l]) terms)
+           (-' off)
+           true]
+          [(mapv (fn [[c l]] [(->num c) l]) terms)
+           off
+           false])
+        {:keys [terms const]}
+        (normalize-linear-expr adj-terms adj-off int-var-fn int-neg?-fn int-negate-fn)]
+    {:sense sense
+     :terms terms
+     :const const
+     :negate-result? neg-res?}))
+
+(defn- compute-user-objective [{:keys [const negate-result?]} solver-obj]
+  (let [v (+' const (->num solver-obj))]
+    (->num (if negate-result? (-' v) v))))
+
+(defn- run-pb-optimization
+  [^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal?]
+  (let [terms (:terms norm-obj)]
+    (if (empty? terms)
+      ;; Constant objective — any feasible model is optimal
+      (do
+        (configure-timeout! solver timeout)
+        (try
+          (when-let [m (.findModel solver)]
+            {:model (vec m)
+             :objective (compute-user-objective norm-obj 0)
+             :optimal? true})
+          (catch TimeoutException _ (set-timeout-atom! timeout-atom))))
+      ;; Non-trivial objective via PseudoOptDecorator
+      (let [obj-fn (ObjectiveFunction. (vec-int (map second terms))
+                                       (vec-bigint (map first terms)))
+            _ (.setObjectiveFunction solver obj-fn)
+            opt (PseudoOptDecorator. solver)]
+        (configure-timeout! solver timeout)
+        (loop [best-model nil
+               best-obj nil]
+          (let [res (try
+                      (if (.admitABetterSolution opt)
+                        [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
+                        [:done])
+                      (catch ContradictionException _ [:done])
+                      (catch TimeoutException _ [:timeout]))]
+            (case (first res)
+              :better
+              (let [[_ m obj] res
+                    discarded? (try
+                                 (.discardCurrentSolution opt)
+                                 true
+                                 (catch ContradictionException _ false))]
+                (if discarded?
+                  (recur m obj)
+                  {:model m
+                   :objective (compute-user-objective norm-obj obj)
+                   :optimal? true}))
+
+              :done
+              (when best-model
+                {:model best-model
+                 :objective (compute-user-objective norm-obj best-obj)
+                 :optimal? true})
+
+              :timeout
+              (do
+                (when timeout-atom (reset! timeout-atom true))
+                (when (and allow-suboptimal? best-model)
+                  {:model best-model
+                   :objective (compute-user-objective norm-obj best-obj)
+                   :optimal? false})))))))))
+
+(defn solve-ir
+  "Solve a compiled integer-level IR:
+   {:num-vars n :clauses [...] :cards [...] :pbs [...] :unsat? bool}
+   Options map:
+     :timeout ms (or conflicts when sat/*timeout-on-conflicts* is true)
+     :timeout-atom atom
+     :objective {:sense :min|:max :terms [[coeff int-lit] ...] :offset n}
+     :allow-suboptimal? bool
+     :solver-fn (fn [] ISolver)
+   Returns nil if UNSAT/timeout, or {:model [int...] :stats {...} :objective n :optimal? bool}."
+  ([ir] (solve-ir ir nil))
+  ([ir opts]
+   (b/cond
+     (:unsat? ir) nil
+     :let [{:keys [timeout timeout-atom objective allow-suboptimal? solver-fn]} opts
+           needs-pb? (boolean (or (seq (:pbs ir)) objective))
+           num-vars (int (or (:num-vars ir) 0))
+           encoding-stats {:sat-vars num-vars
+                           :clauses (count (:clauses ir))
+                           :card-constraints (count (:cards ir))
+                           :pb-constraints (count (:pbs ir))
+                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :needs-pb? needs-pb?))]
+     objective
+     (b/cond
+       :let [norm-obj (normalize-objective objective)]
+       :when-let [res (run-pb-optimization ^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal?)]
+       (assoc res :stats (merge (stats-map solver)
+                                encoding-stats
+                                {:objective (:objective res)
+                                 :optimal? (:optimal? res)})))
+     :do (configure-timeout! solver timeout)
+     (try
+       (when-let [m (.findModel solver)]
+         {:model (vec m)
+          :stats (merge (stats-map solver) encoding-stats)})
+       (catch TimeoutException _ (set-timeout-atom! timeout-atom))))))
+
+(defn- build-blocking-clause
+  "Given Sat4j's raw model vector [l1 l2 ...] and an optional collection of
+   positive integer variable IDs to project onto, return a VecInt blocking clause."
+  [raw-model block-vars]
+  (if block-vars
+    (let [true-vars (into #{} (filter pos?) raw-model)]
+      (vec-int (map (fn [v]
+                      (let [id (int v)]
+                        (if (contains? true-vars id) (- id) id)))
+                    block-vars)))
+    (vec-int (map (fn [l] (- (int l))) raw-model))))
+
+(defn solutions-ir
+  "Return a lazy sequence of {:model [int...] :stats {...}} for an integer-level IR.
+   If :block-vars (collection of positive int var IDs) is given in opts, blocks only
+   on those variables so auxiliary variables never cause duplicate user-level solutions."
+  ([ir] (solutions-ir ir nil))
+  ([ir opts]
+   (b/cond
+     (:unsat? ir) nil
+     :let [{:keys [timeout timeout-atom block-vars solver-fn]} opts
+           needs-pb? (boolean (seq (:pbs ir)))
+           num-vars (int (or (:num-vars ir) 0))
+           encoding-stats {:sat-vars num-vars
+                           :clauses (count (:clauses ir))
+                           :card-constraints (count (:cards ir))
+                           :pb-constraints (count (:pbs ir))
+                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :needs-pb? needs-pb?))]
+     :do (configure-timeout! solver timeout)
+     :let [block-var-vec (when block-vars (vec (distinct block-vars)))
+           step (fn step []
+                  (lazy-seq
+                    (b/cond
+                      :when-let [found (try
+                                         (when (.isSatisfiable solver)
+                                           (vec (.model solver)))
+                                         (catch TimeoutException _
+                                           (set-timeout-atom! timeout-atom)))]
+                      :let [entry {:model found
+                                   :stats (merge (stats-map solver) encoding-stats)}]
+                      ;; Zero projected user variables -> at most 1 distinct solution!
+                      (and block-var-vec (empty? block-var-vec)) (list entry)
+                      :let [^VecInt bc (build-blocking-clause found block-var-vec)
+                            more? (try
+                                    (if (zero? (.size bc))
+                                      false
+                                      (do (.addBlockingClause solver bc) true))
+                                    (catch ContradictionException _ false))]
+                      more? (cons entry (step))
+                      (list entry))))]
+     (step))))
+
+;; ---------------------------------------------------------------------------
+;; Public Integer-level PB API
+;; ---------------------------------------------------------------------------
+
+(defn- normalize-opts [opts]
+  (cond
+    (nil? opts) {}
+    (integer? opts) {:timeout opts}
+    (map? opts) opts
+    :else (throw (ex-info "Invalid solver options" {:opts opts}))))
+
+(defn- parse-objective-opt [opts]
+  (cond
+    (:minimize opts)
+    (let [o (:minimize opts)]
+      (if (map? o)
+        (assoc o :sense :min)
+        {:sense :min :terms o :offset 0}))
+    (:maximize opts)
+    (let [o (:maximize opts)]
+      (if (map? o)
+        (assoc o :sense :max)
+        {:sense :max :terms o :offset 0}))
+    :else nil))
+
+(defn- integer-items->ir [items opts]
+  (let [obj (parse-objective-opt opts)]
+    (loop [xs (seq items)
+           clauses (transient [])
+           cards (transient [])
+           pbs (transient [])
+           max-var (reduce (fn [m [_ l]] (max m (int-var-fn l))) 0 (:terms obj))]
+      (if-let [x (first xs)]
+        (cond
+          (pb-constraint? x)
+          (let [norm (normalize-pb-constraint x int-var-fn int-neg?-fn int-negate-fn)]
+            (cond
+              (clojure.core/= norm :contradiction) {:unsat? true}
+              (clojure.core/= norm :tautology) (recur (next xs) clauses cards pbs max-var)
+              :else
+              (let [mv (reduce (fn [m n]
+                                 (reduce (fn [m2 [_ l]] (max m2 (int-var-fn l))) m (:terms n)))
+                               max-var norm)]
+                (recur (next xs) clauses cards (reduce conj! pbs norm) mv))))
+
+          (sat/constraint? x)
+          (let [mv (reduce (fn [m l] (max m (int-var-fn l))) max-var (:literals x))]
+            (recur (next xs) clauses (conj! cards x) pbs mv))
+
+          :else
+          (let [cl (vec x)
+                mv (reduce (fn [m l] (max m (int-var-fn l))) max-var cl)]
+            (recur (next xs) (conj! clauses cl) cards pbs mv)))
+        {:unsat? false
+         :num-vars max-var
+         :clauses (persistent! clauses)
+         :cards (persistent! cards)
+         :pbs (persistent! pbs)}))))
+
+(defn solve-pb
+  "Solve integer-level clauses, cardinality constraints, and PBConstraints.
+   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?.
+   Returns vector of integer literals with stats metadata, or nil if UNSAT/timeout."
+  ([items] (solve-pb items nil))
+  ([items opts]
+   (b/cond
+     :let [opts (normalize-opts opts)
+           ir (integer-items->ir items opts)
+           obj (parse-objective-opt opts)]
+     :when-let [res (solve-ir ir (assoc opts :objective obj))]
+     (with-meta (:model res) (:stats res)))))
+
+(defn solutions-pb
+  "Return lazy sequence of all solutions to integer-level PB/CNF items.
+   Optional opts map supports :timeout, :timeout-atom, :block-vars."
+  ([items] (solutions-pb items nil))
+  ([items opts]
+   (let [opts (normalize-opts opts)
+         ir (integer-items->ir items opts)]
+     (map (fn [res] (with-meta (:model res) (:stats res)))
+          (solutions-ir ir opts)))))
+
+;; ---------------------------------------------------------------------------
+;; Symbolic PB & Formula compilation -> Integer IR
+;; ---------------------------------------------------------------------------
+
+(defn- collect-symbolic-vars [compiled obj-terms]
+  (let [add-lit (fn [acc l]
+                  (let [v (sym-var-fn l)]
+                    (if (contains? (:seen acc) v)
+                      acc
+                      {:seen (conj (:seen acc) v)
+                       :order (conj! (:order acc) v)})))
+        init {:seen #{} :order (transient [])}
+        acc (reduce (fn [a cl] (reduce add-lit a cl)) init (:clauses compiled))
+        acc (reduce (fn [a c] (reduce add-lit a (:literals c))) acc (:cards compiled))
+        acc (reduce (fn [a pb] (reduce (fn [a2 [_ l]] (add-lit a2 l)) a (:terms pb))) acc (:pbs compiled))
+        acc (reduce (fn [a [_ l]] (add-lit a l)) acc obj-terms)
+        acc (reduce (fn [a v] (add-lit a v)) acc (:extra-vars compiled))
+        acc (reduce (fn [a v] (add-lit a v)) acc (:user-bools compiled))]
+    (persistent! (:order acc))))
+
+(defn compiled->int-ir
+  "Map a finalized symbolic compilation result (plus optional symbolic objective terms)
+   into an integer-level IR with bidirectional transforms."
+  ([compiled] (compiled->int-ir compiled nil))
+  ([compiled obj-spec]
+   (b/cond
+     (:unsat? compiled) {:ir {:unsat? true}}
+     :let [vars (collect-symbolic-vars compiled (:terms obj-spec))
+           sym->int-map (into {} (map-indexed (fn [i v] [v (inc i)]) vars))
+           lit->int (fn [l]
+                      (if (sat/not? l)
+                        (- (int (sym->int-map (:literal l))))
+                        (int (sym->int-map l))))
+           int->lit (fn [i]
+                      (let [i (int i)]
+                        (if (neg? i)
+                          (sat/! (vars (dec (- i))))
+                          (vars (dec i)))))
+           int-clauses (mapv (fn [cl] (mapv lit->int cl)) (:clauses compiled))
+           int-cards (mapv (fn [c] (update c :literals #(mapv lit->int %))) (:cards compiled))
+           int-pbs (mapv (fn [pb]
+                           (assoc pb :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms pb))))
+                         (:pbs compiled))
+           int-obj (when obj-spec
+                     (assoc obj-spec
+                            :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms obj-spec))))]
+     {:ir {:unsat? false
+           :num-vars (count vars)
+           :clauses int-clauses
+           :cards int-cards
+           :pbs int-pbs}
+      :vars vars
+      :sym->int sym->int-map
+      :lit->int lit->int
+      :int->lit int->lit
+      :int-obj int-obj})))
+
+(defn- symbolic-pb-item?
+  "Is this item a structured formula/constraint rather than a raw CNF clause vector?"
+  [x]
+  (or (pb-constraint? x)
+      (sat/constraint? x)
+      (sat/formula? x)
+      (boolean? x)))
+
+(defn- plain-literal?
+  "True if x is a plain symbolic variable or (! plain-symbolic-variable)."
+  [x]
+  (or (not (symbolic-pb-item? x))
+      (and (sat/not? x) (not (symbolic-pb-item? (:literal x))))))
+
+(defn- post-symbolic-items! [ctx items formula-mode?]
+  (doseq [item items]
+    (cond
+      (symbolic-pb-item? item)
+      (post-formula item ctx :pos)
+
+      (and (not formula-mode?) (sequential? item))
+      (if (every? plain-literal? item)
+        (do
+          (doseq [l item] (record-user-bool! ctx (sym-var-fn l)))
+          (emit-clause! ctx item))
+        (post-formula (apply sat/OR item) ctx :pos))
+
+      :else
+      (post-formula item ctx :pos))))
+
+(defn compile-symbolic-pb
+  "Compile a collection of symbolic CNF clauses, cardinality constraints,
+   PBConstraints, and/or rolling-stones.sat formulas via polarity-aware post/reify.
+   When :formula-mode? is true, top-level vectors are treated as symbolic variables
+   (unit assertions) rather than CNF clauses."
+  ([items] (compile-symbolic-pb items nil))
+  ([items {:keys [formula-mode?]}]
+   (let [ctx (make-compile-ctx)]
+     (post-symbolic-items! ctx items formula-mode?)
+     (finalize-ctx ctx))))
+
+(defn- compile-symbolic-objective [ctx obj-spec]
+  (when obj-spec
+    (let [compiled-terms
+          (reduce
+            (fn [acc [coeff expr]]
+              (let [c (->num coeff)
+                    l (reify-formula expr ctx :both)]
+                (cond
+                  (zero? c) acc
+                  (true? l) (update acc :offset +' c)
+                  (false? l) acc
+                  :else (update acc :terms conj [c l]))))
+            {:terms [] :offset (->num (or (:offset obj-spec) 0))}
+            (:terms obj-spec))]
+      (assoc obj-spec
+             :terms (:terms compiled-terms)
+             :offset (:offset compiled-terms)))))
+
+(defn- filter-user-model [raw-model vars sym->int]
+  (let [true-vars (into #{} (filter pos?) raw-model)]
+    (into []
+          (comp (remove aux-var?)
+                (remove sat/temporary?)
+                (map (fn [v]
+                       (if (contains? true-vars (int (sym->int v)))
+                         v
+                         (sat/! v)))))
+          vars)))
+
+(defn- normalize-symbolic-items [items formula-mode?]
+  (if (or (symbolic-pb-item? items)
+          (and formula-mode? (not (sequential? items))))
+    [items]
+    items))
+
+(defn solve-symbolic-pb
+  "Solve symbolic CNF clauses, cardinality constraints, PBConstraints, and
+   rolling-stones.sat formulas (including nested/reified cardinality and PB).
+   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :formula-mode?, :solver-fn.
+   Returns vector of symbolic literals with stats metadata, or nil if UNSAT/timeout."
+  ([items] (solve-symbolic-pb items nil))
+  ([items opts]
+   (b/cond
+     :let [opts (normalize-opts opts)
+           formula-mode? (:formula-mode? opts)
+           items (normalize-symbolic-items items formula-mode?)
+           ctx (make-compile-ctx)]
+     :do (post-symbolic-items! ctx items formula-mode?)
+     :let [obj-spec (compile-symbolic-objective ctx (parse-objective-opt opts))
+           compiled (finalize-ctx ctx)
+           {:keys [ir vars sym->int int-obj]} (compiled->int-ir compiled obj-spec)]
+     :when-let [res (solve-ir ir (assoc opts :objective int-obj))]
+     (with-meta (filter-user-model (:model res) vars sym->int)
+                (:stats res)))))
+
+(defn solutions-symbolic-pb
+  "Return lazy sequence of distinct solutions (projected over user variables)
+   to symbolic CNF/PB/cardinality/formula constraints."
+  ([items] (solutions-symbolic-pb items nil))
+  ([items opts]
+   (let [opts (normalize-opts opts)
+         formula-mode? (:formula-mode? opts)
+         items (normalize-symbolic-items items formula-mode?)
+         compiled (compile-symbolic-pb items opts)
+         {:keys [ir vars sym->int]} (compiled->int-ir compiled nil)
+         user-var-ids (when-not (:unsat? ir)
+                        (keep sym->int (:user-bools compiled)))]
+     (map (fn [res]
+            (with-meta (filter-user-model (:model res) vars sym->int)
+                       (:stats res)))
+          (solutions-ir ir (assoc opts :block-vars user-var-ids))))))
