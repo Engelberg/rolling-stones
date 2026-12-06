@@ -1,459 +1,207 @@
 (ns rolling-stones.core
-  (:refer-clojure :exclude [abs])
-  (:require [better-cond.core :as b]
-            [clojure.spec.alpha :as s]
-            [clojure.pprint])
-  (:import [org.sat4j.core VecInt]
-           org.sat4j.minisat.SolverFactory
-           org.sat4j.minisat.core.SolverStats
-           org.sat4j.tools.ModelIterator
-           [org.sat4j.specs ContradictionException TimeoutException ISolver IProblem]))
+  (:require [clojure.spec.alpha :as s]
+            [rolling-stones.sat :as sat]
+            [rolling-stones.pb :as pb]))
 
-(def ^:dynamic *timeout-on-conflicts* false)
+(defmacro ^:private defclone
+  "Clone a var from another namespace, preserving its metadata."
+  [name orig]
+  `(do
+     (def ~name ~orig)
+     (alter-meta! (var ~name) merge (dissoc (meta (var ~orig)) :name :ns))))
 
-(defn- abs [x] (if (neg? x) (- x) x))
+;; ---------------------------------------------------------------------------
+;; Cloned formula, constraint, and variable-manipulation API from rolling-stones.sat
+;; ---------------------------------------------------------------------------
 
-(defn- vec-int [v]
-  (VecInt. (int-array v)))
+(defclone at-most sat/at-most)
+(defclone at-least sat/at-least)
+(defclone exactly sat/exactly)
+(defclone constraint? sat/constraint?)
 
-(defrecord Constraint [type n literals])
-(defn at-most [n literals] (->Constraint :at-most n literals))
-(defn at-least [n literals] (->Constraint :at-least n literals))
-(defn exactly [n literals] (->Constraint :exactly n literals))
-(defn constraint? [c] (instance? Constraint c))
+(defclone ! sat/!)
+(defclone NOT sat/NOT)
+(defclone not? sat/not?)
 
-(defn- add-at-most [^ISolver solver literals n]
-  (.addAtMost solver (vec-int literals) n))
+(defclone AND sat/AND)
+(defclone and? sat/and?)
+(defclone OR sat/OR)
+(defclone or? sat/or?)
+(defclone XOR sat/XOR)
+(defclone xor? sat/xor?)
+(defclone IMP sat/IMP)
+(defclone imp? sat/imp?)
+(defclone IFF sat/IFF)
+(defclone iff? sat/iff?)
+(defclone NOR sat/NOR)
+(defclone NAND sat/NAND)
+(defclone IF sat/IF)
+(defclone COND sat/COND)
 
-(defn- add-at-least [^ISolver solver literals n]
-  (.addAtLeast solver (vec-int literals) n))
+(defclone temporary? sat/temporary?)
+(defclone formula? sat/formula?)
 
-(defn- add-exactly [^ISolver solver literals n]
-  (.addExactly solver (vec-int literals) n))
+(defclone positive? sat/positive?)
+(defclone negative? sat/negative?)
+(defclone negate sat/negate)
+(defclone true-integer-variables sat/true-integer-variables)
+(defclone true-symbolic-variables sat/true-symbolic-variables)
 
-(defn- add-constraint [solver constraint]
-  ((case (:type constraint)
-     :at-most add-at-most
-     :at-least add-at-least
-     :exactly add-exactly)
-   solver (:literals constraint) (:n constraint)))
+;; ---------------------------------------------------------------------------
+;; Option normalization helper for 1-, 2-, and 3-arity core solver entry points
+;; ---------------------------------------------------------------------------
 
-(defn- create-solver ^ISolver [clauses]
-  (let [^ISolver solver (SolverFactory/newDefault),
-        {constraints true, clauses false} (group-by constraint? clauses)        
-        max-var (max (transduce (comp cat (map abs)) max 1 clauses)  
-                     (transduce (comp (map :literals) cat (map abs)) max 1 constraints))]
-    (.newVar solver max-var)
-    (.setExpectedNumberOfClauses solver (count clauses))
-    (try 
-      (dotimes [i (count clauses)]
-        (.addClause solver (vec-int (clauses i))))
-      (dotimes [i (count constraints)]
-        (add-constraint solver (constraints i)))
-      solver
-      (catch ContradictionException e nil))))
+(defn- ->opts
+  ([timeout-or-opts]
+   (cond
+     (nil? timeout-or-opts) {}
+     (map? timeout-or-opts) timeout-or-opts
+     :else {:timeout timeout-or-opts}))
+  ([timeout timeout-atom]
+   (cond-> {}
+     timeout (assoc :timeout timeout)
+     timeout-atom (assoc :timeout-atom timeout-atom))))
 
-(defn- set-timeout-atom! [timeout-atom]
-  (when timeout-atom (do (reset! timeout-atom true) nil)))
+;; ---------------------------------------------------------------------------
+;; Specs
+;; ---------------------------------------------------------------------------
 
-(defn- find-model [^ISolver solver timeout-atom]
-  (try
-    (.findModel solver)
-    (catch TimeoutException e (set-timeout-atom! timeout-atom))))
-
-(defn- stats-map [^ISolver solver]
-  (let [^SolverStats stats (.getStats solver)]
-    {:starts (.getStarts stats),
-     :decisions (.getDecisions stats),
-     :propagations (.getPropagations stats),
-     :inspects (.getInspects stats),
-     :shortcuts (.getShortcuts stats),
-     :conflicts (.getConflicts stats),
-     :learned-literals (.getLearnedliterals stats),
-     :learned-clauses (.getLearnedclauses stats),
-     :ignored-clauses (.getIgnoredclauses stats),
-     :learned-binary-clauses (.getLearnedbinaryclauses stats),
-     :learned-ternary-clauses (.getLearnedternaryclauses stats),
-     :root-simplifications (.getRootSimplifications stats),
-     :reduced-literals (.getReducedliterals stats),
-     :changed-reason (.getChangedreason stats),
-     :reduced-db (.getReduceddb stats),
-     :update-lbd (.getUpdateLBD stats),
-     :imported-units (.getImportedUnits stats)}))
-  
-
-(s/def ::constraint constraint?)
+(s/def ::constraint sat/constraint?)
+(s/def ::pb-constraint pb/pb-constraint?)
 (s/def ::numeric-clause (s/coll-of (s/and int? #(not= % 0))
                                    :into []))
+(s/def ::symbolic-clause (s/coll-of any? :into []))
+(s/def ::symbolic-formula sat/formula?)
+(s/def ::timeout-or-opts (s/nilable (s/or :timeout pos-int? :opts map?)))
+(s/def ::timeout-atom (s/nilable #(instance? clojure.lang.IAtom %)))
+
+;; ---------------------------------------------------------------------------
+;; Integer CNF / PB solvers
+;; ---------------------------------------------------------------------------
+
 (s/fdef solve
         :args (s/cat :clauses (s/coll-of (s/or :constraint ::constraint
+                                               :pb-constraint ::pb-constraint
                                                :clause ::numeric-clause)
                                          :into ())
-                     :timeout (s/? pos-int?))
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/nilable ::numeric-clause))
 
 (defn solve
-  "Takes a formula in integer CNF form, i.e., vector of constraints and vectors of non-zero ints
-  and optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns solution or nil if no solution exists.  Stats attached as metadata."
-  ([clauses] (solve clauses nil nil))
-  ([clauses timeout] (solve clauses timeout nil))
-  ([clauses timeout timeout-atom]
-   (when-let [solver (create-solver clauses)]
-     (if timeout
-       (if *timeout-on-conflicts*
-         (.setTimeoutOnConflicts solver timeout)
-         (.setTimeoutMs solver timeout))
-       (.setTimeoutOnConflicts solver Integer/MAX_VALUE))
-     (when-let [solution (find-model solver timeout-atom)]
-       (with-meta (vec solution) (stats-map solver))))))
-
-(defn- find-next-model [^ISolver solver timeout-atom]
-  (try
-    (when (.isSatisfiable solver)
-      (.model solver))
-    (catch TimeoutException e (set-timeout-atom! timeout-atom))))
+  "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
+   and/or PBConstraints) and optional timeout (ms) or options map (supporting
+   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn), or timeout + timeout-atom.
+   Returns solution vector or nil if no solution exists. Stats attached as metadata."
+  ([clauses] (pb/solve-pb clauses))
+  ([clauses timeout-or-opts] (pb/solve-pb clauses (->opts timeout-or-opts)))
+  ([clauses timeout timeout-atom] (pb/solve-pb clauses (->opts timeout timeout-atom))))
 
 (s/fdef solutions
         :args (s/cat :clauses (s/coll-of (s/or :constraint ::constraint
+                                               :pb-constraint ::pb-constraint
                                                :clause ::numeric-clause)
                                          :into ())
-                     :timeout (s/? pos-int?))
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::numeric-clause))
 
 (defn solutions
-  "Takes a formula in integer CNF form, i.e., vector of constraints and vectors of non-zero ints
-  and optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns lazy sequence of all solutions.  Stats attached as metadata to each solution."
-  ([clauses] (solutions clauses nil nil))
-  ([clauses timeout] (solutions clauses timeout nil))
-  ([clauses timeout timeout-atom]
-   (b/cond
-     :when-let [solver (create-solver clauses)]
-     :let [iterator (ModelIterator. solver)
-           _ (if timeout
-               (if *timeout-on-conflicts*
-                 (.setTimeoutOnConflicts solver timeout)
-                 (.setTimeoutMs solver timeout))
-               (.setTimeoutOnConflicts solver Integer/MAX_VALUE))
-           solution-iterator (fn [_]
-                               (when-let [next-solution (find-next-model iterator timeout-atom)]
-                                 (with-meta (vec next-solution) (stats-map solver))))]
-     :when-let [first-solution (solution-iterator nil)]
-     (take-while identity (iterate solution-iterator first-solution)))))
+  "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
+   and/or PBConstraints) and optional timeout (ms) or options map, or timeout + timeout-atom.
+   Returns lazy sequence of all solutions. Stats attached as metadata to each solution."
+  ([clauses] (pb/solutions-pb clauses))
+  ([clauses timeout-or-opts] (pb/solutions-pb clauses (->opts timeout-or-opts)))
+  ([clauses timeout timeout-atom] (pb/solutions-pb clauses (->opts timeout timeout-atom))))
 
-(defn- make-counter "Makes counter starting from n" [n] 
-  (let [ctr (atom (dec n))]
-    (memoize (fn [x] (swap! ctr inc))))) 
-
-(defrecord Not [literal])
-(def ! ->Not)
-(def NOT ->Not)
-(defn not? [r] (instance? Not r))
-
-(defmethod clojure.core/print-method Not [x writer]
-  (binding [*out* writer]
-    (print "(! ")
-    (pr (:literal x))
-    (print ")")))
-
-(. clojure.pprint/simple-dispatch addMethod Not #(clojure.core/print-method % *out*))
-
-(defn- make-id-generator []
-  (let [id (make-counter 1)]
-    (fn [x]
-      (cond 
-        (instance? Not x) (- (id (:literal x)))
-        :else (id x)))))        
-
-(defn- all-literals [clauses]
-  (into [] (comp 
-             (mapcat (fn [clause] (if (constraint? clause) (:literals clause) clause)))
-             (map (fn [l] (if (not? l) (:literal l) l)))
-             (distinct))
-        clauses))
-
-(defn- build-transforms [clauses]
-  (let [literals (all-literals clauses)
-        object->int (into {} (for [i (range (count literals))]
-                               [(literals i) (inc i)])),
-        int->object (fn [i] (literals (dec i)))]
-    [(fn [o] (if (not? o) (- (object->int (:literal o))) (object->int o)))
-     (fn [i] (if (neg? i) (! (int->object (- i))) (int->object i)))]))
-
-(defn- clause-transformer [transform]
-  (fn [clause]
-    (if (constraint? clause)
-      (update clause :literals (partial mapv transform))
-      (if-let [m (meta clause)]
-        (with-meta (mapv transform clause) m)
-        (mapv transform clause)))))
-
-(s/def ::symbolic-clause (s/coll-of any? :into []))
+;; ---------------------------------------------------------------------------
+;; Symbolic CNF / PB solvers
+;; ---------------------------------------------------------------------------
 
 (s/fdef solve-symbolic-cnf
         :args (s/cat :clauses (s/coll-of (s/or :clause ::symbolic-clause
-                                               :constraint ::constraint) 
-                                         :into ()))
-              :timeout (s/? pos-int?)
+                                               :constraint ::constraint
+                                               :pb-constraint ::pb-constraint)
+                                         :into ())
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/nilable ::symbolic-clause))
 
 (defn solve-symbolic-cnf
-  "Takes a formula in symbolic CNF form, i.e., vector of constraints and vectors of variables and
-  ! of variables, where variables are represented by arbitrary Clojure data.
-  Also takes optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns solution or nil if no solution exists.  Stats attached as metadata."
-  ([clauses] (solve-symbolic-cnf clauses nil nil))
-  ([clauses timeout] (solve-symbolic-cnf clauses timeout nil))
+  "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
+   and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
+   timeout (ms) or options map, or timeout + timeout-atom.
+   Returns solution or nil if no solution exists. Stats attached as metadata."
+  ([clauses] (pb/solve-symbolic-pb clauses {:formula-mode? false}))
+  ([clauses timeout-or-opts]
+   (pb/solve-symbolic-pb clauses (assoc (->opts timeout-or-opts) :formula-mode? false)))
   ([clauses timeout timeout-atom]
-   (b/cond
-     :let [[object->int int->object] (build-transforms clauses)
-           transformed-clauses (mapv (clause-transformer object->int) clauses)]
-     :when-let [solver (create-solver transformed-clauses)]
-     :let [_ (if timeout
-               (if *timeout-on-conflicts*
-                 (.setTimeoutOnConflicts solver timeout)
-                 (.setTimeoutMs solver timeout))
-               (.setTimeoutOnConflicts solver Integer/MAX_VALUE))]
-     :when-let [solution (find-model solver timeout-atom)]
-     :let [untransformed-solution ((clause-transformer int->object) solution)]
-     (with-meta (vec untransformed-solution) (stats-map solver)))))
+   (pb/solve-symbolic-pb clauses (assoc (->opts timeout timeout-atom) :formula-mode? false))))
 
 (s/fdef solutions-symbolic-cnf
         :args (s/cat :clauses (s/coll-of (s/or :clause ::symbolic-clause
-                                               :constraint ::constraint)
-                                         :into ()))
-              :timeout (s/? pos-int?)
+                                               :constraint ::constraint
+                                               :pb-constraint ::pb-constraint)
+                                         :into ())
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::symbolic-clause))
 
 (defn solutions-symbolic-cnf
-  "Takes a formula in symbolic CNF form, i.e., vector of constraints and vectors of variables and
-  ! of variables, where variables are represented by arbitrary Clojure data.
-  Also takes optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns lazy sequence of solutions.  Stats attached as metadata to each solution."
-  ([clauses] (solutions-symbolic-cnf clauses nil nil))
-  ([clauses timeout] (solutions-symbolic-cnf clauses timeout nil))
+  "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
+   and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
+   timeout (ms) or options map, or timeout + timeout-atom.
+   Returns lazy sequence of solutions. Stats attached as metadata to each solution."
+  ([clauses] (pb/solutions-symbolic-pb clauses {:formula-mode? false}))
+  ([clauses timeout-or-opts]
+   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout-or-opts) :formula-mode? false)))
   ([clauses timeout timeout-atom]
-   (b/cond
-     :let [[object->int int->object] (build-transforms clauses)
-           transformed-clauses (mapv (clause-transformer object->int) clauses)]
-     :when-let [solver (create-solver transformed-clauses)]
-     :let [iterator (ModelIterator. solver)
-           _ (if timeout
-               (if *timeout-on-conflicts*
-                 (.setTimeoutOnConflicts solver timeout)
-                 (.setTimeoutMs solver timeout))
-               (.setTimeoutOnConflicts solver Integer/MAX_VALUE)),
-           solution-iterator (fn [_]
-                               (when-let [next-solution (find-next-model iterator timeout-atom)]
-                                 (with-meta (vec next-solution) (stats-map solver))))]
-     :when-let [first-solution (solution-iterator nil)]
-     (map (clause-transformer int->object)
-          (take-while identity (iterate solution-iterator first-solution))))))
+   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout timeout-atom) :formula-mode? false))))
 
-
-;Tseitin encodings
-
-(defrecord And [literals])
-(defn AND [& literals]
-  (->And literals))
-(defn and? [x]
-  (instance? And x))
-
-(defrecord Or [literals])
-(defn OR [& literals]
-  (->Or literals))
-(defn or? [x]
-  (instance? Or x))
-
-(defrecord Xor [literal1 literal2])
-(def XOR ->Xor)
-(defn xor? [x]
-  (instance? Xor x))
-
-(defrecord Imp [literal1 literal2])
-(def IMP ->Imp)
-(defn imp? [x]
-  (instance? Imp x))
-
-(defrecord Iff [literal1 literal2])
-(def IFF ->Iff)
-(defn iff? [x]
-  (instance? Iff x))
-
-(defn NOR [& literals]
-  (NOT (apply OR literals)))
-
-(defn NAND [& literals]
-  (NOT (apply AND literals)))
-
-(defn temporary? [var]
-  (let [literal (if-let [literal (:literal var)] literal var)]
-    (and (symbol? literal)
-         (clojure.string/starts-with? (name literal) "temp"))))
-
-(defn formula? [x]
-  (contains? #{Not And Or Xor Imp Iff} (type x)))
-
-(defprotocol CNF
-  (encode-cnf [this] "Returns variable and clauses"))
-
-(declare negate)
-(extend-protocol CNF
-  Object
-  (encode-cnf [this] [this []])
-  Not
-  (encode-cnf [this]
-    (b/cond
-      :let [literal (:literal this)]
-      (not (formula? literal)) [this []]
-      :let [[v clauses] (encode-cnf literal)
-            not-v (gensym "temp")]
-      [not-v (into clauses [[(negate v) (negate not-v)]
-                            [v not-v]])]))
-  And
-  (encode-cnf [this]
-    (let [literals (:literals this),
-          vs-clauses (map encode-cnf literals),
-          vs (map first vs-clauses)
-          clauses (apply concat (map second vs-clauses)),
-          and-v (gensym "temp")]
-      [and-v (into clauses (cons
-                             (vec (cons and-v (map negate vs)))
-                             (for [v vs] [(negate and-v) v])))]))
-  Or
-  (encode-cnf [this]
-    (let [literals (:literals this),
-          vs-clauses (map encode-cnf literals),
-          vs (map first vs-clauses)
-          clauses (apply concat (map second vs-clauses)),
-          or-v (gensym "temp")]
-      [or-v (into clauses (cons
-                            (vec (cons (negate or-v) vs))
-                            (for [v vs] [or-v (negate v)])))]))
-  Xor
-  (encode-cnf [this]
-    (let [literal1 (:literal1 this),
-          literal2 (:literal2 this),
-          [v1 clauses1] (encode-cnf literal1)
-          [v2 clauses2] (encode-cnf literal2)
-          xor-v (gensym "temp")]
-      [xor-v (into (concat clauses1 clauses2)
-                   [[(negate xor-v) (negate v1) (negate v2)]
-                    [xor-v v1 (negate v2)]
-                    [xor-v (negate v1) v2]
-                    [(negate xor-v) v1 v2]])]))
-  Imp
-  (encode-cnf [this]
-    (let [literal1 (:literal1 this),
-          literal2 (:literal2 this),
-          [v1 clauses1] (encode-cnf literal1)
-          [v2 clauses2] (encode-cnf literal2)
-          imp-v (gensym "temp")]
-      [imp-v (into (concat clauses1 clauses2)
-                   [[(negate imp-v) (negate v1) v2]
-                    [imp-v v1]
-                    [imp-v (negate v2)]])]))
-  
-  Iff
-  (encode-cnf [this]
-    (let [literal1 (:literal1 this),
-          literal2 (:literal2 this),
-          [v1 clauses1] (encode-cnf literal1)
-          [v2 clauses2] (encode-cnf literal2)
-          iff-v (gensym "temp")]
-      [iff-v (into (concat clauses1 clauses2)
-                   [[(negate iff-v) v1 (negate v2)]
-                    [iff-v (negate v1) (negate v2)]
-                    [iff-v v1 v2]
-                    [(negate iff-v) (negate v1) v2]])])))
-  
-(defn formula->cnf [wff]
-  (let [[v clauses] (encode-cnf wff)]
-    (conj clauses [v])))
-
-(defn- literal? "Is it a plain variable or a NOT of a plain variable?" [wff]
-  (or (not (formula? wff)) (and (not? wff) (not (formula? (:literal wff))))))
-
-(defn encode-constraint "Returns (cons new-constraint new-clauses)" [constraint]
-  (loop [literals (seq (:literals constraint)), new-literals [], new-clauses []]
-    (b/cond
-      (not literals) (cons (assoc constraint :literals new-literals) new-clauses)
-      :let [literal (first literals)]
-      (literal? literal) (recur (next literals) (conj new-literals literal) new-clauses)
-      :let [[new-literal clauses] (encode-cnf literal)]
-      (recur (next literals) (conj new-literals new-literal) (into new-clauses clauses)))))
-
-(s/def ::symbolic-formula formula?)
+;; ---------------------------------------------------------------------------
+;; Symbolic Formula solvers (polarity-aware post/reify + PB + cardinality)
+;; ---------------------------------------------------------------------------
 
 (s/fdef solve-symbolic-formula
         :args (s/cat :formula-or-formulas
-                     (s/alt :single-formula ::symbolic-formula
-                            :multiple-formulas (s/coll-of (s/or :formula ::symbolic-formula
-                                                                :constraint ::constraint)
-                                                          :into ()))
-                     :timeout (s/? pos-int?))
+                     (s/alt :single-formula (s/or :formula ::symbolic-formula
+                                                  :constraint ::constraint
+                                                  :pb-constraint ::pb-constraint)
+                            :multiple-formulas (s/coll-of any? :into ()))
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/nilable ::symbolic-clause))
 
 (defn solve-symbolic-formula
-  "Takes a formula in symbolic form, i.e., vector of constraints and formulas, where formulas
-  are built with formula constructors such as AND, OR, XOR, IFF, NAND, NOR, IMP, NOT,
-  and formula variables are represented by arbitrary Clojure data.
-  Also takes optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns solution or nil if no solution exists.  Stats attached as metadata."
-  ([wffs] (solve-symbolic-formula wffs nil nil))
-  ([wffs timeout] (solve-symbolic-formula wffs timeout nil))
+  "Takes a symbolic formula or collection of formulas, cardinality constraints,
+   and/or PBConstraints built with AND, OR, XOR, IFF, NAND, NOR, IMP, NOT,
+   at-most, at-least, exactly, and arbitrary Clojure variables.
+   Supports nested/reified cardinality and PB constraints, plus optional timeout (ms),
+   options map (:timeout, :timeout-atom, :minimize, :maximize, :solver-fn),
+   or timeout + timeout-atom.
+   Returns solution or nil if no solution exists. Stats attached as metadata."
+  ([wffs] (pb/solve-symbolic-pb wffs {:formula-mode? true}))
+  ([wffs timeout-or-opts]
+   (pb/solve-symbolic-pb wffs (assoc (->opts timeout-or-opts) :formula-mode? true)))
   ([wffs timeout timeout-atom]
-   (b/cond
-     (not (sequential? wffs)) (recur [wffs] timeout timeout-atom)
-     :let [{constraints true, wffs false} (group-by constraint? wffs)
-           cnf       (into [] (comp (map formula->cnf) cat) wffs)
-           clauses   (into cnf (mapcat encode-constraint) constraints)]
-     :when-let [solution (solve-symbolic-cnf clauses timeout timeout-atom)]
-     (filterv (complement temporary?) solution))))
+   (pb/solve-symbolic-pb wffs (assoc (->opts timeout timeout-atom) :formula-mode? true))))
 
 (s/fdef solutions-symbolic-formula
         :args (s/cat :formula-or-formulas
-                     (s/alt :single-formula ::symbolic-formula
-                            :multiple-formulas (s/coll-of (s/or :formula ::symbolic-formula
-                                                                :constraint ::constraint)
-                                                          :into ()))
-                     :timeout (s/? pos-int?))
+                     (s/alt :single-formula (s/or :formula ::symbolic-formula
+                                                  :constraint ::constraint
+                                                  :pb-constraint ::pb-constraint)
+                            :multiple-formulas (s/coll-of any? :into ()))
+                     :timeout-or-opts (s/? ::timeout-or-opts)
+                     :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::symbolic-clause))
 
 (defn solutions-symbolic-formula
-  "Takes a formula in symbolic form, i.e., vector of constraints and formulas, where formulas
-  are built with formula constructors such as AND, OR, XOR, IFF, NAND, NOR, IMP, NOT,
-  and formula variables are represented by arbitrary Clojure data.
-  Also takes optional timeout in millis and optional atom to set to true if timeout occurs.
-  Returns lazy sequence of all solutions.  Stats attached as metadata."
-  ([wffs] (solutions-symbolic-formula wffs nil nil))
-  ([wffs timeout] (solutions-symbolic-formula wffs timeout nil))
+  "Takes a symbolic formula or collection of formulas, cardinality constraints,
+   and/or PBConstraints and optional timeout (ms), options map, or timeout + timeout-atom.
+   Returns lazy sequence of all distinct solutions. Stats attached as metadata."
+  ([wffs] (pb/solutions-symbolic-pb wffs {:formula-mode? true}))
+  ([wffs timeout-or-opts]
+   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout-or-opts) :formula-mode? true)))
   ([wffs timeout timeout-atom]
-   (b/cond
-     (not (sequential? wffs)) (recur [wffs] timeout timeout-atom)
-     :let [{constraints true, wffs false} (group-by constraint? wffs)
-           cnf       (into [] (comp (map formula->cnf) cat) wffs)
-           clauses   (into cnf (mapcat encode-constraint) constraints)]
-     :when-let [solutions (solutions-symbolic-cnf clauses timeout timeout-atom)]
-     (for [solution solutions]
-       (with-meta (filterv (complement temporary?) solution) (meta solution))))))
-
-; Tools for working with symbolic variables
-(def positive? (complement not?))
-(def negative? not?)
-(defn negate [x] (if (not? x) (:literal x) (NOT x)))
-
-(defn true-integer-variables
-  "Returns a set of all the true variables from a collection of integer variables.
-  Returns nil if passed nil."
-  [coll]
-  (when coll
-    (into #{} (filter pos?) coll)))
-
-(defn true-symbolic-variables
-  "Returns a set of all the true variables from a collection of symbolic variables.
-  Returns nil if passed nil."
-  [coll]
-  (when coll
-    (into #{} (remove not?) coll)))
+   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout timeout-atom) :formula-mode? true))))
