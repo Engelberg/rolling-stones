@@ -709,7 +709,7 @@
 (defn solve
   "Solve a collection of bitvector and Boolean constraints.
    Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?, :solver-fn.
+   :allow-suboptimal?, :solver-fn, :strategy.
    Returns map {var-key unsigned-int-or-bool ...} with stats metadata, or nil."
   ([constraints] (solve constraints nil))
   ([constraints opts]

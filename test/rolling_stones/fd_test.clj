@@ -1781,3 +1781,123 @@
                        :lo (inc (first-idx v (apply min v)))}))]
       (is (= 27 (count sols)))
       (is (= exp (set sols))))))
+
+(deftest binary-pure-cnf-comparisons-test
+  (testing "Binary-encoded unary, 2-var, and guarded comparisons emit 0 PB constraints (:sat)"
+    ;; Exhaustive check on shifted binary ranges [10..15] and [12..17]
+    (doseq [[op f] [[fd/< <] [fd/<= <=] [fd/> >] [fd/>= >=] [fd/= =] [fd/!= not=]]]
+      (let [sols (vec (fd/solutions [(fd/in :x 10 15 {:encoding :binary})
+                                     (fd/in :y 12 17 {:encoding :binary})
+                                     (op (fd/+ :x 1) :y)]))
+            exp (into #{}
+                      (for [x (range 10 16) y (range 12 18)
+                            :when (f (+ x 1) y)]
+                        {:x x :y y}))]
+        (is (= (count exp) (count sols)))
+        (is (= exp (set sols)))
+        (is (= :sat (:solver (meta (first sols)))))))
+
+    ;; Unary binary inequalities + guarded binary inequality (IMP :p (fd/< :x :y))
+    (let [sols (vec (fd/solutions [(fd/in :x 5 10 {:encoding :binary})
+                                   (fd/in :y 5 10 {:encoding :binary})
+                                   (fd/>= :x 7)
+                                   (fd/< :y 9)
+                                   (IMP :p (fd/< :x :y))]))
+          exp (into #{}
+                    (for [x (range 7 11) y (range 5 9) p [false true]
+                          :when (or (not p) (< x y))]
+                      {:x x :y y :p p}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "Eager HCP on n=140 (> order-threshold) uses pure CNF binary comparators (:sat, 0 PB)"
+    (let [n 140
+          ;; 140-cycle plus chords
+          edges (concat (for [i (range n)] [i (mod (inc i) n)])
+                        (for [i (range 0 n 7)] [i (mod (+ i 3) n)]))
+          c (fd/hcp edges {:spanning true})
+          sol (fd/solve [c] {:graph-encoding :eager})
+          sg (fd/subgraph sol)]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= 0 (:pb-constraints (meta sol))))
+      (is (= n (count (:nodes sg))))
+      (is (= n (count (:edges sg)))))))
+
+(deftest lazy-graph-cegar-test
+  (testing "Lazy CEGAR matches eager solution sets exactly across hcp, connected, and path"
+    ;; 6-node graph with two triangles connected by two edges (allows 2-subtour relaxation!)
+    (let [undir-g [[:a :b] [:b :c] [:c :a]
+                   [:d :e] [:e :f] [:f :d]
+                   [:a :d] [:b :e] [:c :f]]
+          dir-g   [[:a :b] [:b :c] [:c :a]
+                   [:d :f] [:f :e] [:e :d]
+                   [:a :d] [:d :a] [:b :e] [:e :b] [:c :f] [:f :c]]]
+      ;; Undirected spanning & non-spanning HCP
+      (doseq [opts [{:spanning true} nil]]
+        (let [c (fd/hcp undir-g opts)
+              eager-sols (set (fd/solutions [c] {:graph-encoding :eager}))
+              lazy-sols  (set (fd/solutions [c] {:graph-encoding :lazy}))]
+          (is (= eager-sols lazy-sols))
+          (is (pos? (count lazy-sols)))))
+
+      ;; Directed spanning & non-spanning HCP
+      (doseq [opts [{:directed true :spanning true} {:directed true}]]
+        (let [c (fd/hcp dir-g opts)
+              eager-sols (set (fd/solutions [c] {:graph-encoding :eager}))
+              lazy-sols  (set (fd/solutions [c] {:graph-encoding :lazy}))]
+          (is (= eager-sols lazy-sols))
+          (is (pos? (count lazy-sols)))))
+
+      ;; Undirected & directed path (spanning)
+      (let [c1 (fd/path undir-g :a :f {:spanning true})
+            c2 (fd/path dir-g :a :f {:directed true :spanning true})]
+        (is (= (set (fd/solutions [c1] {:graph-encoding :eager}))
+               (set (fd/solutions [c1] {:graph-encoding :lazy}))))
+        (is (= (set (fd/solutions [c2] {:graph-encoding :eager}))
+               (set (fd/solutions [c2] {:graph-encoding :lazy})))))
+
+      ;; Undirected & directed connected (on 4-node graph for fast exhaustive check)
+      (let [g4 [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c]]
+            dg4 [[:a :b] [:b :c] [:c :d] [:d :a] [:b :a] [:d :c]]
+            c1 (fd/connected g4 {:spanning #{:a :d}})
+            c2 (fd/connected dg4 {:directed true :spanning #{:a :c}})]
+        (is (= (set (fd/solutions [c1] {:graph-encoding :eager}))
+               (set (fd/solutions [c1] {:graph-encoding :lazy}))))
+        (is (= (set (fd/solutions [c2] {:graph-encoding :eager}))
+               (set (fd/solutions [c2] {:graph-encoding :lazy})))))))
+
+  (testing "Lazy HCP detects UNSAT on disconnected spanning graph"
+    (let [disconn [[:a :b] [:b :c] [:c :a]
+                   [:d :e] [:e :f] [:f :d]]
+          c (fd/hcp disconn {:spanning true})]
+      (is (nil? (fd/solve [c] {:graph-encoding :lazy})))))
+
+  (testing "Lazy HCP optimization rejects cheaper subtours to find optimal single cycle"
+    ;; Two cheap triangles (cost 1 each => total 6) connected by expensive bridges (cost 10)
+    (let [weighted [[:a :b 1] [:b :c 1] [:c :a 1]
+                    [:d :e 1] [:e :f 1] [:f :d 1]
+                    [:a :d 10] [:b :e 10]]
+          edges (mapv (fn [[u v _]] [u v]) weighted)
+          c (fd/hcp edges {:spanning true})
+          obj (fd/sum (for [[u v w] weighted]
+                        (fd/* w (fd/bool->int [u v]))))
+          eager-sol (fd/solve [c] {:minimize obj :graph-encoding :eager})
+          lazy-sol  (fd/solve [c] {:minimize obj :graph-encoding :lazy})]
+      ;; Optimal single cycle uses 4 cheap edges + 2 bridge edges = 24
+      (is (= 24 (:objective (meta eager-sol))))
+      (is (= 24 (:objective (meta lazy-sol))))
+      (is (= 6 (count (:edges (fd/subgraph lazy-sol)))))))
+
+  (testing "Auto lazy mode solves 14x14 (196-node) grid HCP in pure SAT"
+    (let [R 14 C 14
+          edges (concat (for [r (range R) c (range (dec C))] [[r c] [r (inc c)]])
+                        (for [r (range (dec R)) c (range C)] [[r c] [(inc r) c]]))
+          c (fd/hcp edges {:spanning true})
+          sol (fd/solve [c])
+          sg (fd/subgraph sol)]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= (* R C) (count (:nodes sg))))
+      (is (= (* R C) (count (:edges sg)))))))

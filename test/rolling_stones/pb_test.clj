@@ -265,3 +265,22 @@
                                         {:timeout 1 :timeout-atom ta})]
           (is (nil? res))
           (is (true? @ta)))))))
+
+(deftest phase-selection-strategy-test
+  (testing ":positive and :negative strategies bias unconstrained variables as expected"
+    (is (= [1 2 3] (core/solve [[1 2 3]] {:strategy :positive})))
+    (is (= #{:a :b :c} (set (core/solve-symbolic-formula (OR :a :b :c) {:strategy :positive}))))
+    ;; With :negative on (OR :a :b :c), two variables stay false and only one is forced true
+    (let [sol (core/solve-symbolic-formula (OR :a :b :c) {:strategy :negative})]
+      (is (= 1 (count (sat/true-symbolic-variables sol))))))
+
+  (testing "All keyword strategies and IPhaseSelectionStrategy instances work for SAT and PB"
+    (doseq [strat [:positive :negative :random :rsat :rsat-learned :last-learned :auto-erase
+                   (org.sat4j.minisat.orders.PositiveLiteralSelectionStrategy.)]]
+      (is (some? (core/solve-symbolic-formula (OR :a :b :c) {:strategy strat})))
+      (is (some? (pb/solve-symbolic-pb [(pb/>= [[2 :a] [3 :b]] 3)] {:strategy strat})))
+      (is (= 7 (count (core/solutions-symbolic-formula (OR :a :b :c) {:strategy strat}))))))
+
+  (testing "Unknown :strategy throws ex-info"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :strategy"
+                          (core/solve [[1 2]] {:strategy :nonexistent})))))

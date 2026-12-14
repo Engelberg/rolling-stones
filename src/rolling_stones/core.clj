@@ -91,7 +91,7 @@
 (defn solve
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints) and optional timeout (ms) or options map (supporting
-   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn), or timeout + timeout-atom.
+   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
    Returns solution vector or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-pb clauses))
   ([clauses timeout-or-opts] (pb/solve-pb clauses (->opts timeout-or-opts)))
@@ -177,7 +177,7 @@
    and/or PBConstraints built with AND, OR, XOR, IFF, NAND, NOR, IMP, NOT,
    at-most, at-least, exactly, and arbitrary Clojure variables.
    Supports nested/reified cardinality and PB constraints, plus optional timeout (ms),
-   options map (:timeout, :timeout-atom, :minimize, :maximize, :solver-fn),
+   options map (:timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy),
    or timeout + timeout-atom.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([wffs] (pb/solve-symbolic-pb wffs {:formula-mode? true}))

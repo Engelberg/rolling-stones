@@ -4,7 +4,14 @@
             [rolling-stones.sat :as sat])
   (:import [java.math BigInteger]
            [org.sat4j.core Vec VecInt]
-           [org.sat4j.minisat.core Solver SolverStats]
+           [org.sat4j.minisat.core ICDCL IPhaseSelectionStrategy Solver SolverStats]
+           [org.sat4j.minisat.orders NegativeLiteralSelectionStrategy
+                                     PhaseCachingAutoEraseStrategy
+                                     PhaseInLastLearnedClauseSelectionStrategy
+                                     PositiveLiteralSelectionStrategy
+                                     RSATLastLearnedClausesPhaseSelectionStrategy
+                                     RSATPhaseSelectionStrategy
+                                     RandomLiteralSelectionStrategy]
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
            [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]))
 
@@ -883,18 +890,47 @@
         ^BigInteger rhs (->bigint (:rhs norm))]
     (.addAtLeast solver lits coeffs rhs)))
 
+(defn- resolve-phase-strategy
+  "Resolve a :strategy option (keyword or IPhaseSelectionStrategy instance)
+   into a Sat4j IPhaseSelectionStrategy, or nil."
+  ^IPhaseSelectionStrategy [strategy]
+  (cond
+    (nil? strategy) nil
+    (instance? IPhaseSelectionStrategy strategy) strategy
+    :else
+    (case strategy
+      :positive     (PositiveLiteralSelectionStrategy.)
+      :negative     (NegativeLiteralSelectionStrategy.)
+      :random       (RandomLiteralSelectionStrategy.)
+      :rsat         (RSATPhaseSelectionStrategy.)
+      :rsat-learned (RSATLastLearnedClausesPhaseSelectionStrategy.)
+      :last-learned (PhaseInLastLearnedClauseSelectionStrategy.)
+      :auto-erase   (PhaseCachingAutoEraseStrategy.)
+      (throw (ex-info (str "Unknown :strategy " (pr-str strategy)
+                           "; expected one of :positive, :negative, :random, :rsat, "
+                           ":rsat-learned, :last-learned, :auto-erase, or an IPhaseSelectionStrategy")
+                      {:strategy strategy})))))
+
+(defn- configure-strategy! [^ISolver solver strategy]
+  (when-let [^IPhaseSelectionStrategy strat (resolve-phase-strategy strategy)]
+    (if (instance? ICDCL solver)
+      (.setPhaseSelectionStrategy (.getOrder ^ICDCL solver) strat)
+      (throw (ex-info "Cannot set :strategy on a solver that does not implement org.sat4j.minisat.core.ICDCL"
+                      {:strategy strategy :solver-class (class solver)})))))
+
 (defn- build-solver
   "Create and populate a Sat4j solver from integer-level IR:
    {:num-vars n, :clauses [...], :cards [...], :pbs [...]}.
    Automatically dispatches to minisat.SolverFactory/newDefault when no PB
    constraints or optimization objective are present (and no :solver-fn is given).
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses cards pbs solver-fn needs-pb?]}]
+  [{:keys [num-vars clauses cards pbs solver-fn strategy needs-pb?]}]
   (let [^ISolver solver (cond
                           solver-fn (solver-fn)
                           needs-pb? (SolverFactory/newDefault)
                           :else (org.sat4j.minisat.SolverFactory/newDefault))
         nvars (max 1 (int (or num-vars 1)))]
+    (configure-strategy! solver strategy)
     (.newVar solver nvars)
     (.setExpectedNumberOfClauses solver (+ (count clauses) (count cards) (count pbs)))
     (try
@@ -934,19 +970,48 @@
   (let [v (+' const (->num solver-obj))]
     (->num (if negate-result? (-' v) v))))
 
+(defn- add-lazy-cuts!
+  "Add lazy cut clauses and/or cardinality constraints incrementally to an active solver.
+   Returns true on success, or false if a ContradictionException is thrown."
+  [^ISolver solver {:keys [clauses cards]}]
+  (try
+    (doseq [cl clauses]
+      (.addClause solver (vec-int cl)))
+    (doseq [c cards]
+      (add-card-to-solver! solver c))
+    true
+    (catch ContradictionException _ false)))
+
+(defn- non-empty-cuts? [cuts]
+  (and (some? cuts)
+       (or (seq (:clauses cuts))
+           (seq (:cards cuts)))))
+
 (defn- run-pb-optimization
-  [^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal?]
+  [^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal? lazy-cuts-fn]
   (let [terms (:terms norm-obj)]
     (if (empty? terms)
       ;; Constant objective — any feasible model is optimal
       (do
         (configure-timeout! solver timeout)
-        (try
-          (when-let [m (.findModel solver)]
-            {:model (vec m)
-             :objective (compute-user-objective norm-obj 0)
-             :optimal? true})
-          (catch TimeoutException _ (set-timeout-atom! timeout-atom))))
+        (loop [cut-rounds 0]
+          (let [m (try (.findModel solver)
+                       (catch TimeoutException _
+                         (set-timeout-atom! timeout-atom)
+                         ::timeout))]
+            (cond
+              (clojure.core/= m ::timeout) nil
+              (nil? m) nil
+              :else
+              (let [mv (vec m)
+                    cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
+                (if (non-empty-cuts? cuts)
+                  (when (add-lazy-cuts! solver cuts)
+                    (recur (inc cut-rounds)))
+                  {:model mv
+                   :objective (compute-user-objective norm-obj 0)
+                   :optimal? true
+                   :lazy-cut-rounds cut-rounds}))))))
       ;; Non-trivial objective via PseudoOptDecorator
       (let [obj-fn (ObjectiveFunction. (vec-int (map second terms))
                                        (vec-bigint (map first terms)))
@@ -954,7 +1019,8 @@
             opt (PseudoOptDecorator. solver)]
         (configure-timeout! solver timeout)
         (loop [best-model nil
-               best-obj nil]
+               best-obj nil
+               cut-rounds 0]
           (let [res (try
                       (if (.admitABetterSolution opt)
                         [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
@@ -964,21 +1030,32 @@
             (case (first res)
               :better
               (let [[_ m obj] res
-                    discarded? (try
-                                 (.discardCurrentSolution opt)
-                                 true
-                                 (catch ContradictionException _ false))]
-                (if discarded?
-                  (recur m obj)
-                  {:model m
-                   :objective (compute-user-objective norm-obj obj)
-                   :optimal? true}))
+                    cuts (when lazy-cuts-fn (lazy-cuts-fn m))]
+                (if (non-empty-cuts? cuts)
+                  (if (add-lazy-cuts! solver cuts)
+                    (recur best-model best-obj (inc cut-rounds))
+                    (when best-model
+                      {:model best-model
+                       :objective (compute-user-objective norm-obj best-obj)
+                       :optimal? true
+                       :lazy-cut-rounds (inc cut-rounds)}))
+                  (let [discarded? (try
+                                     (.discardCurrentSolution opt)
+                                     true
+                                     (catch ContradictionException _ false))]
+                    (if discarded?
+                      (recur m obj cut-rounds)
+                      {:model m
+                       :objective (compute-user-objective norm-obj obj)
+                       :optimal? true
+                       :lazy-cut-rounds cut-rounds}))))
 
               :done
               (when best-model
                 {:model best-model
                  :objective (compute-user-objective norm-obj best-obj)
-                 :optimal? true})
+                 :optimal? true
+                 :lazy-cut-rounds cut-rounds})
 
               :timeout
               (do
@@ -986,7 +1063,8 @@
                 (when (and allow-suboptimal? best-model)
                   {:model best-model
                    :objective (compute-user-objective norm-obj best-obj)
-                   :optimal? false})))))))))
+                   :optimal? false
+                   :lazy-cut-rounds cut-rounds})))))))))
 
 (defn solve-ir
   "Solve a compiled integer-level IR:
@@ -997,12 +1075,14 @@
      :objective {:sense :min|:max :terms [[coeff int-lit] ...] :offset n}
      :allow-suboptimal? bool
      :solver-fn (fn [] ISolver)
+     :strategy :positive|:negative|:random|:rsat|:rsat-learned|:last-learned|:auto-erase or IPhaseSelectionStrategy
+     :lazy-cuts-fn (fn [raw-model] nil | {:clauses [...] :cards [...]})
    Returns nil if UNSAT/timeout, or {:model [int...] :stats {...} :objective n :optimal? bool}."
   ([ir] (solve-ir ir nil))
   ([ir opts]
    (b/cond
      (:unsat? ir) nil
-     :let [{:keys [timeout timeout-atom objective allow-suboptimal? solver-fn]} opts
+     :let [{:keys [timeout timeout-atom objective allow-suboptimal? solver-fn strategy lazy-cuts-fn]} opts
            needs-pb? (boolean (or (seq (:pbs ir)) objective))
            num-vars (int (or (:num-vars ir) 0))
            encoding-stats {:sat-vars num-vars
@@ -1010,21 +1090,36 @@
                            :card-constraints (count (:cards ir))
                            :pb-constraints (count (:pbs ir))
                            :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :needs-pb? needs-pb?))]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      objective
      (b/cond
        :let [norm-obj (normalize-objective objective)]
-       :when-let [res (run-pb-optimization ^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal?)]
-       (assoc res :stats (merge (stats-map solver)
-                                encoding-stats
-                                {:objective (:objective res)
-                                 :optimal? (:optimal? res)})))
+       :when-let [res (run-pb-optimization ^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal? lazy-cuts-fn)]
+       (assoc res :stats (cond-> (merge (stats-map solver)
+                                        encoding-stats
+                                        {:objective (:objective res)
+                                         :optimal? (:optimal? res)})
+                           (pos? (long (or (:lazy-cut-rounds res) 0)))
+                           (assoc :lazy-cut-rounds (:lazy-cut-rounds res)))))
      :do (configure-timeout! solver timeout)
-     (try
-       (when-let [m (.findModel solver)]
-         {:model (vec m)
-          :stats (merge (stats-map solver) encoding-stats)})
-       (catch TimeoutException _ (set-timeout-atom! timeout-atom))))))
+     (loop [cut-rounds 0]
+       (let [m (try (.findModel solver)
+                    (catch TimeoutException _
+                      (set-timeout-atom! timeout-atom)
+                      ::timeout))]
+         (cond
+           (clojure.core/= m ::timeout) nil
+           (nil? m) nil
+           :else
+           (let [mv (vec m)
+                 cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
+             (if (non-empty-cuts? cuts)
+               (when (add-lazy-cuts! solver cuts)
+                 (recur (inc cut-rounds)))
+               {:model mv
+                :stats (cond-> (merge (stats-map solver) encoding-stats)
+                         (pos? cut-rounds)
+                         (assoc :lazy-cut-rounds cut-rounds))}))))))))
 
 (defn- build-blocking-clause
   "Given Sat4j's raw model vector [l1 l2 ...] and an optional collection of
@@ -1046,7 +1141,7 @@
   ([ir opts]
    (b/cond
      (:unsat? ir) nil
-     :let [{:keys [timeout timeout-atom block-vars solver-fn]} opts
+     :let [{:keys [timeout timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
            needs-pb? (boolean (seq (:pbs ir)))
            num-vars (int (or (:num-vars ir) 0))
            encoding-stats {:sat-vars num-vars
@@ -1054,17 +1149,30 @@
                            :card-constraints (count (:cards ir))
                            :pb-constraints (count (:pbs ir))
                            :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :needs-pb? needs-pb?))]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      :do (configure-timeout! solver timeout)
      :let [block-var-vec (when block-vars (vec (distinct block-vars)))
+           next-valid (fn []
+                        (loop []
+                          (let [found (try
+                                        (when (.isSatisfiable solver)
+                                          (vec (.model solver)))
+                                        (catch TimeoutException _
+                                          (set-timeout-atom! timeout-atom)
+                                          ::timeout))]
+                            (cond
+                              (clojure.core/= found ::timeout) nil
+                              (nil? found) nil
+                              :else
+                              (let [cuts (when lazy-cuts-fn (lazy-cuts-fn found))]
+                                (if (non-empty-cuts? cuts)
+                                  (when (add-lazy-cuts! solver cuts)
+                                    (recur))
+                                  found))))))
            step (fn step []
                   (lazy-seq
                     (b/cond
-                      :when-let [found (try
-                                         (when (.isSatisfiable solver)
-                                           (vec (.model solver)))
-                                         (catch TimeoutException _
-                                           (set-timeout-atom! timeout-atom)))]
+                      :when-let [found (next-valid)]
                       :let [entry {:model found
                                    :stats (merge (stats-map solver) encoding-stats)}]
                       ;; Zero projected user variables -> at most 1 distinct solution!
@@ -1299,7 +1407,7 @@
   "Solve symbolic CNF clauses, cardinality constraints, PBConstraints, and
    rolling-stones.sat formulas (including nested/reified cardinality and PB).
    Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?, :formula-mode?, :solver-fn.
+   :allow-suboptimal?, :formula-mode?, :solver-fn, :strategy.
    Returns vector of symbolic literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-symbolic-pb items nil))
   ([items opts]
