@@ -2086,3 +2086,121 @@
                               (fd/diffn xs ys (mapv first rects) (mapv second rects))))]
       (is (some? sol))
       (is (= :sat (:solver (meta sol)))))))
+
+(deftest weighted-map-scalar-product-and-core-constraints-test
+  (testing "fd/scalar-product accepts {expr weight} maps alongside pair-vector and 2-arg forms"
+    (let [cs-map [(fd/in-all [:x :y :z] 0 3)
+                  (fd/= (fd/scalar-product {:x 3, :y 5, :z -2}) 7)]
+          cs-vec [(fd/in-all [:x :y :z] 0 3)
+                  (fd/= (fd/scalar-product [[3 :x] [5 :y] [-2 :z]]) 7)]
+          cs-2ar [(fd/in-all [:x :y :z] 0 3)
+                  (fd/= (fd/scalar-product [3 5 -2] [:x :y :z]) 7)]
+          sols-map (set (fd/solutions cs-map))]
+      (is (pos? (count sols-map)))
+      (is (= sols-map (set (fd/solutions cs-vec))))
+      (is (= sols-map (set (fd/solutions cs-2ar)))))
+
+    ;; Map-valued FD variables, nested expressions, and objective
+    (let [v1 {:r 0 :c 1}
+          v2 {:r 0 :c 2}
+          sol (fd/solve [(fd/in v1 1 4)
+                         (fd/in v2 1 4)
+                         (fd/<= (fd/scalar-product {v1 2, (fd/+ v2 1) 3}) 14)]
+                        {:maximize (fd/scalar-product {v1 5, v2 4})})]
+      (is (some? sol))
+      (is (<= (+ (* 2 (sol v1)) (* 3 (inc (sol v2)))) 14))
+      (is (= 24 (:objective (meta sol))))))
+
+  (testing "Weighted core/at-most, at-least, exactly work inside fd/solve (with FD subformulas & auto-coercion)"
+    (let [sols (set (fd/solutions [(fd/in :x 1 3)
+                                   (fd/in :y 1 3)
+                                   (at-most 5 {(fd/= :x 1) 3, (fd/> :y 1) 4})
+                                   (at-least 3 {(fd/= :x 1) 3, (fd/> :y 1) 4})]))
+          exp (into #{}
+                    (for [x [1 2 3] y [1 2 3]
+                          :let [s (+ (if (= x 1) 3 0) (if (> y 1) 4 0))]
+                          :when (and (<= s 5) (>= s 3))]
+                      {:x x :y y}))]
+      (is (= exp sols)))
+
+    ;; Weighted core constraint auto-coercing to 0/1 in FD arithmetic + discovering bool vars
+    (let [sols (set (fd/solutions [(fd/in :ok 0 1)
+                                   (fd/= :ok (at-least 4 {:a 3, :b 2}))]))
+          exp (into #{}
+                    (for [a [false true] b [false true]
+                          :let [ok (if (>= (+ (if a 3 0) (if b 2 0)) 4) 1 0)]]
+                      {:a a :b b :ok ok}))]
+      (is (= exp sols))))
+
+  (testing "fd/scalar-product flipped-order and MapEntry guards throw informative errors"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (fd/scalar-product {3 :x})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer coefficient"
+                          (fd/scalar-product [[:x 3] [:y 5]])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"MapEntry"
+                          (fd/scalar-product (filter (comp pos? val) {:x 3, :y 0}))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer"
+                          (fd/scalar-product [:x :y] [3 5])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not a map"
+                          (fd/scalar-product {:x 3} [:y])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not a map"
+                          (fd/scalar-product [3] {:y 1})))))
+
+(deftest fd-optimal-solutions-enumeration-test
+  (testing "Pure-SAT :order single-var optimization enumerates all tied optimal solutions in :sat"
+    (let [sols (vec (fd/solutions [(fd/in :x 1 5)
+                                   (fd/in :y 1 4)
+                                   (fd/>= :x 2)]
+                                  {:minimize :x}))]
+      (is (= 4 (count sols)))
+      (is (= #{{:x 2 :y 1} {:x 2 :y 2} {:x 2 :y 3} {:x 2 :y 4}} (set sols)))
+      (is (every? #(= 2 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols))
+      (is (every? #(= :sat (:solver (meta %))) sols)))
+
+    (let [sols (vec (fd/solutions [(fd/in :x 1 5)
+                                   (fd/in :y 1 3)
+                                   (fd/<= :x 4)]
+                                  {:maximize :x}))]
+      (is (= 3 (count sols)))
+      (is (= #{{:x 4 :y 1} {:x 4 :y 2} {:x 4 :y 3}} (set sols)))
+      (is (every? #(= 4 (:objective (meta %))) sols))
+      (is (every? #(= :sat (:solver (meta %))) sols))))
+
+  (testing "Pure-SAT :binary single-var optimization enumerates all tied optimal solutions in :sat"
+    (let [sols (vec (fd/solutions [(fd/in :x 10 20 {:encoding :binary})
+                                   (fd/in :y 1 3)
+                                   (fd/>= :x 13)]
+                                  {:minimize :x}))]
+      (is (= 3 (count sols)))
+      (is (= #{{:x 13 :y 1} {:x 13 :y 2} {:x 13 :y 3}} (set sols)))
+      (is (every? #(= 13 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols))
+      (is (every? #(= :sat (:solver (meta %))) sols))))
+
+  (testing "Multi-variable PB optimization in fd/solutions enumerates all tied optimal solutions"
+    (let [sols (vec (fd/solutions [(fd/in-all [:x :y] 1 4)
+                                   (fd/<= (fd/+ :x :y) 5)]
+                                  {:maximize (fd/+ :x :y)}))]
+      (is (= 4 (count sols)))
+      (is (= #{{:x 1 :y 4} {:x 2 :y 3} {:x 3 :y 2} {:x 4 :y 1}} (set sols)))
+      (is (every? #(= 5 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols)))
+
+    ;; UNSAT returns empty seq
+    (is (empty? (fd/solutions [(fd/in :x 1 3) (fd/> :x 5)] {:minimize :x}))))
+
+  (testing "Lazy CEGAR graph optimization enumerates all tied optimal single-cycle HCP tours"
+    ;; Two triangles joined by 3 identical bridge edges of cost 10 -> 3 distinct optimal tours of cost 24!
+    (let [weighted [[:a :b 1] [:b :c 1] [:c :a 1]
+                    [:d :e 1] [:e :f 1] [:f :d 1]
+                    [:a :d 10] [:b :e 10] [:c :f 10]]
+          edges (mapv (fn [[u v _]] [u v]) weighted)
+          c (fd/hcp edges {:spanning true})
+          obj (fd/scalar-product (into {} (map (fn [[u v w]] [[u v] w]) weighted)))
+          eager-sols (vec (fd/solutions [c] {:minimize obj :graph-encoding :eager}))
+          lazy-sols  (vec (fd/solutions [c] {:minimize obj :graph-encoding :lazy}))]
+      (is (= 3 (count eager-sols)))
+      (is (= (set eager-sols) (set lazy-sols)))
+      (is (every? #(= 24 (:objective (meta %))) lazy-sols))
+      (is (every? #(= 6 (count (:edges (fd/subgraph %)))) lazy-sols)))))

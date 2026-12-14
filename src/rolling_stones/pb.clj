@@ -13,36 +13,35 @@
                                      RSATPhaseSelectionStrategy
                                      RandomLiteralSelectionStrategy]
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
-           [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]))
+           [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]
+           [rolling_stones.sat PBConstraint]))
 
 ;; ---------------------------------------------------------------------------
 ;; Data types
 ;; ---------------------------------------------------------------------------
 
-(defrecord PBConstraint [op terms rhs])
-
 (defn <=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) <= rhs.
    terms is a collection of [coeff literal] pairs."
   [terms rhs]
-  (->PBConstraint :<= (vec terms) rhs))
+  (sat/->PBConstraint :<= (vec terms) rhs))
 
 (defn >=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) >= rhs.
    terms is a collection of [coeff literal] pairs."
   [terms rhs]
-  (->PBConstraint :>= (vec terms) rhs))
+  (sat/->PBConstraint :>= (vec terms) rhs))
 
 (defn =
   "Construct a Pseudo-Boolean equality sum(c_i * lit_i) = rhs.
    terms is a collection of [coeff literal] pairs."
   [terms rhs]
-  (->PBConstraint := (vec terms) rhs))
+  (sat/->PBConstraint := (vec terms) rhs))
 
 (defn pb-constraint?
   "Returns true if x is a PBConstraint."
   [x]
-  (instance? PBConstraint x))
+  (sat/pb-constraint? x))
 
 (defrecord AuxVar [id])
 
@@ -1519,59 +1518,140 @@
                     block-vars)))
     (vec-int (map (fn [l] (- (int l))) raw-model))))
 
+(defn- pin-objective-ir
+  "Return a new IR with the optimization objective pinned to `best-val`, or nil on contradiction."
+  [ir objective sat-opt use-sat-opt? best-val]
+  (if use-sat-opt?
+    (let [extra-clauses
+          (if (clojure.core/= (:kind sat-opt) :order)
+            (let [{:keys [vals le-lits]} sat-opt
+                  k (count vals)
+                  idx (loop [i 0]
+                        (cond
+                          (clojure.core/>= i k) nil
+                          (clojure.core/= (nth vals i) best-val) i
+                          :else (recur (inc i))))]
+              (when (some? idx)
+                (cond-> []
+                  (clojure.core/< idx (dec k)) (conj [(int (nth le-lits idx))])
+                  (pos? idx) (conj [(- (int (nth le-lits (dec idx))))]))))
+            (let [{:keys [lo bit-lits]} sat-opt
+                  ^BigInteger bi (->bigint (-' best-val lo))
+                  nbits (count bit-lits)]
+              (mapv (fn [j]
+                      (let [bl (int (nth bit-lits j))]
+                        [(if (.testBit bi (int j)) bl (- bl))]))
+                    (range nbits))))]
+      (when extra-clauses
+        (update ir :clauses into extra-clauses)))
+    (let [rhs (-' best-val (->num (or (:offset objective) 0)))
+          pbc (sat/->PBConstraint := (:terms objective) rhs)
+          norm (normalize-pb-constraint pbc int-var-fn int-neg?-fn int-negate-fn)]
+      (cond
+        (clojure.core/= norm :tautology) ir
+        (clojure.core/= norm :contradiction) nil
+        :else (update ir :pbs into norm)))))
+
+(defn- enumerate-ir-solutions
+  [ir opts ^VecInt initial-bc extra-stats]
+  (b/cond
+    (:unsat? ir) nil
+    :let [{:keys [timeout timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
+          needs-pb? (boolean (seq (:pbs ir)))
+          num-vars (int (or (:num-vars ir) 0))
+          encoding-stats {:sat-vars num-vars
+                          :clauses (count (:clauses ir))
+                          :card-constraints (count (:cards ir))
+                          :pb-constraints (count (:pbs ir))
+                          :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
+    :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+    :when (if initial-bc
+            (try (.addBlockingClause solver initial-bc) true
+                 (catch ContradictionException _ false))
+            true)
+    :do (configure-timeout! solver timeout)
+    :let [block-var-vec (when block-vars (vec (distinct block-vars)))
+          next-valid (fn []
+                       (loop []
+                         (let [found (try
+                                       (when (.isSatisfiable solver)
+                                         (vec (.model solver)))
+                                       (catch TimeoutException _
+                                         (set-timeout-atom! timeout-atom)
+                                         ::timeout))]
+                           (cond
+                             (clojure.core/= found ::timeout) nil
+                             (nil? found) nil
+                             :else
+                             (let [cuts (when lazy-cuts-fn (lazy-cuts-fn found))]
+                               (if (non-empty-cuts? cuts)
+                                 (when (add-lazy-cuts! solver cuts)
+                                   (recur))
+                                 found))))))
+          step (fn step []
+                 (lazy-seq
+                   (b/cond
+                     :when-let [found (next-valid)]
+                     :let [entry {:model found
+                                  :stats (merge (stats-map solver) encoding-stats extra-stats)}]
+                     ;; Zero projected user variables -> at most 1 distinct solution!
+                     (and block-var-vec (empty? block-var-vec)) (list entry)
+                     :let [^VecInt bc (build-blocking-clause found block-var-vec)
+                           more? (try
+                                   (if (zero? (.size bc))
+                                     false
+                                     (do (.addBlockingClause solver bc) true))
+                                   (catch ContradictionException _ false))]
+                     more? (cons entry (step))
+                     (list entry))))]
+    (step)))
+
 (defn solutions-ir
   "Return a lazy sequence of {:model [int...] :stats {...}} for an integer-level IR.
    If :block-vars (collection of positive int var IDs) is given in opts, blocks only
-   on those variables so auxiliary variables never cause duplicate user-level solutions."
+   on those variables so auxiliary variables never cause duplicate user-level solutions.
+   If :objective (and optionally :sat-opt) is given, finds the optimal objective value
+   and lazily enumerates all distinct optimal solutions."
   ([ir] (solutions-ir ir nil))
   ([ir opts]
    (b/cond
      (:unsat? ir) nil
-     :let [{:keys [timeout timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
-           needs-pb? (boolean (seq (:pbs ir)))
-           num-vars (int (or (:num-vars ir) 0))
-           encoding-stats {:sat-vars num-vars
-                           :clauses (count (:clauses ir))
-                           :card-constraints (count (:cards ir))
-                           :pb-constraints (count (:pbs ir))
-                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
-     :do (configure-timeout! solver timeout)
-     :let [block-var-vec (when block-vars (vec (distinct block-vars)))
-           next-valid (fn []
-                        (loop []
-                          (let [found (try
-                                        (when (.isSatisfiable solver)
-                                          (vec (.model solver)))
-                                        (catch TimeoutException _
-                                          (set-timeout-atom! timeout-atom)
-                                          ::timeout))]
-                            (cond
-                              (clojure.core/= found ::timeout) nil
-                              (nil? found) nil
-                              :else
-                              (let [cuts (when lazy-cuts-fn (lazy-cuts-fn found))]
-                                (if (non-empty-cuts? cuts)
-                                  (when (add-lazy-cuts! solver cuts)
-                                    (recur))
-                                  found))))))
-           step (fn step []
-                  (lazy-seq
-                    (b/cond
-                      :when-let [found (next-valid)]
-                      :let [entry {:model found
-                                   :stats (merge (stats-map solver) encoding-stats)}]
-                      ;; Zero projected user variables -> at most 1 distinct solution!
-                      (and block-var-vec (empty? block-var-vec)) (list entry)
-                      :let [^VecInt bc (build-blocking-clause found block-var-vec)
-                            more? (try
-                                    (if (zero? (.size bc))
-                                      false
-                                      (do (.addBlockingClause solver bc) true))
-                                    (catch ContradictionException _ false))]
-                      more? (cons entry (step))
-                      (list entry))))]
-     (step))))
+     :let [{:keys [objective sat-opt timeout timeout-atom block-vars opt-strategy]} opts]
+     (or objective sat-opt)
+     (lazy-seq
+       (let [start-ms (System/currentTimeMillis)
+             first-res (solve-ir ir opts)]
+         (when first-res
+           (let [best-val (:objective first-res)
+                 opt? (:optimal? first-res)
+                 block-var-vec (when block-vars (vec (distinct block-vars)))]
+             (if (or (not opt?)
+                     (and block-var-vec (empty? block-var-vec)))
+               (list first-res)
+               (let [rem-timeout (when timeout
+                                   (if sat/*timeout-on-conflicts*
+                                     (let [used (long (or (:conflicts (:stats first-res)) 0))]
+                                       (- (long timeout) used))
+                                     (- (long timeout) (- (System/currentTimeMillis) start-ms))))]
+                 (if (and rem-timeout (clojure.core/<= (long rem-timeout) 0))
+                   (do (set-timeout-atom! timeout-atom)
+                       (list first-res))
+                   (let [use-sat-opt? (and (some? sat-opt)
+                                           (empty? (:pbs ir))
+                                           (not= (or opt-strategy :auto) :linear))
+                         pinned-ir (pin-objective-ir ir objective sat-opt use-sat-opt? best-val)]
+                     (if-not pinned-ir
+                       (list first-res)
+                       (cons first-res
+                             (lazy-seq
+                               (let [^VecInt first-bc (build-blocking-clause (:model first-res) block-var-vec)]
+                                 (when (pos? (.size first-bc))
+                                   (enumerate-ir-solutions
+                                     pinned-ir
+                                     (assoc opts :timeout rem-timeout)
+                                     first-bc
+                                     {:objective best-val :optimal? true}))))))))))))))
+     (enumerate-ir-solutions ir opts nil nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Integer-level PB API
@@ -1647,14 +1727,17 @@
      (with-meta (:model res) (:stats res)))))
 
 (defn solutions-pb
-  "Return lazy sequence of all solutions to integer-level PB/CNF items.
-   Optional opts map supports :timeout, :timeout-atom, :block-vars."
+  "Return lazy sequence of all solutions (or all optimal solutions when :minimize
+   or :maximize is specified) to integer-level PB/CNF items.
+   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :block-vars, :solver-fn, :strategy."
   ([items] (solutions-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
-         ir (integer-items->ir items opts)]
+         ir (integer-items->ir items opts)
+         obj (parse-objective-opt opts)]
      (map (fn [res] (with-meta (:model res) (:stats res)))
-          (solutions-ir ir opts)))))
+          (solutions-ir ir (assoc opts :objective obj))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Symbolic PB & Formula compilation -> Integer IR
@@ -1812,17 +1895,23 @@
 
 (defn solutions-symbolic-pb
   "Return lazy sequence of distinct solutions (projected over user variables)
-   to symbolic CNF/PB/cardinality/formula constraints."
+   to symbolic CNF/PB/cardinality/formula constraints.
+   When :minimize or :maximize is specified, lazily enumerates all distinct optimal solutions."
   ([items] (solutions-symbolic-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
          formula-mode? (:formula-mode? opts)
          items (normalize-symbolic-items items formula-mode?)
-         compiled (compile-symbolic-pb items opts)
-         {:keys [ir vars sym->int]} (compiled->int-ir compiled nil)
+         ctx (make-compile-ctx)
+         _ (post-symbolic-items! ctx items formula-mode?)
+         obj-spec (compile-symbolic-objective ctx (parse-objective-opt opts))
+         compiled (finalize-ctx ctx)
+         {:keys [ir vars sym->int int-obj]} (compiled->int-ir compiled obj-spec)
          user-var-ids (when-not (:unsat? ir)
                         (keep sym->int (:user-bools compiled)))]
      (map (fn [res]
             (with-meta (filter-user-model (:model res) vars sym->int)
                        (:stats res)))
-          (solutions-ir ir (assoc opts :block-vars user-var-ids))))))
+          (solutions-ir ir (assoc opts
+                                  :objective int-obj
+                                  :block-vars user-var-ids))))))

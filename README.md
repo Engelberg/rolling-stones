@@ -8,12 +8,14 @@ A satisfaction solver uses a combination of brute force searching and clever heu
 
 Satisfiability (aka SAT) was the first computer science problem to be proven NP-complete.  Most other NP-complete problems are proven NP-complete by showing that a reduction to SAT exists.  This makes a SAT solver an especially powerful tool, because many interesting problems (NP-complete and otherwise) can be encoded as a SAT problem.  SAT solving heuristics are an area of intensive study in academic research, and recent advancements in SAT solvers allow us to crack many classes of moderately complex SAT problems in short order.
 
+New to version 2.0: Rolling Stones can also solve many types of constraint programming problems that operate on integers with finite domains. It does this by compiling the constraints into Boolean formulas and then applying the Sat4j solver. The performance of the SAT solver on constraint programming problems is competitive with pure constraint programming solvers.
+
 ## Usage
 
 Rolling Stones currently requires Clojure 1.9 alpha 14 or higher.
 
 ```
-[rolling-stones "1.0.3"]
+[rolling-stones "2.0.0"]
 
 (require '[rolling-stones.core :as sat :refer [! at-least at-most exactly]])
 ```
@@ -44,22 +46,27 @@ A variety of statistics about the solving process are attached as metadata to th
 
 ```clojure
 => (meta (sat/solve [[1] [1 2] [-1 2 -3]]))
-{:shortcuts 0,
+{:pb-constraints 0,
+ :shortcuts 0,
  :decisions 2,
  :reduced-db 0,
  :learned-ternary-clauses 0,
  :root-simplifications 0,
  :conflicts 0,
  :update-lbd 0,
+ :sat-vars 3,
  :reduced-literals 0,
+ :card-constraints 0,
  :ignored-clauses 0,
  :imported-units 0,
  :starts 1,
+ :clauses 3,
  :changed-reason 0,
  :learned-binary-clauses 0,
  :propagations 3,
  :inspects 1,
  :learned-clauses 0,
+ :solver :sat,
  :learned-literals 0}
 ```
 
@@ -101,6 +108,23 @@ These constraints can be included inside the outer vector.
 ([-1 2 3 4 -5] [-1 2 3 -4 5] [-1 2 -3 4 5] [-1 -2 3 4 5] [-1 2 3 4 5] [1 2 3 -4 5] [1 2 3 4 -5] [1 2 -3 4 5] [1 2 3 4 5])
 ```
 
+New to version 2.0:
+
+`exactly`, `at-least`, and `at-most` constraints can also take *weight maps* which provide a weight for each variable.
+
+Example of weighted constraints:
+
+`(exactly 150 {1 100, -2 50, 3 150})` - the weights must add up to exactly 150, so [1 -2 -3] works (1 is worth 100 and -2 is worth 50) as does [-1 2 3] (3 is worth 150).
+
+`sat/solve` and `sat/solutions` also can take an options map, allowing you to find solutions that minimize or maximize a collection of variables or a weighted map of variables.
+
+Examples of minimizing/maximizing a solution:
+`(sat/solve [[-1 2 -3] [1 2 3 4 5]] {:minimize [2 3 4]})` - finds a solution minimizing how many of variables 2, 3, and 4 are true.
+
+`(sat/solutions [[-1 2 -3] [1 2 3 4 5]] {:maximize {2 100, 3 150, 4 200})` - finds all solutions tied for the maximum value where variable 2 is counted as weight 100, 3 as weight 150, and 4 as weight 200.
+
+Weighted constraints along with the option to minimize/maximize allow for concise modeling of many basic constraint problems such as subset-sum or knapsack problems. But the `rolling-stones.fd` namespace provides an even more complete toolkit for constraint programming, which will be discussed later.
+
 ### Symbolic Conjunctive Normal Form
 
 The underlying Java solver wants the formula in terms of numbers, but in Clojure we're used to working at a higher-level and we want to be able to express variables with arbitrary Clojure data structures, maybe symbols, keywords, numbers, vectors, records, etc.
@@ -127,7 +151,7 @@ But remember, you can use any Clojure data you want to denote variables. You don
 [[{:name "Bob"}] [{:name "Bob"} [2 6]] [(! {:name "Bob"}) [2 6] (! #{4})]]
 ```
 
-Behind the scenes, Rolling Stones is simply translating each distinct Clojure value to a distinct integer (negative integer if wrapped in a `!`) and passing it to the integer variable solver discussed above, then translating the output back into the Clojure values you used.
+Behind the scenes, Rolling Stones is simply translating each distinct Clojure value to a distinct integer (negative integer if wrapped in a `!`) and passing it to the integer variable solver discussed above, then translating the output back into the Clojure values you used. `exactly`, `at-least`, and `at-most` work exactly as described for the integer variable solver, and `sat/solve-symbolic-cnf` and `sat/solutions-symbolic-cnf` also support an options map with a collection or weighted map of variables to :minimize or :maximize.
 
 ### Symbolic formulas
 
@@ -150,6 +174,8 @@ or a sequence of formulas and/or constraints which are implicitly joined with AN
 => (sat/solve-symbolic-formula [(XOR :p :q) (NAND :q :r) (at-most 1 [:p :q :r])])
 [:p (! :q) (! :r)]
 ```
+
+In the context of sat/solve-symbolic-formula, `exactly`, `at-least`, `at-most`, `:minimize` and `:maximize` support collections and weighted maps of variables *and formulas*. So for example, this is permitted: `(exactly 1 (AND :P :Q) (AND :R :S))`
 
 Behind the scenes, Rolling Stones is expanding the formula into conjunctive normal form by way of something called Tseitin encoding, which introduces a temporary variable for each sub-expression in the formula.  It solves the expression using the above solver, and then reports back the values of all the original variables (ignoring the temporary variables it created).
 
@@ -274,7 +300,7 @@ true
 false
 ```
 
-## API Summary
+## SAT Solver API Summary
 
 * Integer Variables, Conjunctive Normal Form
   + `solve`
@@ -297,9 +323,21 @@ false
   + Call clojure.core's `meta` on any solution
 * Return value of nil indicates no solution
 
-## Roadmap
+# Constraint Programming with rolling-stones (new in version 2.0)
 
-As far as my own personal needs go, this project is feature complete.  However, Sat4j has a ton of extra functionality that isn't exposed here, for example, it can solve MAXSAT, Pseudo-Boolean problems, and MUS problems, and there are a bunch of alternative solving algorithms as well as tools that can read formulas out of files in a variety of standardized formats.  I would welcome pull requests that expose more aspects of the underlying solver in a similarly Clojure-friendly way.
+The rolling-stones.core namespace is all about solving formulas involving Boolean variables which can either be true or false. But many logic and discrete optimization problems are best modeled with variables that can take values from a range of integers (known as a "finite domain"). For example, if you wanted to color a map with four colors such that no two adjacent regions share the same color, you might express each region as a variable ranging from 1 to 4, and then set up constraints saying that no two adjacent regions can be an equal number. As another example, one elegant way to solve a sudoku puzzle is to make each cell a variable ranging from 1 to 9, assign the known cells to their specific values, and then add constraints stating that all the cells in a given row/column/sector must be all different.
+
+The rolling-stones.fd namespace (fd stands for "finite domain") is the home for all the functions that let you set up and constrain these integer variables. There are a number of useful built-in constraints in fd, and you can combine these with logical constraints built with the logical formula constructors from rolling-stones.core, so you'll want to require both namespaces.
+
+## Usage
+
+```clojure
+(require '[rolling-stones.core :as sat :refer [! NOT AND OR XOR IFF IMP NOR NAND at-least at-most exactly]])
+(require '[rolling-stones.fd :as fd])
+```
+
+
+
 
 ## License
 

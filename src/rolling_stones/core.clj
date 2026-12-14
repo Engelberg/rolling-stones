@@ -51,13 +51,73 @@
 ;; Option normalization helper for 1-, 2-, and 3-arity core solver entry points
 ;; ---------------------------------------------------------------------------
 
+(defn- normalize-core-objective
+  "Convert a core :minimize / :maximize specification into pb's [[weight lit] ...] form.
+   Accepts either:
+   - a weighted map {literal integer-weight, ...}
+   - an unweighted collection of literals (each with weight 1)"
+  [opt-key obj int-mode?]
+  (cond
+    (record? obj)
+    (throw (ex-info (str opt-key " expects a weighted map {literal weight} or a collection of literals, "
+                         "got " (pr-str obj))
+                    {:opt opt-key :objective obj}))
+
+    (map? obj)
+    (persistent!
+      (reduce-kv
+        (fn [acc lit weight]
+          (when-not (integer? weight)
+            (throw (ex-info (str opt-key " weighted map expects {literal integer-weight} entries, "
+                                 "got non-integer weight " (pr-str weight) " for key " (pr-str lit))
+                            {:opt opt-key :key lit :weight weight :objective obj})))
+          (when (and int-mode? (not (and (integer? lit) (not (zero? lit)))))
+            (throw (ex-info (str opt-key " in rolling-stones.core/solve expects non-zero integer literals as map keys, "
+                                 "got " (pr-str lit))
+                            {:opt opt-key :key lit :weight weight :objective obj})))
+          (conj! acc [weight lit]))
+        (transient [])
+        obj))
+
+    (coll? obj)
+    (persistent!
+      (reduce
+        (fn [acc lit]
+          (when (instance? java.util.Map$Entry lit)
+            (throw (ex-info (str opt-key " received a MapEntry (e.g. from filtering/seqing a map); "
+                                 "pass a map {literal weight} for a weighted objective, "
+                                 "or regular literals for unweighted counting")
+                            {:opt opt-key :entry lit})))
+          (when (and int-mode? (not (and (integer? lit) (not (zero? lit)))))
+            (throw (ex-info (str opt-key " in rolling-stones.core/solve expects a weighted map {int-lit weight} "
+                                 "or a collection of non-zero integer literals, got " (pr-str lit))
+                            {:opt opt-key :literal lit :objective obj})))
+          (conj! acc [1 lit]))
+        (transient [])
+        obj))
+
+    :else
+    (throw (ex-info (str opt-key " expects a weighted map {literal weight} or a collection of literals, "
+                         "got " (pr-str obj))
+                    {:opt opt-key :objective obj}))))
+
+(defn- normalize-core-opts [opts int-mode?]
+  (when (and (some? (:minimize opts)) (some? (:maximize opts)))
+    (throw (ex-info "Cannot specify both :minimize and :maximize"
+                    {:minimize (:minimize opts) :maximize (:maximize opts)})))
+  (cond-> opts
+    (some? (:minimize opts))
+    (assoc :minimize (normalize-core-objective :minimize (:minimize opts) int-mode?))
+    (some? (:maximize opts))
+    (assoc :maximize (normalize-core-objective :maximize (:maximize opts) int-mode?))))
+
 (defn- ->opts
-  ([timeout-or-opts]
+  ([timeout-or-opts int-mode?]
    (cond
      (nil? timeout-or-opts) {}
-     (map? timeout-or-opts) timeout-or-opts
+     (map? timeout-or-opts) (normalize-core-opts timeout-or-opts int-mode?)
      :else {:timeout timeout-or-opts}))
-  ([timeout timeout-atom]
+  ([timeout timeout-atom _int-mode?]
    (cond-> {}
      timeout (assoc :timeout timeout)
      timeout-atom (assoc :timeout-atom timeout-atom))))
@@ -92,10 +152,11 @@
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints) and optional timeout (ms) or options map (supporting
    :timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   :minimize and :maximize accept a weighted map {int-lit weight} or a collection of int literals.
    Returns solution vector or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-pb clauses))
-  ([clauses timeout-or-opts] (pb/solve-pb clauses (->opts timeout-or-opts)))
-  ([clauses timeout timeout-atom] (pb/solve-pb clauses (->opts timeout timeout-atom))))
+  ([clauses timeout-or-opts] (pb/solve-pb clauses (->opts timeout-or-opts true)))
+  ([clauses timeout timeout-atom] (pb/solve-pb clauses (->opts timeout timeout-atom true))))
 
 (s/fdef solutions
         :args (s/cat :clauses (s/coll-of (s/or :constraint ::constraint
@@ -108,11 +169,13 @@
 
 (defn solutions
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
-   and/or PBConstraints) and optional timeout (ms) or options map, or timeout + timeout-atom.
-   Returns lazy sequence of all solutions. Stats attached as metadata to each solution."
+   and/or PBConstraints) and optional timeout (ms) or options map (supporting
+   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   When :minimize or :maximize is given, lazily enumerates all optimal solutions.
+   Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-pb clauses))
-  ([clauses timeout-or-opts] (pb/solutions-pb clauses (->opts timeout-or-opts)))
-  ([clauses timeout timeout-atom] (pb/solutions-pb clauses (->opts timeout timeout-atom))))
+  ([clauses timeout-or-opts] (pb/solutions-pb clauses (->opts timeout-or-opts true)))
+  ([clauses timeout timeout-atom] (pb/solutions-pb clauses (->opts timeout timeout-atom true))))
 
 ;; ---------------------------------------------------------------------------
 ;; Symbolic CNF / PB solvers
@@ -130,13 +193,15 @@
 (defn solve-symbolic-cnf
   "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
-   timeout (ms) or options map, or timeout + timeout-atom.
+   timeout (ms) or options map (supporting :timeout, :timeout-atom, :minimize,
+   :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   :minimize and :maximize accept a weighted map {literal weight} or a collection of literals.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-symbolic-pb clauses {:formula-mode? false}))
   ([clauses timeout-or-opts]
-   (pb/solve-symbolic-pb clauses (assoc (->opts timeout-or-opts) :formula-mode? false)))
+   (pb/solve-symbolic-pb clauses (assoc (->opts timeout-or-opts false) :formula-mode? false)))
   ([clauses timeout timeout-atom]
-   (pb/solve-symbolic-pb clauses (assoc (->opts timeout timeout-atom) :formula-mode? false))))
+   (pb/solve-symbolic-pb clauses (assoc (->opts timeout timeout-atom false) :formula-mode? false))))
 
 (s/fdef solutions-symbolic-cnf
         :args (s/cat :clauses (s/coll-of (s/or :clause ::symbolic-clause
@@ -150,13 +215,15 @@
 (defn solutions-symbolic-cnf
   "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
-   timeout (ms) or options map, or timeout + timeout-atom.
+   timeout (ms) or options map (supporting :timeout, :timeout-atom, :minimize,
+   :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
    Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-symbolic-pb clauses {:formula-mode? false}))
   ([clauses timeout-or-opts]
-   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout-or-opts) :formula-mode? false)))
+   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout-or-opts false) :formula-mode? false)))
   ([clauses timeout timeout-atom]
-   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout timeout-atom) :formula-mode? false))))
+   (pb/solutions-symbolic-pb clauses (assoc (->opts timeout timeout-atom false) :formula-mode? false))))
 
 ;; ---------------------------------------------------------------------------
 ;; Symbolic Formula solvers (polarity-aware post/reify + PB + cardinality)
@@ -179,12 +246,13 @@
    Supports nested/reified cardinality and PB constraints, plus optional timeout (ms),
    options map (:timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy),
    or timeout + timeout-atom.
+   :minimize and :maximize accept a weighted map {formula-or-literal weight} or a collection of literals/formulas.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([wffs] (pb/solve-symbolic-pb wffs {:formula-mode? true}))
   ([wffs timeout-or-opts]
-   (pb/solve-symbolic-pb wffs (assoc (->opts timeout-or-opts) :formula-mode? true)))
+   (pb/solve-symbolic-pb wffs (assoc (->opts timeout-or-opts false) :formula-mode? true)))
   ([wffs timeout timeout-atom]
-   (pb/solve-symbolic-pb wffs (assoc (->opts timeout timeout-atom) :formula-mode? true))))
+   (pb/solve-symbolic-pb wffs (assoc (->opts timeout timeout-atom false) :formula-mode? true))))
 
 (s/fdef solutions-symbolic-formula
         :args (s/cat :formula-or-formulas
@@ -198,10 +266,12 @@
 
 (defn solutions-symbolic-formula
   "Takes a symbolic formula or collection of formulas, cardinality constraints,
-   and/or PBConstraints and optional timeout (ms), options map, or timeout + timeout-atom.
-   Returns lazy sequence of all distinct solutions. Stats attached as metadata."
+   and/or PBConstraints and optional timeout (ms), options map (supporting :timeout,
+   :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
+   Returns lazy sequence of distinct solutions. Stats attached as metadata."
   ([wffs] (pb/solutions-symbolic-pb wffs {:formula-mode? true}))
   ([wffs timeout-or-opts]
-   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout-or-opts) :formula-mode? true)))
+   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout-or-opts false) :formula-mode? true)))
   ([wffs timeout timeout-atom]
-   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout timeout-atom) :formula-mode? true))))
+   (pb/solutions-symbolic-pb wffs (assoc (->opts timeout timeout-atom false) :formula-mode? true))))

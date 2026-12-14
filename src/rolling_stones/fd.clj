@@ -222,24 +222,62 @@
       (->FDAdd v))))
 
 (defn scalar-product
-  "Weighted sum sum(c_i * expr_i) for integer coeffs and FD expressions.
+  "Weighted sum sum(c_i * expr_i) for constant integer coeffs and FD expressions.
    Arities:
-     (fd/scalar-product [[c1 e1] [c2 e2] ...])  ; paired [coeff expr] terms (matching pb/<=)
-     (fd/scalar-product coeffs exprs)           ; parallel sequences of coeffs and exprs"
+     (fd/scalar-product {e1 c1, e2 c2, ...})    ; weighted map {expr integer-weight}
+     (fd/scalar-product [[c1 e1] [c2 e2] ...])  ; paired [integer-coeff expr] terms
+     (fd/scalar-product coeffs exprs)           ; parallel sequences of integer coeffs and exprs"
   ([weighted-exprs]
-   (let [pairs (vec weighted-exprs)]
-     (doseq [p pairs]
-       (when-not (and (sequential? p) (clojure.core/= (clojure.core/count p) 2))
-         (throw (ex-info "1-arg scalar-product expects a sequence of [coeff expr] pairs"
-                         {:term p}))))
-     (->FDScalarProd (mapv first pairs) (mapv second pairs))))
+   (when (record? weighted-exprs)
+     (throw (ex-info (str "1-arg scalar-product expects a map {expr weight} or a sequence of [coeff expr] pairs, "
+                          "got " (pr-str weighted-exprs))
+                     {:input weighted-exprs})))
+   (if (map? weighted-exprs)
+     (let [[cs es]
+           (reduce-kv
+             (fn [[c-acc e-acc] expr weight]
+               (when-not (integer? weight)
+                 (throw (ex-info (str "scalar-product weighted map expects {expr integer-weight} entries, "
+                                      "got non-integer weight " (pr-str weight) " for key " (pr-str expr))
+                                 {:expr expr :weight weight :map weighted-exprs})))
+               [(conj! c-acc weight) (conj! e-acc expr)])
+             [(transient []) (transient [])]
+             weighted-exprs)]
+       (->FDScalarProd (persistent! cs) (persistent! es)))
+     (let [pairs (vec weighted-exprs)]
+       (doseq [p pairs]
+         (when (instance? java.util.Map$Entry p)
+           (throw (ex-info (str "1-arg scalar-product received a MapEntry (e.g. from filtering/seqing a map); "
+                                "pass a map {expr weight} or convert entries to [weight expr] pairs")
+                           {:term p})))
+         (when-not (and (sequential? p) (clojure.core/= (clojure.core/count p) 2))
+           (throw (ex-info "1-arg scalar-product expects a map {expr weight} or a sequence of [coeff expr] pairs"
+                           {:term p})))
+         (when-not (integer? (first p))
+           (throw (ex-info (str "1-arg scalar-product pairs expect [integer-coeff expr], "
+                                "got non-integer coefficient " (pr-str (first p))
+                                " (did you flip [coeff expr] order?)")
+                           {:term p :coeff (first p) :expr (second p)}))))
+       (->FDScalarProd (mapv first pairs) (mapv second pairs)))))
   ([coeffs exprs]
+   (when (map? coeffs)
+     (throw (ex-info "2-arg scalar-product expects a sequence of integer coefficients as its first argument, not a map"
+                     {:coeffs coeffs})))
+   (when (map? exprs)
+     (throw (ex-info "2-arg scalar-product expects a sequence of expressions as its second argument, not a map"
+                     {:exprs exprs})))
    (let [cs (vec coeffs)
          es (vec exprs)]
      (when (not= (clojure.core/count cs) (clojure.core/count es))
        (throw (ex-info "scalar-product requires equal-length coeffs and exprs"
                        {:coeffs-count (clojure.core/count cs)
                         :exprs-count (clojure.core/count es)})))
+     (doseq [c cs]
+       (when-not (integer? c)
+         (throw (ex-info (str "2-arg scalar-product expects integer coefficients as its first argument, "
+                              "got non-integer " (pr-str c)
+                              " (did you flip coeffs and exprs?)")
+                         {:coeff c :coeffs cs}))))
      (->FDScalarProd cs es))))
 
 (defn bool->int
@@ -1564,8 +1602,8 @@
     (sat/xor? x) (-> acc
                      (as-> a (collect-bool-vars-in-expr (:literal1 x) a))
                      (as-> a (collect-bool-vars-in-expr (:literal2 x) a)))
-    (sat/constraint? x) (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
     (pb/pb-constraint? x) (reduce #(collect-bool-vars-in-expr (second %2) %1) acc (:terms x))
+    (sat/constraint? x) (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
 
     ;; Inside FD arithmetic expressions: only FDBoolToInt (or nested formulas) introduce Boolean vars
     (instance? FDBoolToInt x) (collect-bool-vars-in-expr (:expr x) acc)
@@ -2361,10 +2399,6 @@
             [b' dm2 cs2] (desugar-expr-node (:literal2 node) dm1 fresh-aux-fd)]
         [(sat/XOR a' b') dm2 (into cs1 cs2)])
 
-      (sat/constraint? node)
-      (let [[ls' dm1 cs1] (desugar-seq (:literals node) doms)]
-        [(assoc node :literals ls') dm1 cs1])
-
       (pb/pb-constraint? node)
       (let [[terms' dm1 cs1]
             (reduce (fn [[ts dm cs] [c e]]
@@ -2373,6 +2407,10 @@
                     [[] doms []]
                     (:terms node))]
         [(assoc node :terms terms') dm1 cs1])
+
+      (sat/constraint? node)
+      (let [[ls' dm1 cs1] (desugar-seq (:literals node) doms)]
+        [(assoc node :literals ls') dm1 cs1])
 
       ;; FD relations & globals
       (instance? FDRel node)
@@ -3990,8 +4028,8 @@
                 (sat/imp? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
                 (sat/iff? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
                 (sat/xor? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-                (sat/constraint? x) (reduce walk m (:literals x))
                 (pb/pb-constraint? x) (reduce (fn [acc [_ e]] (walk acc e)) m (:terms x))
+                (sat/constraint? x) (reduce walk m (:literals x))
                 (instance? FDBoolToInt x) (walk m (:expr x))
 
                 (instance? FDRel x)
@@ -6604,6 +6642,8 @@
 (defn solutions
   "Return a lazy sequence of all distinct solutions (as maps with stats metadata)
    for a collection of FD/PB/Boolean constraints.
+   When :minimize or :maximize is specified, finds the optimal objective value and
+   lazily enumerates all distinct optimal solutions.
    Blocks only on primary literals of user variables so auxiliary variables never
    produce duplicate user-level solutions."
   ([constraints] (solutions constraints nil))
@@ -6612,7 +6652,7 @@
      :let [opts (normalize-fd-opts opts)
            compiled (compile-fd-problem constraints opts)]
      (:unsat? compiled) ()
-     :let [{:keys [ir plans user-fd-vars user-bools sym->int lazy-cuts-fn]} compiled
+     :let [{:keys [ir plans user-fd-vars user-bools sym->int lazy-cuts-fn int-obj sat-opt]} compiled
            primary-sat-syms (concat (mapcat #(primary-sat-vars (get plans %)) user-fd-vars)
                                     user-bools)
            block-var-ids (into [] (keep sym->int) primary-sat-syms)]
@@ -6620,8 +6660,13 @@
             (attach-solution-meta compiled
                                   (decode-solution-map compiled (:model res))
                                   (:stats res)))
-          (pb/solutions-ir ir (cond-> (assoc opts :block-vars block-var-ids)
-                                lazy-cuts-fn (assoc :lazy-cuts-fn lazy-cuts-fn)))))))
+          (pb/solutions-ir ir (cond-> (assoc opts
+                                             :objective int-obj
+                                             :block-vars block-var-ids)
+                                sat-opt
+                                (assoc :sat-opt sat-opt)
+                                lazy-cuts-fn
+                                (assoc :lazy-cuts-fn lazy-cuts-fn)))))))
 
 (defn true-bools
   "Given a solution map from fd/solve, return the set of keys whose value is boolean true.

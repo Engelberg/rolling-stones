@@ -19,7 +19,7 @@
 
   (testing "PB constraints and optimization directly through core/solve"
     (let [sol (core/solve [(pb/<= [[2 1] [3 2] [4 3] [5 4]] 5)]
-                          {:maximize [[3 1] [4 2] [5 3] [6 4]]})]
+                          {:maximize {1 3, 2 4, 3 5, 4 6}})]
       (is (= #{1 2} (core/true-integer-variables sol)))
       (is (= 7 (:objective (meta sol))))
       (is (= :pb (:solver (meta sol))))))
@@ -54,7 +54,7 @@
   (testing "PB constraints and optimization directly through core/solve-symbolic-cnf"
     (let [sol (core/solve-symbolic-cnf
                 [(pb/>= [[4 :a] [3 :b] [2 :c]] 5)]
-                {:minimize [[10 :a] [3 :b] [7 :c]]})]
+                {:minimize {:a 10, :b 3, :c 7}})]
       (is (= #{:b :c} (core/true-symbolic-variables sol)))
       (is (= 10 (:objective (meta sol)))))))
 
@@ -84,7 +84,7 @@
     (let [sol (core/solve-symbolic-formula
                 [(IMP :a (at-least 2 [:b :c :d]))
                  :a]
-                {:minimize [[1 :a] [5 :b] [2 :c] [3 :d]]})]
+                {:minimize {:a 1, :b 5, :c 2, :d 3}})]
       (is (= #{:a :c :d} (core/true-symbolic-variables sol)))
       (is (= 6 (:objective (meta sol)))))))
 
@@ -93,3 +93,203 @@
     (is (nil? (get (ns-publics 'rolling-stones.core) '<=)))
     (is (nil? (get (ns-publics 'rolling-stones.core) '>=)))
     (is (nil? (get (ns-publics 'rolling-stones.core) '=)))))
+
+(deftest weighted-map-cardinality-constraints-test
+  (testing "Integer solver: at-most / at-least / exactly with weighted maps"
+    ;; 3*x1 + 5*(not x2) + 2*x3 <= 6
+    (let [sols (set (core/solutions [(at-most 6 {1 3, -2 5, 3 2})]))
+          exp (into #{}
+                    (for [x1 [0 1] x2 [0 1] x3 [0 1]
+                          :when (<= (+ (* 3 x1) (* 5 (- 1 x2)) (* 2 x3)) 6)]
+                      [(if (= x1 1) 1 -1)
+                       (if (= x2 1) 2 -2)
+                       (if (= x3 1) 3 -3)]))]
+      (is (= exp sols)))
+
+    ;; Knapsack using core/at-most without requiring pb/<=
+    (let [sol (core/solve [(at-most 5 {1 2, 2 3, 3 4, 4 5})]
+                          {:maximize {1 3, 2 4, 3 5, 4 6}})]
+      (is (= #{1 2} (core/true-integer-variables sol)))
+      (is (= 7 (:objective (meta sol)))))
+
+    ;; exactly & at-least with negative weights
+    (let [sols (set (core/solutions [(exactly 1 {1 3, 2 -2})]))]
+      (is (= #{[1 2]} sols)))
+    (let [sols (set (core/solutions [(at-least 5 {1 4, 2 3, 3 2})]))
+          exp (into #{}
+                    (for [x1 [0 1] x2 [0 1] x3 [0 1]
+                          :when (>= (+ (* 4 x1) (* 3 x2) (* 2 x3)) 5)]
+                      [(if (= x1 1) 1 -1)
+                       (if (= x2 1) 2 -2)
+                       (if (= x3 1) 3 -3)]))]
+      (is (= exp sols))))
+
+  (testing "Symbolic CNF and formula solvers: weighted maps, vector vars, and reification"
+    (is (core/constraint? (at-most 6 {:a 3, :b 5})))
+    (is (pb/pb-constraint? (at-most 6 {:a 3, :b 5})))
+    (is (core/constraint? (at-least 4 {:a 2, :b 3})))
+    (is (core/constraint? (exactly 5 {:a 2, :b 3})))
+
+    ;; Symbolic CNF with vector variable names and negated literals
+    (let [sols (set (map core/true-symbolic-variables
+                         (core/solutions-symbolic-cnf
+                           [(at-most 4 {[0 1] 2, [0 2] 3, (! :c) 2})])))]
+      (is (= (into #{}
+                   (for [a [false true] b [false true] c [false true]
+                         :when (<= (+ (if a 2 0) (if b 3 0) (if (not c) 2 0)) 4)]
+                     (cond-> #{} a (conj [0 1]) b (conj [0 2]) c (conj :c))))
+             sols)))
+
+    ;; Nested/reified inside IMP, NOT, IFF and compound formula keys
+    (let [sols (set (map core/true-symbolic-variables
+                         (core/solutions-symbolic-formula
+                           [(IMP :p (at-least 5 {:a 3, :b 4, :c 2}))
+                            (IFF :eq (exactly 5 {:a 3, :b 4, :c 2}))])))
+          exp (into #{}
+                    (for [p [false true] eq [false true]
+                          a [false true] b [false true] c [false true]
+                          :let [s (+ (if a 3 0) (if b 4 0) (if c 2 0))]
+                          :when (and (or (not p) (>= s 5))
+                                     (= eq (= s 5)))]
+                      (cond-> #{} p (conj :p) eq (conj :eq) a (conj :a) b (conj :b) c (conj :c))))]
+      (is (= exp sols)))
+
+    ;; All unit weights downgrade automatically to pure :sat
+    (let [sol (core/solve-symbolic-formula [(at-least 2 {:a 1, :b 1, :c 1})])]
+      (is (= :sat (:solver (meta sol)))))
+
+    ;; Unweighted 2-arg vector variables remain completely unambiguous
+    (let [sols (vec (core/solutions-symbolic-cnf [(exactly 1 [[1 :a] [1 :b] [1 :c]])]))]
+      (is (= 3 (count sols)))
+      (is (= #{#{[1 :a]} #{[1 :b]} #{[1 :c]}}
+             (set (map core/true-symbolic-variables sols))))))
+
+  (testing "Flipped-order and MapEntry guards throw informative errors"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (at-most 6 {3 :a})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (at-least 6 {3 :a})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (exactly 6 {3 :a})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"integer bound"
+                          (at-most {:a 3} 6)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"MapEntry"
+                          (at-most 6 (filter (comp pos? val) {:a 3, :b 0}))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"MapEntry"
+                          (at-least 2 (seq {:a 3, :b 5}))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"MapEntry"
+                          (exactly 3 (seq {:a 3})))))
+
+  (testing "core :minimize / :maximize accept unweighted collections and weighted maps, rejecting invalid inputs"
+    ;; Integer unweighted collection
+    (let [sol (core/solve [[1 2] [2 3] [1 3]] {:minimize [1 2 3]})]
+      (is (= 2 (count (core/true-integer-variables sol))))
+      (is (= 2 (:objective (meta sol)))))
+
+    ;; Symbolic CNF unweighted collection with vector variables (unambiguous!)
+    (let [sol (core/solve-symbolic-cnf
+                [[[0 1] [0 2]] [[0 2] [1 2]] [[0 1] [1 2]]]
+                {:minimize [[0 1] [0 2] [1 2]]})]
+      (is (= 2 (count (core/true-symbolic-variables sol))))
+      (is (= 2 (:objective (meta sol)))))
+
+    ;; Symbolic CNF unweighted set of map variables
+    (let [v1 {:r 0 :c 1}
+          v2 {:r 0 :c 2}
+          v3 {:r 1 :c 2}
+          sol (core/solve-symbolic-cnf
+                [[v1 v2] [v2 v3] [v1 v3]]
+                {:minimize #{v1 v2 v3}})]
+      (is (= 2 (count (core/true-symbolic-variables sol))))
+      (is (= 2 (:objective (meta sol)))))
+
+    ;; Symbolic formula with compound formulas in unweighted collection and weighted map
+    (let [sol1 (core/solve-symbolic-formula
+                 [(at-most 2 [:a :b :c :d])]
+                 {:maximize [(AND :a :b) (AND :c :d) :a]})
+          sol2 (core/solve-symbolic-formula
+                 [(at-most 2 [:a :b :c :d])]
+                 {:maximize {(AND :a :b) 10, (AND :c :d) 4, :c 3}})]
+      (is (= 2 (:objective (meta sol1))))
+      (is (= #{:a :b} (core/true-symbolic-variables sol1)))
+      (is (= 10 (:objective (meta sol2))))
+      (is (= #{:a :b} (core/true-symbolic-variables sol2))))
+
+    ;; Integer solve rejects old [[weight lit] ...] pair-vector form
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-zero integer literals"
+                          (core/solve [[1 2]] {:maximize [[3 1] [4 2]]})))
+    ;; Flipped map order rejected
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (core/solve-symbolic-formula [:a] {:minimize {3 :a}})))
+    ;; pb's internal {:terms ... :offset ...} map rejected in core
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-integer weight"
+                          (core/solve [[1 2]] {:minimize {:terms [[3 1]] :offset 5}})))
+    ;; MapEntry guard on :minimize / :maximize
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"MapEntry"
+                          (core/solve-symbolic-formula [:a] {:minimize (filter (comp pos? val) {:a 3 :b 0})})))
+    ;; Bare scalar variable or formula record rejected
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"weighted map"
+                          (core/solve-symbolic-formula [:a] {:minimize :a})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"weighted map"
+                          (core/solve-symbolic-formula [:a :b] {:minimize (AND :a :b)})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"weighted map"
+                          (at-most 1 (AND :a :b))))
+    ;; Both :minimize and :maximize rejected
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both"
+                          (core/solve-symbolic-formula [:a] {:minimize [:a] :maximize [:a]})))))
+
+(deftest optimal-solutions-enumeration-via-core-test
+  (testing "core/solutions enumerates all tied optimal integer solutions"
+    ;; Triangle vertex cover: 3 tied optimal solutions of size 2
+    (let [sols (vec (core/solutions [[1 2] [2 3] [1 3]] {:minimize [1 2 3]}))]
+      (is (= 3 (count sols)))
+      (is (= #{#{1 2} #{2 3} #{1 3}} (set (map core/true-integer-variables sols))))
+      (is (every? #(= 2 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols)))
+
+    ;; Weighted knapsack tie: {1, 2} (val 6) and {3} (val 6)
+    (let [sols (vec (core/solutions [(at-most 4 {1 2, 2 2, 3 4})]
+                                    {:maximize {1 3, 2 3, 3 6}}))]
+      (is (= 2 (count sols)))
+      (is (= #{#{1 2} #{3}} (set (map core/true-integer-variables sols))))
+      (is (every? #(= 6 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols)))
+
+    ;; Unique optimum & UNSAT
+    (let [sols (vec (core/solutions [(at-most 5 {1 2, 2 3, 3 4, 4 5})]
+                                    {:maximize {1 3, 2 4, 3 5, 4 6}}))]
+      (is (= 1 (count sols)))
+      (is (= #{1 2} (core/true-integer-variables (first sols)))))
+    (is (empty? (core/solutions [[1] [-1]] {:minimize [1]}))))
+
+  (testing "core/solutions-symbolic-cnf and core/solutions-symbolic-formula enumerate all optimal solutions"
+    ;; Symbolic CNF with vector variables
+    (let [sols (vec (core/solutions-symbolic-cnf
+                      [[[0 1] [0 2]] [[0 2] [1 2]] [[0 1] [1 2]]]
+                      {:minimize [[0 1] [0 2] [1 2]]}))]
+      (is (= 3 (count sols)))
+      (is (= #{#{[0 1] [0 2]} #{[0 2] [1 2]} #{[0 1] [1 2]}}
+             (set (map core/true-symbolic-variables sols))))
+      (is (every? #(= 2 (:objective (meta %))) sols)))
+
+    ;; Symbolic formula with compound formulas in objective (projected over user vars, no dupes!)
+    (let [sols (vec (core/solutions-symbolic-formula
+                      [(at-most 2 [:a :b :c :d])]
+                      {:maximize [(AND :a :b) (AND :c :d)]}))]
+      (is (= 2 (count sols)))
+      (is (= #{#{:a :b} #{:c :d}}
+             (set (map core/true-symbolic-variables sols))))
+      (is (every? #(= 1 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols)))
+
+    ;; Weighted map objective with tied optima
+    (let [sols (vec (core/solutions-symbolic-formula
+                      [(at-most 4 {:a 2, :b 2, :c 4})]
+                      {:maximize {:a 3, :b 3, :c 6}}))]
+      (is (= 2 (count sols)))
+      (is (= #{#{:a :b} #{:c}}
+             (set (map core/true-symbolic-variables sols))))
+      (is (every? #(= 6 (:objective (meta %))) sols)))
+
+    ;; UNSAT returns empty seq
+    (is (empty? (core/solutions-symbolic-formula [:a (! :a)] {:minimize [:a]})))))

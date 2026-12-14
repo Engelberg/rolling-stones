@@ -5,15 +5,75 @@
 (def ^:dynamic *timeout-on-conflicts* false)
 
 ;; ---------------------------------------------------------------------------
-;; Cardinality constraints
+;; Cardinality & Pseudo-Boolean constraints
 ;; ---------------------------------------------------------------------------
 
 (defrecord Constraint [type n literals])
+(defrecord PBConstraint [op terms rhs])
 
-(defn at-most [n literals] (->Constraint :at-most n literals))
-(defn at-least [n literals] (->Constraint :at-least n literals))
-(defn exactly [n literals] (->Constraint :exactly n literals))
-(defn constraint? [c] (instance? Constraint c))
+(defn pb-constraint?
+  "Returns true if x is a PBConstraint."
+  [x]
+  (instance? PBConstraint x))
+
+(defn constraint?
+  "Returns true if c is a cardinality or Pseudo-Boolean constraint."
+  [c]
+  (or (instance? Constraint c) (instance? PBConstraint c)))
+
+(defn- weighted-map->terms [m fn-name]
+  (persistent!
+    (reduce-kv
+      (fn [acc lit weight]
+        (when-not (integer? weight)
+          (throw (ex-info (str fn-name " weighted map expects {literal integer-weight} entries, "
+                               "got non-integer weight " (pr-str weight) " for key " (pr-str lit))
+                          {:key lit :weight weight :map m})))
+        (conj! acc [weight lit]))
+      (transient [])
+      m)))
+
+(defn- check-no-map-entries! [literals fn-name]
+  (doseq [l literals]
+    (when (instance? java.util.Map$Entry l)
+      (throw (ex-info (str fn-name " received a MapEntry (e.g. from filtering/seqing a map); "
+                           "pass a map {literal weight} for a weighted constraint, "
+                           "or regular vectors for unweighted literals")
+                      {:entry l})))))
+
+(defn- build-bound-constraint [n literals card-type pb-op fn-name]
+  (when-not (integer? n)
+    (throw (ex-info (str fn-name " expects an integer bound as its first argument") {:n n})))
+  (when (record? literals)
+    (throw (ex-info (str fn-name " expects a collection of literals or a weighted map {literal weight}, "
+                         "got " (pr-str literals))
+                    {:literals literals})))
+  (if (map? literals)
+    (->PBConstraint pb-op (weighted-map->terms literals fn-name) n)
+    (do
+      (check-no-map-entries! literals fn-name)
+      (->Constraint card-type n literals))))
+
+(defn at-most
+  "Cardinality or weighted Pseudo-Boolean upper bound:
+   - `(at-most n literals)`: at most `n` literals in `literals` are true.
+   - `(at-most n {lit weight, ...})`: weighted sum `sum(weight * lit) <= n`."
+  [n literals]
+  (build-bound-constraint n literals :at-most :<= "at-most"))
+
+(defn at-least
+  "Cardinality or weighted Pseudo-Boolean lower bound:
+   - `(at-least n literals)`: at least `n` literals in `literals` are true.
+   - `(at-least n {lit weight, ...})`: weighted sum `sum(weight * lit) >= n`."
+  [n literals]
+  (build-bound-constraint n literals :at-least :>= "at-least"))
+
+(defn exactly
+  "Cardinality or weighted Pseudo-Boolean equality:
+   - `(exactly n literals)`: exactly `n` literals in `literals` are true.
+   - `(exactly n {lit weight, ...})`: weighted sum `sum(weight * lit) = n`."
+  [n literals]
+  (build-bound-constraint n literals :exactly := "exactly"))
 
 ;; ---------------------------------------------------------------------------
 ;; Symbolic Boolean formulas & literals

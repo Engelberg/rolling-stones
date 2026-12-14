@@ -189,3 +189,17 @@
                           (bv/solve [(bv/in :x 4)
                                      (bv/in :y 8)
                                      (bv/= :x :y)])))))
+
+(deftest bv-optimal-solutions-test
+  (testing "bv/solutions enumerates all tied optimal bitvector solutions"
+    ;; 4-bit x, y with x + y = 5 (no wrap), maximize (x XOR y):
+    ;; pairs (0,5)->5, (1,4)->5, (2,3)->1, (3,2)->1, (4,1)->5, (5,0)->5 -> 4 tied optima with xor=5!
+    (let [sols (vec (bv/solutions [(bv/in-all [:x :y] 4)
+                                   (bv/<= :x 5)
+                                   (bv/<= :y 5)
+                                   (bv/= (bv/+ :x :y) 5)]
+                                  {:maximize (bv/xor :x :y)}))]
+      (is (= 4 (count sols)))
+      (is (= #{{:x 0 :y 5} {:x 1 :y 4} {:x 4 :y 1} {:x 5 :y 0}} (set sols)))
+      (is (every? #(= 5 (:objective (meta %))) sols))
+      (is (every? #(true? (:optimal? (meta %))) sols)))))
