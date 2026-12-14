@@ -2200,7 +2200,10 @@
             (if-let [cached (cse-get ck)]
               [cached dm1 cs1]
               (let [hi-abs (max (clojure.core/- lo) hi)
-                    [av dm2] (fresh-aux-fd (dom-from-range 0 hi-abs) dm1)]
+                    abs-hint (when (and (contains? dm1 e')
+                                        (clojure.core/= (:encoding-hint (get dm1 e')) :binary))
+                               :binary)
+                    [av dm2] (fresh-aux-fd (dom-from-range 0 hi-abs) dm1 abs-hint)]
                 [(cse-put! ck av) dm2 (conj cs1 (->FDAbsConstr av e'))])))))
 
       (instance? FDMul node)
@@ -2834,8 +2837,18 @@
           [dm1 (into (into cs-collapsed (:cs root-info)) cs-conn) nil]))
 
       :acyclic
-      (if (clojure.core/<= n 1)
+      (cond
+        (clojure.core/<= n 1)
         [dm cs-collapsed nil]
+
+        (use-lazy-graph? graph-encoding n)
+        [dm cs-collapsed {:kind (if directed? :acyclic-dir :acyclic-undir)
+                          :n n
+                          :node-lits nvars
+                          :simple-edges simple-edges
+                          :multigraph? (:multigraph? c)}]
+
+        :else
         (let [use-bin? (clojure.core/> n order-threshold)
               rhint (when use-bin? :binary)
               [ranks dm1]
@@ -2882,11 +2895,26 @@
         [dm cs-collapsed nil]
         (if (not directed?)
           ;; Undirected tree: connected + |E| + nonempty = |V|
-          (let [fixed (first req-idxs)
-                root-info (build-root-selector nvars fixed fresh-aux-bool)
-                [dm1 cs-conn] (expand-undirected-connectivity n nvars simple-edges root-info dm fresh-aux-fd fresh-aux-bool)
+          (let [lazy-tree? (and (clojure.core/> n 1) (use-lazy-graph? graph-encoding n))
                 raw-evars (mapv :var raw-edges)
-                nonempty (:nonempty root-info)
+                [dm1 cs-conn nonempty cs-ne lazy-spec]
+                (if lazy-tree?
+                  (let [ne (cond
+                             (seq req-idxs) true
+                             (clojure.core/= n 1) (clojure.core/nth nvars 0)
+                             :else (fresh-aux-bool))
+                        cne (if (or (seq req-idxs) (clojure.core/= n 1))
+                              []
+                              [(sat/IFF ne (apply sat/OR nvars))])]
+                    [dm [] ne cne {:kind :tree-undir
+                                   :n n
+                                   :node-lits nvars
+                                   :simple-edges simple-edges
+                                   :multigraph? (:multigraph? c)}])
+                  (let [fixed (first req-idxs)
+                        root-info (build-root-selector nvars fixed fresh-aux-bool)
+                        [d' cc] (expand-undirected-connectivity n nvars simple-edges root-info dm fresh-aux-fd fresh-aux-bool)]
+                    [d' (into (:cs root-info) cc) (:nonempty root-info) [] nil]))
                 cs-card
                 (cond
                   ;; Spanning tree: all n nodes mandatory -> |E| = n - 1 (pure cardinality!)
@@ -2904,9 +2932,9 @@
                         v-terms (mapv (fn [nv] [-1 nv]) nvars)
                         rhs (if (true? nonempty) -1 0)]
                     [(pb/= (into (into e-terms ne-terms) v-terms) rhs)]))]
-            [dm1 (into (into (into cs-collapsed (:cs root-info)) cs-conn) cs-card) nil])
+            [dm1 (into (into (into cs-collapsed cs-ne) cs-conn) cs-card) lazy-spec])
           ;; Directed rooted tree (arborescence): unique root of in-deg 0, every other
-          ;; selected vertex has in-deg 1, plus DAG ranks Rank[u] < Rank[v]
+          ;; selected vertex has in-deg 1, plus DAG ranks Rank[u] < Rank[v] (or lazy cycle-breaking)
           (let [nonempty (cond
                            (seq req-idxs) true
                            (clojure.core/= n 1) (clojure.core/nth nvars 0)
@@ -2924,24 +2952,30 @@
                           (into (conj acc (sat/IFF need-in (sat/AND (clojure.core/nth nvars i) (sat/NOT (clojure.core/nth arb-roots i)))))
                                 (emit-sum-eq-bool (get in-raw i []) need-in))))
                       cs2
-                      (range n))
-                use-bin? (clojure.core/> n order-threshold)
-                rhint (when use-bin? :binary)
-                [ranks dm1]
-                (if (clojure.core/<= n 1)
-                  [[] dm]
-                  (reduce (fn [[rs d] _]
-                            (let [[av d'] (fresh-aux-fd (dom-from-range 0 (dec n)) d rhint)]
-                              [(conj rs av) d']))
-                          [[] dm]
-                          (range n)))
-                cs4 (if (clojure.core/<= n 1)
-                      cs3
-                      (reduce (fn [acc [u v el]]
-                                (conj acc (sat/IMP el (->FDRel :< (clojure.core/nth ranks u) (clojure.core/nth ranks v)))))
-                              cs3
-                              simple-edges))]
-            [dm1 cs4 nil])))
+                      (range n))]
+            (if (and (clojure.core/> n 1) (use-lazy-graph? graph-encoding n))
+              [dm cs3 {:kind :tree-dir
+                       :n n
+                       :node-lits nvars
+                       :simple-edges simple-edges
+                       :multigraph? (:multigraph? c)}]
+              (let [use-bin? (clojure.core/> n order-threshold)
+                    rhint (when use-bin? :binary)
+                    [ranks dm1]
+                    (if (clojure.core/<= n 1)
+                      [[] dm]
+                      (reduce (fn [[rs d] _]
+                                (let [[av d'] (fresh-aux-fd (dom-from-range 0 (dec n)) d rhint)]
+                                  [(conj rs av) d']))
+                              [[] dm]
+                              (range n)))
+                    cs4 (if (clojure.core/<= n 1)
+                          cs3
+                          (reduce (fn [acc [u v el]]
+                                    (conj acc (sat/IMP el (->FDRel :< (clojure.core/nth ranks u) (clojure.core/nth ranks v)))))
+                                  cs3
+                                  simple-edges))]
+                [dm1 cs4 nil])))))
 
       :path
       (let [sources (:sources c)
@@ -3340,16 +3374,16 @@
                           [dm1 cs7 nil])))))))))))))
 
 (defn- expand-circuit
-  "Expand FDCircuit (circuit or subcircuit) into all-different + order-encoded rank constraints.
-   Returns [dm' extra-constraints]."
-  [^FDCircuit c dm fresh-aux-fd fresh-aux-bool]
+  "Expand FDCircuit (circuit or subcircuit) into all-different + rank constraints (or lazy subtour cuts).
+   Returns [dm' extra-constraints lazy-spec]."
+  [^FDCircuit c dm fresh-aux-fd fresh-aux-bool graph-encoding]
   (let [raw-succs (:succs c)
         base (long (:base c))
         sub? (:subcircuit? c)
         n (clojure.core/count raw-succs)]
     (cond
-      (zero? n) [dm []]
-      (clojure.core/= n 1) [dm [(->FDRel := (first raw-succs) base)]]
+      (zero? n) [dm [] nil]
+      (clojure.core/= n 1) [dm [(->FDRel := (first raw-succs) base)] nil]
       :else
       ;; Ensure every successor is a constant or plain FD var
       (let [[succs dm1 cs1]
@@ -3379,87 +3413,96 @@
                               (conj a1 (->FDRel :!= si (clojure.core/+ base i))))))
                         (conj cs1 (->FDAllDifferent succs false))
                         (range n))]
-        (if (not sub?)
-          ;; Full circuit: fix root = 0, BFS forward/backward bounds tightening on Rank[1..n-1]
-          (let [fwd-adj (reduce (fn [m i]
-                                  (assoc m i (filterv #(and (not= % i) (feasible? i %)) (range n))))
-                                {}
-                                (range n))
-                bwd-adj (reduce (fn [m [u vs]]
-                                  (reduce (fn [m2 v] (update m2 v (fnil conj []) u)) m vs))
-                                {}
-                                fwd-adj)
-                fwd-d (bfs-unit-distances 0 fwd-adj)
-                bwd-d (bfs-unit-distances 0 bwd-adj)]
-            (if (not (every? #(and (contains? fwd-d %) (contains? bwd-d %)) (range n)))
-              [dm1 [false]]
-              (let [use-bin? (clojure.core/> n order-threshold)
-                    rank-hint (when use-bin? :binary)
-                    [ranks dm2]
-                    (reduce (fn [[rs d] i]
-                              (if (zero? i)
-                                [(conj rs 0) d]
-                                (let [rlo (long (get fwd-d i))
-                                      rhi (clojure.core/- n (long (get bwd-d i)))
-                                      [av d'] (fresh-aux-fd (dom-from-range rlo rhi) d rank-hint)]
-                                  [(conj rs av) d'])))
-                            [[] dm1]
-                            (range n))
-                    cs3 (reduce (fn [acc i]
-                                  (let [si (clojure.core/nth succs i)
-                                        ri (clojure.core/nth ranks i)]
-                                    (reduce (fn [a j]
-                                              (if (and (pos? j) (not= i j) (feasible? i j))
-                                                (let [eq-ij (->FDRel := si (clojure.core/+ base j))
-                                                      rj (clojure.core/nth ranks j)]
-                                                  (if use-bin?
-                                                    (conj a (sat/IMP eq-ij (->FDRel := (+ ri 1) rj)))
-                                                    (-> a
-                                                        (conj (sat/IMP eq-ij (->FDRel :<= (+ ri 1) rj)))
-                                                        (conj (sat/IMP eq-ij (->FDRel :<= rj (+ ri 1)))))))
-                                                a))
-                                            acc
-                                            (range n))))
-                                cs2
-                                (range n))]
-                [dm2 cs3])))
-          ;; Subcircuit: InCycle[i] <=> (s_i != base + i), dynamic lowest-index root, Rank[i] in 0..n-1
-          (let [[in-cyc cs3]
-                (reduce (fn [[ic acc] i]
-                          (let [b (fresh-aux-bool)]
-                            [(conj ic b)
-                             (conj acc (sat/IFF b (->FDRel :!= (clojure.core/nth succs i) (clojure.core/+ base i))))]))
-                        [[] cs2]
-                        (range n))
-                root-info (build-root-selector in-cyc nil fresh-aux-bool)
-                roots (:roots root-info)
-                [ranks dm2]
-                (reduce (fn [[rs d] _]
-                          (let [[av d'] (fresh-aux-fd (dom-from-range 0 (dec n)) d)]
-                            [(conj rs av) d']))
-                        [[] dm1]
-                        (range n))
-                cs4 (reduce (fn [acc i]
-                              (conj acc (sat/IMP (clojure.core/nth roots i) (->FDRel :<= (clojure.core/nth ranks i) 0))))
-                            (into cs3 (:cs root-info))
-                            (range n))
-                cs5 (reduce (fn [acc i]
-                              (let [si (clojure.core/nth succs i)
-                                    ri (clojure.core/nth ranks i)]
-                                (reduce (fn [a j]
-                                          (if (and (not= i j) (feasible? i j))
-                                            (let [neq-ij (->FDRel :!= si (clojure.core/+ base j))
-                                                  rj (clojure.core/nth ranks j)
-                                                  root-j (clojure.core/nth roots j)]
-                                              (-> a
-                                                  (conj (sat/OR neq-ij root-j (->FDRel :<= (+ ri 1) rj)))
-                                                  (conj (sat/OR neq-ij root-j (->FDRel :<= rj (+ ri 1))))))
-                                            a))
-                                        acc
-                                        (range n))))
-                            cs4
-                            (range n))]
-            [dm2 cs5]))))))
+        (if (use-lazy-graph? graph-encoding n)
+          [dm1 cs2 {:kind (if sub? :subcircuit :circuit)
+                    :n n
+                    :base base
+                    :succs succs}]
+          (if (not sub?)
+            ;; Full circuit: fix root = 0, BFS forward/backward bounds tightening on Rank[1..n-1]
+            (let [fwd-adj (reduce (fn [m i]
+                                    (assoc m i (filterv #(and (not= % i) (feasible? i %)) (range n))))
+                                  {}
+                                  (range n))
+                  bwd-adj (reduce (fn [m [u vs]]
+                                    (reduce (fn [m2 v] (update m2 v (fnil conj []) u)) m vs))
+                                  {}
+                                  fwd-adj)
+                  fwd-d (bfs-unit-distances 0 fwd-adj)
+                  bwd-d (bfs-unit-distances 0 bwd-adj)]
+              (if (not (every? #(and (contains? fwd-d %) (contains? bwd-d %)) (range n)))
+                [dm1 [false] nil]
+                (let [use-bin? (clojure.core/> n order-threshold)
+                      rank-hint (when use-bin? :binary)
+                      [ranks dm2]
+                      (reduce (fn [[rs d] i]
+                                (if (zero? i)
+                                  [(conj rs 0) d]
+                                  (let [rlo (long (get fwd-d i))
+                                        rhi (clojure.core/- n (long (get bwd-d i)))
+                                        [av d'] (fresh-aux-fd (dom-from-range rlo rhi) d rank-hint)]
+                                    [(conj rs av) d'])))
+                              [[] dm1]
+                              (range n))
+                      cs3 (reduce (fn [acc i]
+                                    (let [si (clojure.core/nth succs i)
+                                          ri (clojure.core/nth ranks i)]
+                                      (reduce (fn [a j]
+                                                (if (and (pos? j) (not= i j) (feasible? i j))
+                                                  (let [eq-ij (->FDRel := si (clojure.core/+ base j))
+                                                        rj (clojure.core/nth ranks j)]
+                                                    (if use-bin?
+                                                      (conj a (sat/IMP eq-ij (->FDRel := (+ ri 1) rj)))
+                                                      (-> a
+                                                          (conj (sat/IMP eq-ij (->FDRel :<= (+ ri 1) rj)))
+                                                          (conj (sat/IMP eq-ij (->FDRel :<= rj (+ ri 1)))))))
+                                                  a))
+                                              acc
+                                              (range n))))
+                                  cs2
+                                  (range n))]
+                  [dm2 cs3 nil])))
+            ;; Subcircuit: InCycle[i] <=> (s_i != base + i), dynamic lowest-index root, Rank[i] in 0..n-1
+            (let [[in-cyc cs3]
+                  (reduce (fn [[ic acc] i]
+                            (let [b (fresh-aux-bool)]
+                              [(conj ic b)
+                               (conj acc (sat/IFF b (->FDRel :!= (clojure.core/nth succs i) (clojure.core/+ base i))))]))
+                          [[] cs2]
+                          (range n))
+                  root-info (build-root-selector in-cyc nil fresh-aux-bool)
+                  roots (:roots root-info)
+                  use-bin? (clojure.core/> n order-threshold)
+                  rank-hint (when use-bin? :binary)
+                  [ranks dm2]
+                  (reduce (fn [[rs d] _]
+                            (let [[av d'] (fresh-aux-fd (dom-from-range 0 (dec n)) d rank-hint)]
+                              [(conj rs av) d']))
+                          [[] dm1]
+                          (range n))
+                  cs4 (reduce (fn [acc i]
+                                (conj acc (sat/IMP (clojure.core/nth roots i) (->FDRel :<= (clojure.core/nth ranks i) 0))))
+                              (into cs3 (:cs root-info))
+                              (range n))
+                  cs5 (reduce (fn [acc i]
+                                (let [si (clojure.core/nth succs i)
+                                      ri (clojure.core/nth ranks i)]
+                                  (reduce (fn [a j]
+                                            (if (and (not= i j) (feasible? i j))
+                                              (let [neq-ij (->FDRel :!= si (clojure.core/+ base j))
+                                                    rj (clojure.core/nth ranks j)
+                                                    root-j (clojure.core/nth roots j)]
+                                                (if use-bin?
+                                                  (conj a (sat/OR neq-ij root-j (->FDRel := (+ ri 1) rj)))
+                                                  (-> a
+                                                      (conj (sat/OR neq-ij root-j (->FDRel :<= (+ ri 1) rj)))
+                                                      (conj (sat/OR neq-ij root-j (->FDRel :<= rj (+ ri 1)))))))
+                                              a))
+                                          acc
+                                          (range n))))
+                              cs4
+                              (range n))]
+              [dm2 cs5 nil])))))))
 
 (defn- expand-regular
   "Expand FDRegular (DFA/NFA) via forward + backward reachability pruning into layered GAC FDTables.
@@ -3864,8 +3907,8 @@
                       [dm' (into cs extra) (conj gs c) (if lazy-spec (conj lgs lazy-spec) lgs) gbs'])
 
                     (instance? FDCircuit c)
-                    (let [[dm' extra] (expand-circuit c dm fresh-aux-fd fresh-aux-bool)]
-                      [dm' (into cs extra) gs lgs gbs])
+                    (let [[dm' extra lazy-spec] (expand-circuit c dm fresh-aux-fd fresh-aux-bool graph-encoding)]
+                      [dm' (into cs extra) gs (if lazy-spec (conj lgs lazy-spec) lgs) gbs])
 
                     (instance? FDRegular c)
                     (let [[dm' extra] (expand-regular c dm fresh-aux-fd)]
@@ -4509,66 +4552,70 @@
           (let [bound (clojure.core/- target lo)]
             (bv/lit-not (bv/ult-bits! ctx (binary-var-bits plan) (bv/int->bits bound nbits)))))))))
 
-(defn- extract-two-binary-diff
-  "If lin represents a unit-coefficient difference (x - y + off <op> 0) between two
-   binary-encoded variables, return [px py off op]. Otherwise nil."
+(defn- extract-small-binary-linear
+  "If lin represents a unit-coefficient (+/-1) linear relation over 2 or 3 binary-encoded
+   variables (e.g. x - y + c, x + y + c, x + y - z + c) with no bool terms,
+   return {:pos [plans...] :neg [plans...] :off off :op op}. Otherwise nil."
   [plans lin op]
   (b/cond
     (not (and (empty? (:bool-terms lin))
-              (clojure.core/= (clojure.core/count (:var-coeffs lin)) 2)))
+              (clojure.core/<= 2 (clojure.core/count (:var-coeffs lin)) 3)))
     nil
-    :let [[[v1 c1] [v2 c2]] (seq (:var-coeffs lin))
-          p1 (get plans v1)
-          p2 (get plans v2)]
-    (not (and (clojure.core/= (:primary p1) :binary)
-              (clojure.core/= (:primary p2) :binary)
-              (or (and (clojure.core/= c1 1) (clojure.core/= c2 -1))
-                  (and (clojure.core/= c1 -1) (clojure.core/= c2 1)))))
+    :let [vcs (seq (:var-coeffs lin))]
+    (not (every? (fn [[v c]]
+                   (and (or (clojure.core/= c 1) (clojure.core/= c -1))
+                        (clojure.core/= (:primary (get plans v)) :binary)))
+                 vcs))
     nil
-    :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])]
-    [px py (:offset lin) op]))
+    :let [pos-ps (into [] (keep (fn [[v c]] (when (clojure.core/= c 1) (get plans v)))) vcs)
+          neg-ps (into [] (keep (fn [[v c]] (when (clojure.core/= c -1) (get plans v)))) vcs)]
+    {:pos pos-ps :neg neg-ps :off (:offset lin) :op op}))
 
-(defn- binary-two-vars-bits!
-  "Prepare [lhs-bits rhs-bits] for comparing (x + off <op> y) on binary-encoded plans px, py.
+(defn- sum-bitvectors!
+  "Sum zero or more LSB-first unsigned bit vectors via ripple-carry adders."
+  [ctx bvs]
+  (case (clojure.core/count bvs)
+    0 [false]
+    1 (first bvs)
+    (reduce (fn [acc bv] (bv/add-unsigned-bits! ctx acc bv))
+            (first bvs)
+            (rest bvs))))
+
+(defn- binary-linear-bits!
+  "Prepare [lhs-bits rhs-bits] for comparing sum(pos) + off <op> sum(neg) on binary plans.
    Returns :true / :false for trivial bound outcomes, or [lhs-bits rhs-bits]."
-  [ctx px py off op]
-  (let [min-lhs (+' (long (:lo px)) off)
-        max-lhs (+' (long (:hi px)) off)
-        lo-y (long (:lo py))
-        hi-y (long (:hi py))]
+  [ctx {:keys [pos neg off op]}]
+  (let [min-lhs (reduce +' off (map #(long (:lo %)) pos))
+        max-lhs (reduce +' off (map #(long (:hi %)) pos))
+        min-rhs (reduce +' 0 (map #(long (:lo %)) neg))
+        max-rhs (reduce +' 0 (map #(long (:hi %)) neg))]
     (cond
-      (and (clojure.core/= op :<)  (clojure.core/< max-lhs lo-y)) :true
-      (and (clojure.core/= op :<)  (clojure.core/>= min-lhs hi-y)) :false
-      (and (clojure.core/= op :<=) (clojure.core/<= max-lhs lo-y)) :true
-      (and (clojure.core/= op :<=) (clojure.core/> min-lhs hi-y)) :false
-      (and (clojure.core/= op :>)  (clojure.core/> min-lhs hi-y)) :true
-      (and (clojure.core/= op :>)  (clojure.core/<= max-lhs lo-y)) :false
-      (and (clojure.core/= op :>=) (clojure.core/>= min-lhs hi-y)) :true
-      (and (clojure.core/= op :>=) (clojure.core/< max-lhs lo-y)) :false
-      (and (clojure.core/= op :=)  (or (clojure.core/< max-lhs lo-y) (clojure.core/> min-lhs hi-y))) :false
-      (and (clojure.core/= op :!=) (or (clojure.core/< max-lhs lo-y) (clojure.core/> min-lhs hi-y))) :true
+      (and (clojure.core/= op :<)  (clojure.core/< max-lhs min-rhs)) :true
+      (and (clojure.core/= op :<)  (clojure.core/>= min-lhs max-rhs)) :false
+      (and (clojure.core/= op :<=) (clojure.core/<= max-lhs min-rhs)) :true
+      (and (clojure.core/= op :<=) (clojure.core/> min-lhs max-rhs)) :false
+      (and (clojure.core/= op :>)  (clojure.core/> min-lhs max-rhs)) :true
+      (and (clojure.core/= op :>)  (clojure.core/<= max-lhs min-rhs)) :false
+      (and (clojure.core/= op :>=) (clojure.core/>= min-lhs max-rhs)) :true
+      (and (clojure.core/= op :>=) (clojure.core/< max-lhs min-rhs)) :false
+      (and (clojure.core/= op :=)  (or (clojure.core/< max-lhs min-rhs) (clojure.core/> min-lhs max-rhs))) :false
+      (and (clojure.core/= op :!=) (or (clojure.core/< max-lhs min-rhs) (clojure.core/> min-lhs max-rhs))) :true
       :else
-      (let [ux-bits (binary-var-bits px)
-            uy-bits (binary-var-bits py)
-            delta (+' (-' (long (:lo px)) lo-y) off)]
-        (cond
-          (zero? delta) [ux-bits uy-bits]
-          (pos? delta)
-          (let [d-bits (bv/int->bits delta (max 1 (pb/bit-length delta)))]
-            [(bv/add-unsigned-bits! ctx ux-bits d-bits) uy-bits])
-          :else
-          (let [pos-d (-' delta)
-                d-bits (bv/int->bits pos-d (max 1 (pb/bit-length pos-d)))]
-            [ux-bits (bv/add-unsigned-bits! ctx uy-bits d-bits)]))))))
+      (let [delta (-' min-lhs min-rhs)
+            lhs-bvs (cond-> (mapv binary-var-bits pos)
+                      (pos? delta) (conj (bv/int->bits delta (max 1 (pb/bit-length delta)))))
+            rhs-bvs (cond-> (mapv binary-var-bits neg)
+                      (neg? delta) (conj (bv/int->bits (-' delta) (max 1 (pb/bit-length (-' delta))))))]
+        [(sum-bitvectors! ctx lhs-bvs) (sum-bitvectors! ctx rhs-bvs)]))))
 
 (defn- try-two-binary-vars-post!
-  "Pure-CNF bit-vector fast path for top-level (x + off <op> y) on two binary-encoded vars.
-   Zero PB constraints. Returns true if handled."
+  "Pure-CNF bit-vector fast path for top-level unit-coefficient relations over 2-3 binary-encoded vars
+   (x - y + c, x + y + c, x + y - z + c). Zero PB constraints. Returns true if handled."
   [ctx lin op]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py off op] (extract-two-binary-diff plans lin op)]
-    :let [res (binary-two-vars-bits! ctx px py off op)]
+    :when-let [spec (extract-small-binary-linear plans lin op)]
+    :let [res (binary-linear-bits! ctx spec)]
     (clojure.core/= res :true) true
     (clojure.core/= res :false) (do (pb/ctx-unsat! ctx) true)
     :let [[lhs-bits rhs-bits] res]
@@ -4582,13 +4629,13 @@
     true))
 
 (defn- try-two-binary-vars-reify!
-  "Pure-CNF bit-vector fast path for reifying (x + off <op> y) on two binary-encoded vars.
+  "Pure-CNF bit-vector fast path for reifying unit-coefficient relations over 2-3 binary-encoded vars.
    Zero PB constraints. Returns literal/boolean or nil if not applicable."
   [ctx lin op polarity]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py off op] (extract-two-binary-diff plans lin op)]
-    :let [res (binary-two-vars-bits! ctx px py off op)]
+    :when-let [spec (extract-small-binary-linear plans lin op)]
+    :let [res (binary-linear-bits! ctx spec)]
     (clojure.core/= res :true) true
     (clojure.core/= res :false) false
     :let [[lhs-bits rhs-bits] res]
@@ -4599,6 +4646,230 @@
       :<= (bv/lit-not (bv/ult-bits! ctx rhs-bits lhs-bits))
       :>  (bv/ult-bits! ctx rhs-bits lhs-bits)
       :>= (bv/lit-not (bv/ult-bits! ctx lhs-bits rhs-bits)))))
+
+(defn- balanced-bool-sum-bits!
+  "Sum a collection of Boolean symbolic literals into an exact LSB-first unsigned bit vector
+   via a balanced binary adder tree (O(m) adders, 0 PB constraints)."
+  [ctx lits]
+  (let [bits (into [] (remove false?) lits)]
+    (cond
+      (empty? bits) [false]
+      (clojure.core/= (clojure.core/count bits) 1) [(first bits)]
+      :else
+      (loop [vecs (mapv vector bits)]
+        (if (clojure.core/= (clojure.core/count vecs) 1)
+          (first vecs)
+          (let [next-vecs
+                (loop [i 0 acc (transient [])]
+                  (cond
+                    (clojure.core/>= i (clojure.core/count vecs)) (persistent! acc)
+                    (clojure.core/= i (dec (clojure.core/count vecs))) (persistent! (conj! acc (clojure.core/nth vecs i)))
+                    :else (recur (clojure.core/+ i 2)
+                                 (conj! acc (bv/add-unsigned-bits! ctx
+                                                                   (clojure.core/nth vecs i)
+                                                                   (clojure.core/nth vecs (inc i)))))))]
+            (recur next-vecs)))))))
+
+(defn- totalizer-merge!
+  "Merge two unary-sorted bit vectors xs, ys (xs[k] <=> count >= k+1) up to cap `ub`.
+   Polarity :up emits upward clauses (for <=), :down emits downward clauses (for >=), :both emits both."
+  [ctx xs ys ub dir]
+  (let [ub (long ub)
+        nx (clojure.core/count xs)
+        ny (clojure.core/count ys)
+        nz (min ub (clojure.core/+ nx ny))]
+    (if (zero? nz)
+      []
+      (let [zs (vec (repeatedly nz #(pb/fresh-aux! ctx)))]
+        (when (or (clojure.core/= dir :up) (clojure.core/= dir :both))
+          (dotimes [a (inc nx)]
+            (dotimes [b (inc ny)]
+              (let [s (clojure.core/+ a b)]
+                (when (and (pos? s) (clojure.core/<= s nz))
+                  (let [cl (cond-> [(clojure.core/nth zs (dec s))]
+                             (pos? a) (conj (lit-not (clojure.core/nth xs (dec a))))
+                             (pos? b) (conj (lit-not (clojure.core/nth ys (dec b)))))]
+                    (pb/emit-clause! ctx cl)))))))
+        (when (or (clojure.core/= dir :down) (clojure.core/= dir :both))
+          (dotimes [a (inc nx)]
+            (dotimes [b (inc ny)]
+              (let [s (clojure.core/+ a b)]
+                (when (clojure.core/< s nz)
+                  (let [cl (cond-> [(lit-not (clojure.core/nth zs s))]
+                             (clojure.core/< a nx) (conj (clojure.core/nth xs a))
+                             (clojure.core/< b ny) (conj (clojure.core/nth ys b)))]
+                    (pb/emit-clause! ctx cl)))))))
+        zs))))
+
+(defn- build-totalizer!
+  "Build a balanced totalizer tree over Boolean literals `lits`, capped at `ub`.
+   Returns vector `zs` where zs[k] <=> (sum(lits) >= k+1)."
+  [ctx lits ^long ub dir]
+  (let [clean (into [] (remove false?) lits)]
+    (cond
+      (or (empty? clean) (clojure.core/<= ub 0)) []
+      (clojure.core/= (clojure.core/count clean) 1) [(first clean)]
+      :else
+      (loop [nodes (mapv vector clean)]
+        (if (clojure.core/= (clojure.core/count nodes) 1)
+          (first nodes)
+          (let [next-nodes
+                (loop [i 0 acc (transient [])]
+                  (cond
+                    (clojure.core/>= i (clojure.core/count nodes)) (persistent! acc)
+                    (clojure.core/= i (dec (clojure.core/count nodes))) (persistent! (conj! acc (clojure.core/nth nodes i)))
+                    :else (recur (clojure.core/+ i 2)
+                                 (conj! acc (totalizer-merge! ctx
+                                                              (clojure.core/nth nodes i)
+                                                              (clojure.core/nth nodes (inc i))
+                                                              ub
+                                                              dir)))))]
+            (recur next-nodes)))))))
+
+(defn- try-bool-sum-vs-var-post!
+  "Pure-CNF fast path for top-level (sum(unit-bools) + off <op> v) where v is a single FD var
+   (e.g. fd/count, fd/gcc, fd/nvalue). Uses a balanced binary adder tree for :binary v
+   and a GAC totalizer for :order/:direct v. Zero PB constraints. Returns true if handled."
+  [ctx lin op]
+  (b/cond
+    :let [vc (:var-coeffs lin)
+          bt (:bool-terms lin)]
+    (not (and (clojure.core/= (clojure.core/count vc) 1)
+              (seq bt)
+              (contains? #{:= :< :<= :> :>=} op)))
+    false
+    :let [[[v c]] (seq vc)]
+    (not (or (clojure.core/= c 1) (clojure.core/= c -1)))
+    false
+    (not (every? (fn [[w _]] (or (clojure.core/= w 1) (clojure.core/= w -1))) bt))
+    false
+    :let [{:keys [plans]} (fd-ctx ctx)
+          plan (get plans v)]
+    (clojure.core/= (:primary plan) :const)
+    false
+    ;; Normalize to: sum(b_i) + shift <norm-op> v
+    ;; Original: sum(w_i * b_i) + c * v + off <op> 0
+    ;; If c = -1: sum(w_i * b_i) + off <op> v
+    ;; If c = +1: sum(-w_i * b_i) - off <flip(op)> v
+    :let [[norm-bt norm-off norm-op]
+          (if (clojure.core/= c -1)
+            [bt (:offset lin) op]
+            [(mapv (fn [[w be]] [(-' w) be]) bt) (-' (:offset lin)) (case op := :=, :< :>, :<= :>=, :> :<, :>= :<=)])
+          ;; Reify bool terms with appropriate polarity; normalize -b to (!b) - 1
+          reify-pol (fn [w]
+                      (case norm-op
+                        := :both
+                        (:<= :<) (if (pos? w) :pos :neg)
+                        (:>= :>) (if (pos? w) :neg :pos)))
+          [blits shift]
+          (reduce (fn [[ls sh] [w be]]
+                    (let [l (pb/reify-formula be ctx (reify-pol w))]
+                      (if (pos? w)
+                        (cond
+                          (true? l)  [ls (inc' sh)]
+                          (false? l) [ls sh]
+                          :else      [(conj ls l) sh])
+                        ;; -l = (!l) - 1
+                        (cond
+                          (true? l)  [ls (dec' sh)]
+                          (false? l) [ls sh]
+                          :else      [(conj ls (sat/negate l)) (dec' sh)]))))
+                  [[] norm-off]
+                  norm-bt)
+          m (clojure.core/count blits)]
+    (zero? m)
+    (do
+      ;; All booleans resolved to constants -> post (shift <norm-op> v)
+      (pb/post-formula (->FDRel norm-op shift v) ctx :pos)
+      true)
+
+    ;; Path 1: :binary v -> balanced binary adder tree (O(m) CNF, 0 PB!)
+    (clojure.core/= (:primary plan) :binary)
+    (let [lo (long (:lo plan))
+          hi (long (:hi plan))
+          min-lhs shift
+          max-lhs (+' shift m)]
+      (cond
+        (and (clojure.core/= norm-op :<)  (clojure.core/< max-lhs lo)) true
+        (and (clojure.core/= norm-op :<)  (clojure.core/>= min-lhs hi)) (do (pb/ctx-unsat! ctx) true)
+        (and (clojure.core/= norm-op :<=) (clojure.core/<= max-lhs lo)) true
+        (and (clojure.core/= norm-op :<=) (clojure.core/> min-lhs hi)) (do (pb/ctx-unsat! ctx) true)
+        (and (clojure.core/= norm-op :>)  (clojure.core/> min-lhs hi)) true
+        (and (clojure.core/= norm-op :>)  (clojure.core/<= max-lhs lo)) (do (pb/ctx-unsat! ctx) true)
+        (and (clojure.core/= norm-op :>=) (clojure.core/>= min-lhs hi)) true
+        (and (clojure.core/= norm-op :>=) (clojure.core/< max-lhs lo)) (do (pb/ctx-unsat! ctx) true)
+        (and (clojure.core/= norm-op :=)  (or (clojure.core/< max-lhs lo) (clojure.core/> min-lhs hi))) (do (pb/ctx-unsat! ctx) true)
+        :else
+        (let [sum-bits (balanced-bool-sum-bits! ctx blits)
+              v-bits (binary-var-bits plan)
+              delta (-' shift lo)
+              lhs-bits (if (pos? delta)
+                         (bv/add-unsigned-bits! ctx sum-bits (bv/int->bits delta (max 1 (pb/bit-length delta))))
+                         sum-bits)
+              rhs-bits (if (neg? delta)
+                         (let [pd (-' delta)]
+                           (bv/add-unsigned-bits! ctx v-bits (bv/int->bits pd (max 1 (pb/bit-length pd)))))
+                         v-bits)]
+          (case norm-op
+            :=  (pb/post-formula (bv/eq-bits! lhs-bits rhs-bits) ctx :pos)
+            :<  (pb/post-formula (bv/ult-bits! ctx lhs-bits rhs-bits) ctx :pos)
+            :<= (pb/post-formula (bv/lit-not (bv/ult-bits! ctx rhs-bits lhs-bits)) ctx :pos)
+            :>  (pb/post-formula (bv/ult-bits! ctx rhs-bits lhs-bits) ctx :pos)
+            :>= (pb/post-formula (bv/lit-not (bv/ult-bits! ctx lhs-bits rhs-bits)) ctx :pos))
+          true)))
+
+    ;; Path 2: :order or :direct v -> bounded GAC totalizer when compact (0 PB!)
+    :let [hi (long (dom-max (:dom plan)))
+          ub (min m (max 0 (long (inc' (-' hi shift)))))]
+    (clojure.core/> (clojure.core/* m (max 1 ub)) 4096)
+    false
+
+    :let [dir (case norm-op := :both, (:<= :<) :up, (:>= :>) :down)
+          zs (build-totalizer! ctx blits ub dir)
+          nz (clojure.core/count zs)
+          ;; sum_ge(t) <=> (sum(blits) >= t)
+          sum-ge (fn [^long t]
+                   (cond
+                     (clojure.core/<= t 0) true
+                     (clojure.core/> t m) false
+                     (clojure.core/<= t nz) (clojure.core/nth zs (dec t))
+                     :else (throw (ex-info "Totalizer bound exceeded" {:t t :nz nz :m m}))))]
+    (contains? (:encodings plan) :order)
+    (do
+      (doseq [val (:vals plan)]
+        (let [val (long val)
+              t (long (-' val shift))]
+          ;; sum <= val - shift (or <)
+          (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :<=) (clojure.core/= norm-op :<))
+            (let [le-v (order-le-lit plan val)
+                  forbid-t (if (clojure.core/= norm-op :<) t (inc t))]
+              (when (clojure.core/<= forbid-t m)
+                (pb/emit-clause! ctx [(lit-not le-v) (lit-not (sum-ge forbid-t))]))))
+          ;; sum >= val - shift (or >)
+          (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :>=) (clojure.core/= norm-op :>))
+            (let [ge-v (order-ge-lit plan val)
+                  need-t (if (clojure.core/= norm-op :>) (inc t) t)]
+              (when (pos? need-t)
+                (pb/emit-clause! ctx [(lit-not ge-v) (sum-ge need-t)]))))))
+      true)
+
+    (contains? (:encodings plan) :direct)
+    (do
+      (doseq [val (:vals plan)]
+        (let [val (long val)
+              dl (direct-eq-lit plan val)
+              t (long (-' val shift))]
+          (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :<=) (clojure.core/= norm-op :<))
+            (let [forbid-t (if (clojure.core/= norm-op :<) t (inc t))]
+              (when (clojure.core/<= forbid-t m)
+                (pb/emit-clause! ctx [(lit-not dl) (lit-not (sum-ge forbid-t))]))))
+          (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :>=) (clojure.core/= norm-op :>))
+            (let [need-t (if (clojure.core/= norm-op :>) (inc t) t)]
+              (when (pos? need-t)
+                (pb/emit-clause! ctx [(lit-not dl) (sum-ge need-t)]))))))
+      true)
+
+    :else false))
 
 (defn- post-fd-rel! [rel ctx polarity]
   (b/cond
@@ -4648,6 +4919,9 @@
 
     ;; Two binary vars inequality/equality fast path (pure CNF bit-vector circuits, 0 PB!)
     (try-two-binary-vars-post! ctx lin op) nil
+
+    ;; Unit Boolean sum vs single FD var fast path (adder tree / totalizer, 0 PB!)
+    (try-bool-sum-vs-var-post! ctx lin op) nil
 
     ;; General linear PB constraint
     :let [{:keys [terms offset]} (linear->pb-terms ctx lin op :pos)]
@@ -5111,6 +5385,35 @@
                     (post-guarded-le! ctx (conj zero-guards (sat/! p)) (+ si di) sj)
                     (post-guarded-le! ctx (conj zero-guards p) (+ sj dj) si)))))))))))
 
+(defn- task-active-at-time-lit
+  "Return a symbolic literal (or boolean) `act` in :neg polarity meaning:
+   (start <= t and start + dur > t) => act.
+   Uses 1 single ternary clause (or 0 aux vars!) when start is order-encoded & dur is constant."
+  [ctx start dur ^long t]
+  (b/cond
+    :let [{:keys [domains plans]} (fd-ctx ctx)
+          d-lin (flatten-linear-expr dur domains)
+          d-const? (and (empty? (:var-coeffs d-lin)) (empty? (:bool-terms d-lin)))]
+    (and d-const? (contains? plans start) (contains? (:encodings (get plans start)) :order))
+    (let [d (long (:offset d-lin))
+          s-plan (get plans start)
+          le-t (order-le-lit s-plan t)
+          gt-td (order-gt-lit s-plan (clojure.core/- t d))]
+      (cond
+        (or (false? le-t) (false? gt-td)) false
+        (true? le-t) gt-td
+        (true? gt-td) le-t
+        :else
+        (let [a (pb/fresh-aux! ctx)]
+          (pb/emit-clause! ctx [a (lit-not le-t) (lit-not gt-td)])
+          a)))
+
+    (pb/reify-formula (sat/AND (->FDRel :<= start t)
+                               (->FDRel :> (+ start dur) t))
+                      ctx :neg)))
+
+(def ^:private diffn-grid-area-limit 400)
+
 (defn- post-diffn! [^FDDiffn c ctx]
   (let [xs (:xs c) ys (:ys c) dxs (:dxs c) dys (:dys c)
         n (clojure.core/count xs)
@@ -5148,34 +5451,49 @@
                 (case (clojure.core/count disjuncts)
                   0 (pb/ctx-unsat! ctx)
                   1 (pb/post-formula (first disjuncts) ctx :pos)
-                  (pb/post-formula (apply sat/OR disjuncts) ctx :pos))))))))))
-
-(defn- task-active-at-time-lit
-  "Return a symbolic literal (or boolean) `act` in :neg polarity meaning:
-   (start <= t and start + dur > t) => act.
-   Uses 1 single ternary clause (or 0 aux vars!) when start is order-encoded & dur is constant."
-  [ctx start dur ^long t]
-  (b/cond
-    :let [{:keys [domains plans]} (fd-ctx ctx)
-          d-lin (flatten-linear-expr dur domains)
-          d-const? (and (empty? (:var-coeffs d-lin)) (empty? (:bool-terms d-lin)))]
-    (and d-const? (contains? plans start) (contains? (:encodings (get plans start)) :order))
-    (let [d (long (:offset d-lin))
-          s-plan (get plans start)
-          le-t (order-le-lit s-plan t)
-          gt-td (order-gt-lit s-plan (clojure.core/- t d))]
-      (cond
-        (or (false? le-t) (false? gt-td)) false
-        (true? le-t) gt-td
-        (true? gt-td) le-t
-        :else
-        (let [a (pb/fresh-aux! ctx)]
-          (pb/emit-clause! ctx [a (lit-not le-t) (lit-not gt-td)])
-          a)))
-
-    (pb/reify-formula (sat/AND (->FDRel :<= start t)
-                               (->FDRel :> (+ start dur) t))
-                      ctx :neg)))
+                  (pb/post-formula (apply sat/OR disjuncts) ctx :pos))))))))
+    ;; Redundant 2D cell-occupancy at-most-1 clauses on compact bounding boxes (strong packing propagation!)
+    (let [active-rects (into []
+                             (for [i (range n)
+                                   :let [[x-lo x-hi] (clojure.core/nth xb i)
+                                         [y-lo y-hi] (clojure.core/nth yb i)
+                                         [_ dx-hi] (clojure.core/nth dxb i)
+                                         [_ dy-hi] (clojure.core/nth dyb i)]
+                                   :when (and (pos? dx-hi) (pos? dy-hi))]
+                               {:idx i
+                                :x (clojure.core/nth xs i) :y (clojure.core/nth ys i)
+                                :dx (clojure.core/nth dxs i) :dy (clojure.core/nth dys i)
+                                :x-lo x-lo :x-end (clojure.core/+ x-hi dx-hi)
+                                :y-lo y-lo :y-end (clojure.core/+ y-hi dy-hi)}))]
+      (when (clojure.core/>= (clojure.core/count active-rects) 3)
+        (let [x-min (apply min (map :x-lo active-rects))
+              x-max (apply max (map :x-end active-rects))
+              y-min (apply min (map :y-lo active-rects))
+              y-max (apply max (map :y-end active-rects))
+              w (clojure.core/- x-max x-min)
+              h (clojure.core/- y-max y-min)]
+          (when (and (pos? w) (pos? h) (clojure.core/<= (clojure.core/* w h) diffn-grid-area-limit))
+            (let [cov-x (into {}
+                              (for [{:keys [idx x dx x-lo x-end]} active-rects
+                                    px (range x-lo x-end)]
+                                [[idx px] (task-active-at-time-lit ctx x dx px)]))
+                  cov-y (into {}
+                              (for [{:keys [idx y dy y-lo y-end]} active-rects
+                                    py (range y-lo y-end)]
+                                [[idx py] (task-active-at-time-lit ctx y dy py)]))]
+              (doseq [px (range x-min x-max)
+                      py (range y-min y-max)]
+                (let [occ-lits (into []
+                                     (keep (fn [{:keys [idx x-lo x-end y-lo y-end]}]
+                                             (when (and (clojure.core/<= x-lo px) (clojure.core/< px x-end)
+                                                        (clojure.core/<= y-lo py) (clojure.core/< py y-end))
+                                               (let [cx (get cov-x [idx px])
+                                                     cy (get cov-y [idx py])]
+                                                 (when (and (not (false? cx)) (not (false? cy)))
+                                                   (pb/reify-formula (sat/AND cx cy) ctx :neg))))))
+                                     active-rects)]
+                  (when (clojure.core/>= (clojure.core/count occ-lits) 2)
+                    (pb/post-formula (sat/at-most 1 occ-lits) ctx :pos)))))))))))
 
 (defn- post-weighted-active-sum-le!
   "Post sum_i (res_i * act_i) <= capacity, where act_i are boolean literals (in :neg polarity)
@@ -5589,7 +5907,7 @@
                  (clojure.core/= (:primary p) :binary))))
       nil
       (or (some? (extract-two-order-diff plans lin op))
-          (some? (extract-two-binary-diff plans lin op)))
+          (some? (extract-small-binary-linear plans lin op)))
       nil
       :let [{:keys [terms offset]} (linear->pb-terms ctx lin op :pos)
             pbc (rel->pb-constraint terms offset op)]
@@ -5607,32 +5925,217 @@
      :terms terms
      :offset offset}))
 
+(defn- decode-fd-var-arr
+  "Fast primitive-array variant of decode-fd-var for CEGAR callbacks."
+  [plan sym->int ^booleans pos-arr]
+  (let [var-true? (fn [v]
+                    (let [id (int (get sym->int v))]
+                      (aget pos-arr id)))]
+    (case (:primary plan)
+      :const (dom-min (:dom plan))
+
+      :direct
+      (let [vals (:vals plan)]
+        (if (clojure.core/= (clojure.core/count vals) 2)
+          (if (var-true? (->DirectLit (:var plan) (second vals)))
+            (second vals)
+            (first vals))
+          (loop [vs (seq vals)]
+            (let [val (first vs)]
+              (if (var-true? (->DirectLit (:var plan) val))
+                val
+                (recur (next vs)))))))
+
+      :order
+      (let [vals (:vals plan)
+            v (:var plan)
+            limit (dec (clojure.core/count vals))]
+        (loop [i 0]
+          (if (clojure.core/< i limit)
+            (let [val (clojure.core/nth vals i)]
+              (if (var-true? (->OrderLit v val))
+                val
+                (recur (inc i))))
+            (peek vals))))
+
+      :binary
+      (let [lb (long (:lo plan))
+            v (:var plan)
+            nbits (long (:nbits plan))
+            total (reduce (fn [acc j]
+                            (if (var-true? (->BitLit v j))
+                              (+' acc (pb/pow2 j))
+                              acc))
+                          lb
+                          (range nbits))]
+        (pb/->num total)))))
+
+(defn- primary-neq-int-lits
+  "Return vector of integer DIMACS literals whose disjunction asserts (var != val)
+   using only the primary encoding literals of `plan`."
+  [plan sym-lit->int ^long val]
+  (case (:primary plan)
+    :const []
+    :direct
+    (let [il (sym-lit->int (direct-eq-lit plan val))]
+      (if (integer? il) [(clojure.core/- (int il))] []))
+    :order
+    (let [le-prev (order-le-lit plan (dec val))
+          gt-val (lit-not (order-le-lit plan val))
+          l1 (sym-lit->int le-prev)
+          l2 (sym-lit->int gt-val)]
+      (cond-> []
+        (integer? l1) (conj (int l1))
+        (integer? l2) (conj (int l2))))
+    :binary
+    (into []
+          (keep (fn [bl]
+                  (let [il (sym-lit->int bl)]
+                    (when (integer? il) (clojure.core/- (int il))))))
+          (binary-bit-lits plan val))))
+
+(defn- find-undirected-cycle-clauses
+  "Iterative DFS over active undirected edges; returns vector of cycle-breaking clauses [(!e1 ... !em)]."
+  [^long n int-edges lit-true?]
+  (let [adj (object-array n)
+        _ (dotimes [i n] (aset adj i (java.util.ArrayList.)))
+        _ (dotimes [eidx (clojure.core/count int-edges)]
+            (let [[u v el] (clojure.core/nth int-edges eidx)]
+              (when (lit-true? el)
+                (.add ^java.util.ArrayList (aget adj (int u)) [(int v) el (int eidx)])
+                (.add ^java.util.ArrayList (aget adj (int v)) [(int u) el (int eidx)]))))
+        ^ints parent (int-array n -1)
+        ^ints parent-edge (int-array n 0)
+        ^ints parent-eidx (int-array n -1)
+        ^ints depth (int-array n -1)
+        clauses (transient [])]
+    (dotimes [start n]
+      (when (and (clojure.core/= (aget depth start) -1)
+                 (pos? (.size ^java.util.ArrayList (aget adj start))))
+        (aset depth start 0)
+        (let [stack (java.util.ArrayList.)]
+          (.add stack (int-array [start 0]))
+          (while (pos? (.size stack))
+            (let [^ints frame (.get stack (dec (.size stack)))
+                  cur (aget frame 0)
+                  idx (aget frame 1)
+                  ^java.util.ArrayList nbrs (aget adj cur)]
+              (if (clojure.core/< idx (.size nbrs))
+                (do
+                  (aset frame 1 (inc idx))
+                  (let [[nb el eidx] (.get nbrs idx)]
+                    (when (not= (int eidx) (aget parent-eidx cur))
+                      (let [nb-d (aget depth (int nb))]
+                        (cond
+                          (clojure.core/= nb-d -1)
+                          (do
+                            (aset parent (int nb) cur)
+                            (aset parent-edge (int nb) (int (if (integer? el) (int el) 0)))
+                            (aset parent-eidx (int nb) (int eidx))
+                            (aset depth (int nb) (inc (aget depth cur)))
+                            (.add stack (int-array [(int nb) 0])))
+
+                          (clojure.core/< nb-d (aget depth cur))
+                          (let [cl (transient (if (integer? el) [(clojure.core/- (int el))] []))]
+                            (loop [x cur]
+                              (when (not= x (int nb))
+                                (let [pe (aget parent-edge x)]
+                                  (when (not= pe 0)
+                                    (conj! cl (clojure.core/- pe))))
+                                (recur (aget parent x))))
+                            (conj! clauses (persistent! cl))))))))
+                (.remove stack (dec (.size stack)))))))))
+    (persistent! clauses)))
+
+(defn- find-directed-cycle-clauses
+  "Iterative 3-color DFS over active directed edges; returns vector of cycle-breaking clauses [(!e1 ... !em)]."
+  [^long n int-edges lit-true?]
+  (let [adj (object-array n)
+        _ (dotimes [i n] (aset adj i (java.util.ArrayList.)))
+        _ (doseq [[u v el] int-edges]
+            (when (lit-true? el)
+              (.add ^java.util.ArrayList (aget adj (int u)) [(int v) el])))
+        ^ints color (int-array n 0) ;; 0=white, 1=gray, 2=black
+        ^ints parent (int-array n -1)
+        ^ints parent-edge (int-array n 0)
+        clauses (transient [])]
+    (dotimes [start n]
+      (when (and (clojure.core/= (aget color start) 0)
+                 (pos? (.size ^java.util.ArrayList (aget adj start))))
+        (aset color start 1)
+        (let [stack (java.util.ArrayList.)]
+          (.add stack (int-array [start 0]))
+          (while (pos? (.size stack))
+            (let [^ints frame (.get stack (dec (.size stack)))
+                  cur (aget frame 0)
+                  idx (aget frame 1)
+                  ^java.util.ArrayList nbrs (aget adj cur)]
+              (if (clojure.core/< idx (.size nbrs))
+                (do
+                  (aset frame 1 (inc idx))
+                  (let [[nb el] (.get nbrs idx)
+                        nb-c (aget color (int nb))]
+                    (cond
+                      (clojure.core/= nb-c 0)
+                      (do
+                        (aset color (int nb) 1)
+                        (aset parent (int nb) cur)
+                        (aset parent-edge (int nb) (int (if (integer? el) (int el) 0)))
+                        (.add stack (int-array [(int nb) 0])))
+
+                      (clojure.core/= nb-c 1)
+                      (let [cl (transient (if (integer? el) [(clojure.core/- (int el))] []))]
+                        (loop [x cur]
+                          (when (not= x (int nb))
+                            (let [pe (aget parent-edge x)]
+                              (when (not= pe 0)
+                                (conj! cl (clojure.core/- pe))))
+                            (recur (aget parent x))))
+                        (conj! clauses (persistent! cl))))))
+                (do
+                  (aset color cur 2)
+                  (.remove stack (dec (.size stack))))))))))
+    (persistent! clauses)))
+
 (defn- compile-lazy-graph-cuts-fn
   "Build a fast integer-level CEGAR callback (fn [raw-model] nil | {:clauses [...] :cards [...]})
-   for all lazy graph constraints (:hcp, :connected, :path). Returns nil if lazy-graphs is empty."
-  [lazy-graphs sym->int num-vars]
+   for all lazy graph/circuit constraints (:hcp, :connected, :path, :tree, :acyclic, :circuit, :subcircuit).
+   Returns nil if lazy-graphs is empty."
+  [lazy-graphs plans sym->int num-vars]
   (when (seq lazy-graphs)
     (let [nvars-total (int (or num-vars 0))
           sym-lit->int (fn [l]
                          (cond
                            (true? l) true
                            (false? l) false
-                           (sat/not? l) (when-let [id (get sym->int (:literal l))] (- (int id)))
+                           (sat/not? l) (when-let [id (get sym->int (:literal l))] (clojure.core/- (int id)))
                            :else (when-let [id (get sym->int l)] (int id))))
           compiled-specs
-          (mapv (fn [{:keys [kind n node-lits simple-edges multigraph?]}]
-                  (let [int-nodes (mapv sym-lit->int node-lits)
-                        int-edges (into []
-                                        (keep (fn [[u v el]]
-                                                (let [il (sym-lit->int el)]
-                                                  (when (and (some? il) (not (false? il)))
-                                                    [(int u) (int v) il]))))
-                                        simple-edges)]
-                    {:kind kind
-                     :n (int n)
-                     :multigraph? (boolean multigraph?)
-                     :int-nodes int-nodes
-                     :int-edges int-edges}))
+          (mapv (fn [{:keys [kind n base succs node-lits simple-edges multigraph?]}]
+                  (if (or (clojure.core/= kind :circuit) (clojure.core/= kind :subcircuit))
+                    (let [s-info (mapv (fn [s]
+                                         (if (integer? s)
+                                           {:const (long s)}
+                                           (let [p (get plans s)]
+                                             {:plan p
+                                              :direct? (contains? (:encodings p) :direct)})))
+                                       succs)]
+                      {:kind kind
+                       :n (int n)
+                       :base (long base)
+                       :succs s-info})
+                    (let [int-nodes (mapv sym-lit->int node-lits)
+                          int-edges (into []
+                                          (keep (fn [[u v el]]
+                                                  (let [il (sym-lit->int el)]
+                                                    (when (and (some? il) (not (false? il)))
+                                                      [(int u) (int v) il]))))
+                                          simple-edges)]
+                      {:kind kind
+                       :n (int n)
+                       :multigraph? (boolean multigraph?)
+                       :int-nodes int-nodes
+                       :int-edges int-edges})))
                 lazy-graphs)]
       (fn [raw-model]
         (let [^booleans pos-arr (boolean-array (inc nvars-total))
@@ -5654,156 +6157,287 @@
                             (clojure.core/- (int il))))
               clauses (transient [])
               cards (transient [])]
-          (doseq [{:keys [kind n multigraph? int-nodes int-edges]} compiled-specs]
-            (let [on-verts (into [] (filter #(lit-true? (clojure.core/nth int-nodes %))) (range n))]
-              (when (clojure.core/>= (clojure.core/count on-verts) 2)
-                (if (clojure.core/= kind :connected-dir)
-                  ;; Directed strong connectivity: check forward & backward reachability from u0
-                  (let [on-set (set on-verts)
-                        u0 (or (first (filter #(true? (clojure.core/nth int-nodes %)) on-verts))
-                               (first on-verts))
-                        [fwd-adj bwd-adj]
-                        (reduce (fn [[fa ba] [u v el]]
-                                  (if (and (contains? on-set u) (contains? on-set v) (lit-true? el))
-                                    [(update fa u (fnil conj []) v)
-                                     (update ba v (fnil conj []) u)]
-                                    [fa ba]))
-                                [{} {}]
-                                int-edges)
-                        bfs-set (fn [start adj]
-                                  (loop [q (conj clojure.lang.PersistentQueue/EMPTY start)
-                                         seen #{start}]
-                                    (if-let [cur (peek q)]
-                                      (let [nbrs (remove seen (get adj cur))]
-                                        (recur (into (pop q) nbrs) (into seen nbrs)))
-                                      seen)))
-                        fwd (bfs-set u0 fwd-adj)
-                        bwd (bfs-set u0 bwd-adj)
-                        g-u0 (guard-neg (clojure.core/nth int-nodes u0))]
-                    (when (clojure.core/< (clojure.core/count fwd) (clojure.core/count on-verts))
-                      (let [unreach (filterv #(not (contains? fwd %)) on-verts)
-                            w (or (first (filter #(true? (clojure.core/nth int-nodes %)) unreach))
-                                  (first unreach))
-                            g-w (guard-neg (clojure.core/nth int-nodes w))
-                            guards (cond-> [] g-u0 (conj g-u0) g-w (conj g-w))
-                            out-cut (into guards
-                                          (keep (fn [[u v el]]
-                                                  (when (and (contains? fwd u) (not (contains? fwd v)) (integer? el))
-                                                    (int el))))
-                                          int-edges)]
-                        (conj! clauses out-cut)))
-                    (when (clojure.core/< (clojure.core/count bwd) (clojure.core/count on-verts))
-                      (let [unreach (filterv #(not (contains? bwd %)) on-verts)
-                            w (or (first (filter #(true? (clojure.core/nth int-nodes %)) unreach))
-                                  (first unreach))
-                            g-w (guard-neg (clojure.core/nth int-nodes w))
-                            guards (cond-> [] g-u0 (conj g-u0) g-w (conj g-w))
-                            in-cut (into guards
-                                         (keep (fn [[u v el]]
-                                                 (when (and (not (contains? bwd u)) (contains? bwd v) (integer? el))
-                                                   (int el))))
-                                         int-edges)]
-                        (conj! clauses in-cut))))
-                  ;; Weakly/undirected connected components (covers :hcp-undir, :hcp-dir, :connected-undir, :path-undir, :path-dir)
-                  (let [adj (reduce (fn [m [u v el]]
-                                      (if (lit-true? el)
-                                        (-> m
-                                            (update u (fnil conj []) v)
-                                            (update v (fnil conj []) u))
-                                        m))
-                                    {}
-                                    int-edges)
-                        ^ints comp-id (int-array n -1)
-                        comps (loop [vs (seq on-verts)
-                                     cid 0
-                                     acc []]
-                                (if-let [v (first vs)]
-                                  (if (not= (aget comp-id (int v)) -1)
-                                    (recur (next vs) cid acc)
-                                    (let [_ (aset comp-id (int v) (int cid))
-                                          comp (loop [q (conj clojure.lang.PersistentQueue/EMPTY v)
-                                                      members [v]]
-                                                 (if-let [cur (peek q)]
-                                                   (let [nexts (filterv (fn [nb]
-                                                                          (and (clojure.core/= (aget comp-id (int nb)) -1)
-                                                                               (lit-true? (clojure.core/nth int-nodes nb))))
-                                                                        (get adj cur))]
-                                                     (doseq [nb nexts]
-                                                       (aset comp-id (int nb) (int cid)))
-                                                     (recur (into (pop q) nexts) (into members nexts)))
-                                                   members))]
-                                      (recur (next vs) (inc cid) (conj acc comp))))
-                                  acc))
-                        ncomps (clojure.core/count comps)]
-                    (when (clojure.core/>= ncomps 2)
-                      (let [witnesses (mapv (fn [members]
-                                              (or (first (filter #(true? (clojure.core/nth int-nodes %)) members))
-                                                  (first members)))
-                                            comps)
-                            other-witness (fn [cid]
-                                            (or (first (for [j (range ncomps)
-                                                             :when (and (not= j cid)
-                                                                        (true? (clojure.core/nth int-nodes (clojure.core/nth witnesses j))))]
-                                                         (clojure.core/nth witnesses j)))
-                                                (clojure.core/nth witnesses (clojure.core/rem (inc cid) ncomps))))]
-                        (if (clojure.core/= kind :hcp-dir)
-                          ;; Single O(m) pass collecting out-cuts and in-cuts per component
-                          (let [out-cuts (object-array ncomps)
-                                in-cuts  (object-array ncomps)
-                                _ (dotimes [i ncomps]
-                                    (aset out-cuts i (java.util.ArrayList.))
-                                    (aset in-cuts i (java.util.ArrayList.)))
-                                _ (doseq [[u v el] int-edges]
-                                    (when (integer? el)
-                                      (let [cu (aget comp-id (int u))
-                                            cv (aget comp-id (int v))]
-                                        (when (not= cu cv)
-                                          (when (clojure.core/>= cu 0)
-                                            (.add ^java.util.ArrayList (aget out-cuts cu) el))
-                                          (when (clojure.core/>= cv 0)
-                                            (.add ^java.util.ArrayList (aget in-cuts cv) el))))))]
-                            (dotimes [cid ncomps]
-                              (let [u (clojure.core/nth witnesses cid)
-                                    w (other-witness cid)
-                                    g-u (guard-neg (clojure.core/nth int-nodes u))
-                                    g-w (guard-neg (clojure.core/nth int-nodes w))
-                                    guards (cond-> [] g-u (conj g-u) g-w (conj g-w))]
-                                (conj! clauses (into guards ^java.util.ArrayList (aget out-cuts cid)))
-                                (conj! clauses (into guards ^java.util.ArrayList (aget in-cuts cid))))))
-                          ;; Undirected cutset per component (single O(m) pass)
-                          (let [cuts-arr (object-array ncomps)
-                                _ (dotimes [i ncomps] (aset cuts-arr i (java.util.ArrayList.)))
-                                _ (doseq [[u v el] int-edges]
-                                    (when (integer? el)
-                                      (let [cu (aget comp-id (int u))
-                                            cv (aget comp-id (int v))]
-                                        (when (not= cu cv)
-                                          (when (clojure.core/>= cu 0)
-                                            (.add ^java.util.ArrayList (aget cuts-arr cu) el))
-                                          (when (clojure.core/>= cv 0)
-                                            (.add ^java.util.ArrayList (aget cuts-arr cv) el))))))]
-                            (dotimes [cid ncomps]
-                              (let [u (clojure.core/nth witnesses cid)
-                                    w (other-witness cid)
-                                    g-u (guard-neg (clojure.core/nth int-nodes u))
-                                    g-w (guard-neg (clojure.core/nth int-nodes w))
-                                    guards (cond-> [] g-u (conj g-u) g-w (conj g-w))
-                                    cut-lits (vec ^java.util.ArrayList (aget cuts-arr cid))]
-                                (cond
-                                  (and (clojure.core/= kind :hcp-undir) (not multigraph?) (empty? guards))
-                                  (if (clojure.core/< (clojure.core/count cut-lits) 2)
-                                    (conj! clauses [])
-                                    (conj! cards (sat/at-least 2 cut-lits)))
+          (doseq [{:keys [kind n base succs multigraph? int-nodes int-edges]} compiled-specs]
+            (cond
+              ;; Circuit / Subcircuit: O(n) cycle extraction + cutset / primary-literal subtour elimination
+              (or (clojure.core/= kind :circuit) (clojure.core/= kind :subcircuit))
+              (let [sub? (clojure.core/= kind :subcircuit)
+                    ^ints next-of (int-array n)
+                    _ (dotimes [i n]
+                        (let [info (clojure.core/nth succs i)
+                              v (if-let [cv (:const info)]
+                                  cv
+                                  (long (decode-fd-var-arr (:plan info) sym->int pos-arr)))]
+                          (aset next-of i (int (clojure.core/- v base)))))
+                    ^booleans seen (boolean-array n)
+                    cycles (loop [i 0 acc []]
+                             (if (clojure.core/< i n)
+                               (if (aget seen i)
+                                 (recur (inc i) acc)
+                                 (let [cyc (loop [cur i members []]
+                                             (if (aget seen cur)
+                                               members
+                                               (do
+                                                 (aset seen cur true)
+                                                 (recur (aget next-of cur) (conj members cur)))))]
+                                   (recur (inc i) (conj acc cyc))))
+                               acc))
+                    target-cycles (if sub?
+                                    (filterv #(clojure.core/>= (clojure.core/count %) 2) cycles)
+                                    cycles)
+                    ncycs (clojure.core/count target-cycles)]
+                (when (clojure.core/>= ncycs 2)
+                  (dotimes [cid ncycs]
+                    (let [cyc (clojure.core/nth target-cycles cid)
+                          cyc-set (set cyc)
+                          other (clojure.core/nth target-cycles (clojure.core/rem (inc cid) ncycs))
+                          all-direct? (every? (fn [i]
+                                                (let [info (clojure.core/nth succs i)]
+                                                  (or (some? (:const info)) (:direct? info))))
+                                              cyc)]
+                      (if (and (not sub?) all-direct?)
+                        ;; Strong cutset clause for direct-encoded circuit: at least one node in cyc exits cyc
+                        (let [cut (into []
+                                        (for [i cyc
+                                              :let [info (clojure.core/nth succs i)]
+                                              :when (nil? (:const info))
+                                              :let [p (:plan info)]
+                                              val (:vals p)
+                                              :let [j (clojure.core/- (long val) base)]
+                                              :when (not (contains? cyc-set j))
+                                              :let [il (sym-lit->int (direct-eq-lit p (long val)))]
+                                              :when (integer? il)]
+                                          (int il)))]
+                          (conj! clauses cut))
+                        (if (and sub? all-direct?
+                                 (let [w-info (clojure.core/nth succs (first other))]
+                                   (or (some? (:const w-info)) (:direct? w-info))))
+                          ;; Strong guarded cutset clause for direct-encoded subcircuit
+                          (let [u (first cyc)
+                                w (first other)
+                                self-lit (fn [idx]
+                                           (let [info (clojure.core/nth succs idx)]
+                                             (when-let [p (:plan info)]
+                                               (let [sv (clojure.core/+ base (long idx))]
+                                                 (when (contains? (:val-set p) sv)
+                                                   (let [il (sym-lit->int (direct-eq-lit p sv))]
+                                                     (when (integer? il) (int il))))))))
+                                gu (self-lit u)
+                                gw (self-lit w)
+                                guards (cond-> [] gu (conj gu) gw (conj gw))
+                                cut (into guards
+                                          (for [i cyc
+                                                :let [info (clojure.core/nth succs i)]
+                                                :when (nil? (:const info))
+                                                :let [p (:plan info)]
+                                                val (:vals p)
+                                                :let [j (clojure.core/- (long val) base)]
+                                                :when (not (contains? cyc-set j))
+                                                :let [il (sym-lit->int (direct-eq-lit p (long val)))]
+                                                :when (integer? il)]
+                                            (int il)))]
+                            (conj! clauses cut))
+                          ;; Primary-literal cycle-blocking clause (works for binary/order/mixed)
+                          (let [block-cyc (fn [members]
+                                            (into []
+                                                  (mapcat (fn [i]
+                                                            (let [info (clojure.core/nth succs i)]
+                                                              (when-let [p (:plan info)]
+                                                                (primary-neq-int-lits p sym-lit->int
+                                                                                      (clojure.core/+ base (long (aget next-of i))))))))
+                                                  members))]
+                            (if sub?
+                              (conj! clauses (into (block-cyc cyc) (block-cyc other)))
+                              (conj! clauses (block-cyc cyc))))))))))
 
-                                  (and (clojure.core/= kind :hcp-undir) (not multigraph?) (clojure.core/<= (clojure.core/count cut-lits) 1))
-                                  (conj! clauses guards)
+              ;; Undirected forest acyclicity: break every active cycle
+              (clojure.core/= kind :acyclic-undir)
+              (doseq [cl (find-undirected-cycle-clauses n int-edges lit-true?)]
+                (conj! clauses cl))
 
-                                  :else
-                                  (conj! clauses (into guards cut-lits))))))))))))))
+              ;; Directed DAG / directed tree (arborescence): break every active directed cycle
+              (or (clojure.core/= kind :acyclic-dir) (clojure.core/= kind :tree-dir))
+              (doseq [cl (find-directed-cycle-clauses n int-edges lit-true?)]
+                (conj! clauses cl))
+
+              ;; Connectivity-based constraints (:connected-dir, :connected-undir, :tree-undir, :hcp-undir, :hcp-dir, :path-undir, :path-dir)
+              :else
+              (let [on-verts (into [] (filter #(lit-true? (clojure.core/nth int-nodes %))) (range n))]
+                (when (clojure.core/>= (clojure.core/count on-verts) 2)
+                  (if (clojure.core/= kind :connected-dir)
+                    ;; Directed strong connectivity: check forward & backward reachability from u0
+                    (let [on-set (set on-verts)
+                          u0 (or (first (filter #(true? (clojure.core/nth int-nodes %)) on-verts))
+                                 (first on-verts))
+                          [fwd-adj bwd-adj]
+                          (reduce (fn [[fa ba] [u v el]]
+                                    (if (and (contains? on-set u) (contains? on-set v) (lit-true? el))
+                                      [(update fa u (fnil conj []) v)
+                                       (update ba v (fnil conj []) u)]
+                                      [fa ba]))
+                                  [{} {}]
+                                  int-edges)
+                          bfs-set (fn [start adj]
+                                    (loop [q (conj clojure.lang.PersistentQueue/EMPTY start)
+                                           seen #{start}]
+                                      (if-let [cur (peek q)]
+                                        (let [nbrs (remove seen (get adj cur))]
+                                          (recur (into (pop q) nbrs) (into seen nbrs)))
+                                        seen)))
+                          fwd (bfs-set u0 fwd-adj)
+                          bwd (bfs-set u0 bwd-adj)
+                          g-u0 (guard-neg (clojure.core/nth int-nodes u0))]
+                      (when (clojure.core/< (clojure.core/count fwd) (clojure.core/count on-verts))
+                        (let [unreach (filterv #(not (contains? fwd %)) on-verts)
+                              w (or (first (filter #(true? (clojure.core/nth int-nodes %)) unreach))
+                                    (first unreach))
+                              g-w (guard-neg (clojure.core/nth int-nodes w))
+                              guards (cond-> [] g-u0 (conj g-u0) g-w (conj g-w))
+                              out-cut (into guards
+                                            (keep (fn [[u v el]]
+                                                    (when (and (contains? fwd u) (not (contains? fwd v)) (integer? el))
+                                                      (int el))))
+                                            int-edges)]
+                          (conj! clauses out-cut)))
+                      (when (clojure.core/< (clojure.core/count bwd) (clojure.core/count on-verts))
+                        (let [unreach (filterv #(not (contains? bwd %)) on-verts)
+                              w (or (first (filter #(true? (clojure.core/nth int-nodes %)) unreach))
+                                    (first unreach))
+                              g-w (guard-neg (clojure.core/nth int-nodes w))
+                              guards (cond-> [] g-u0 (conj g-u0) g-w (conj g-w))
+                              in-cut (into guards
+                                           (keep (fn [[u v el]]
+                                                   (when (and (not (contains? bwd u)) (contains? bwd v) (integer? el))
+                                                     (int el))))
+                                           int-edges)]
+                          (conj! clauses in-cut))))
+                    ;; Weakly/undirected connected components (covers :hcp-undir, :hcp-dir, :connected-undir, :tree-undir, :path-undir, :path-dir)
+                    (let [adj (reduce (fn [m [u v el]]
+                                        (if (lit-true? el)
+                                          (-> m
+                                              (update u (fnil conj []) v)
+                                              (update v (fnil conj []) u))
+                                          m))
+                                      {}
+                                      int-edges)
+                          ^ints comp-id (int-array n -1)
+                          comps (loop [vs (seq on-verts)
+                                       cid 0
+                                       acc []]
+                                  (if-let [v (first vs)]
+                                    (if (not= (aget comp-id (int v)) -1)
+                                      (recur (next vs) cid acc)
+                                      (let [_ (aset comp-id (int v) (int cid))
+                                            comp (loop [q (conj clojure.lang.PersistentQueue/EMPTY v)
+                                                        members [v]]
+                                                   (if-let [cur (peek q)]
+                                                     (let [nexts (filterv (fn [nb]
+                                                                            (and (clojure.core/= (aget comp-id (int nb)) -1)
+                                                                                 (lit-true? (clojure.core/nth int-nodes nb))))
+                                                                          (get adj cur))]
+                                                       (doseq [nb nexts]
+                                                         (aset comp-id (int nb) (int cid)))
+                                                       (recur (into (pop q) nexts) (into members nexts)))
+                                                     members))]
+                                        (recur (next vs) (inc cid) (conj acc comp))))
+                                    acc))
+                          ncomps (clojure.core/count comps)]
+                      (when (clojure.core/>= ncomps 2)
+                        (let [witnesses (mapv (fn [members]
+                                                (or (first (filter #(true? (clojure.core/nth int-nodes %)) members))
+                                                    (first members)))
+                                              comps)
+                              other-witness (fn [cid]
+                                              (or (first (for [j (range ncomps)
+                                                               :when (and (not= j cid)
+                                                                          (true? (clojure.core/nth int-nodes (clojure.core/nth witnesses j))))]
+                                                           (clojure.core/nth witnesses j)))
+                                                  (clojure.core/nth witnesses (clojure.core/rem (inc cid) ncomps))))]
+                          (if (clojure.core/= kind :hcp-dir)
+                            ;; Single O(m) pass collecting out-cuts and in-cuts per component
+                            (let [out-cuts (object-array ncomps)
+                                  in-cuts  (object-array ncomps)
+                                  _ (dotimes [i ncomps]
+                                      (aset out-cuts i (java.util.ArrayList.))
+                                      (aset in-cuts i (java.util.ArrayList.)))
+                                  _ (doseq [[u v el] int-edges]
+                                      (when (integer? el)
+                                        (let [cu (aget comp-id (int u))
+                                              cv (aget comp-id (int v))]
+                                          (when (not= cu cv)
+                                            (when (clojure.core/>= cu 0)
+                                              (.add ^java.util.ArrayList (aget out-cuts cu) el))
+                                            (when (clojure.core/>= cv 0)
+                                              (.add ^java.util.ArrayList (aget in-cuts cv) el))))))]
+                              (dotimes [cid ncomps]
+                                (let [u (clojure.core/nth witnesses cid)
+                                      w (other-witness cid)
+                                      g-u (guard-neg (clojure.core/nth int-nodes u))
+                                      g-w (guard-neg (clojure.core/nth int-nodes w))
+                                      guards (cond-> [] g-u (conj g-u) g-w (conj g-w))]
+                                  (conj! clauses (into guards ^java.util.ArrayList (aget out-cuts cid)))
+                                  (conj! clauses (into guards ^java.util.ArrayList (aget in-cuts cid))))))
+                            ;; Undirected cutset per component (single O(m) pass)
+                            (let [cuts-arr (object-array ncomps)
+                                  _ (dotimes [i ncomps] (aset cuts-arr i (java.util.ArrayList.)))
+                                  _ (doseq [[u v el] int-edges]
+                                      (when (integer? el)
+                                        (let [cu (aget comp-id (int u))
+                                              cv (aget comp-id (int v))]
+                                          (when (not= cu cv)
+                                            (when (clojure.core/>= cu 0)
+                                              (.add ^java.util.ArrayList (aget cuts-arr cu) el))
+                                            (when (clojure.core/>= cv 0)
+                                              (.add ^java.util.ArrayList (aget cuts-arr cv) el))))))]
+                              (dotimes [cid ncomps]
+                                (let [u (clojure.core/nth witnesses cid)
+                                      w (other-witness cid)
+                                      g-u (guard-neg (clojure.core/nth int-nodes u))
+                                      g-w (guard-neg (clojure.core/nth int-nodes w))
+                                      guards (cond-> [] g-u (conj g-u) g-w (conj g-w))
+                                      cut-lits (vec ^java.util.ArrayList (aget cuts-arr cid))]
+                                  (cond
+                                    (and (clojure.core/= kind :hcp-undir) (not multigraph?) (empty? guards))
+                                    (if (clojure.core/< (clojure.core/count cut-lits) 2)
+                                      (conj! clauses [])
+                                      (conj! cards (sat/at-least 2 cut-lits)))
+
+                                    (and (clojure.core/= kind :hcp-undir) (not multigraph?) (clojure.core/<= (clojure.core/count cut-lits) 1))
+                                    (conj! clauses guards)
+
+                                    :else
+                                    (conj! clauses (into guards cut-lits)))))))))))))))
           (let [cls (persistent! clauses)
                 cds (persistent! cards)]
             (when (or (seq cls) (seq cds))
               {:clauses cls :cards cds})))))))
+
+(defn- compile-sat-opt-spec
+  "When optimizing a single :order or :binary FD variable on a pure-SAT problem (0 PB constraints),
+   return a pure-SAT binary-search spec for pb/solve-ir, or nil."
+  [obj-sense obj-expr plans sym->int]
+  (when (and obj-sense (contains? plans obj-expr))
+    (let [plan (get plans obj-expr)]
+      (cond
+        (and (contains? (:encodings plan) :order)
+             (clojure.core/>= (clojure.core/count (:vals plan)) 2))
+        (let [vals (:vals plan)
+              le-lits (mapv #(get sym->int (->OrderLit obj-expr %)) (pop vals))]
+          (when (every? some? le-lits)
+            {:kind :order
+             :sense obj-sense
+             :vals vals
+             :le-lits (mapv int le-lits)}))
+
+        (clojure.core/= (:primary plan) :binary)
+        (let [nbits (long (:nbits plan))
+              blits (mapv #(get sym->int (->BitLit obj-expr %)) (range nbits))]
+          (when (every? some? blits)
+            {:kind :binary
+             :sense obj-sense
+             :lo (:lo plan)
+             :hi (:hi plan)
+             :bit-lits (mapv int blits)}))))))
 
 (defn- compile-fd-problem [raw-items opts]
   (b/cond
@@ -5816,7 +6450,10 @@
     (:unsat? stage1) {:unsat? true}
     :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars bool-vars]} stage1
           obj-expr' (:obj-expr stage1)
-          usage (analyze-var-usage constraints domains)
+          usage0 (analyze-var-usage constraints domains)
+          usage (if (and obj-sense (contains? domains obj-expr'))
+                  (update usage0 obj-expr' (fnil conj #{}) :order)
+                  usage0)
           plans (into {} (for [[v info] domains]
                            [v (plan-var-encoding v info (get usage v))]))
           user-fd-vars (into [] (keep (fn [[v info]] (when (:user? info) v))) domains)
@@ -5836,13 +6473,18 @@
           all-primary-vars (mapcat #(primary-sat-vars (val %)) plans)
           compiled (assoc (pb/finalize-ctx ctx) :extra-vars all-primary-vars)
           mapped (pb/compiled->int-ir compiled obj-spec)
+          sat-opt (when (and obj-sense
+                             (not (:unsat? (:ir mapped)))
+                             (empty? (:pbs (:ir mapped))))
+                    (compile-sat-opt-spec obj-sense obj-expr' plans (:sym->int mapped)))
           lazy-cuts-fn (when-not (:unsat? (:ir mapped))
-                         (compile-lazy-graph-cuts-fn lazy-graphs (:sym->int mapped) (:num-vars (:ir mapped))))]
+                         (compile-lazy-graph-cuts-fn lazy-graphs plans (:sym->int mapped) (:num-vars (:ir mapped))))]
     (assoc mapped
            :unsat? (:unsat? (:ir mapped))
            :domains domains
            :plans plans
            :graphs graphs
+           :sat-opt sat-opt
            :lazy-cuts-fn lazy-cuts-fn
            :user-fd-vars user-fd-vars
            :user-bools (:user-bools compiled))))
@@ -5927,8 +6569,10 @@
      :allow-suboptimal? if true, return best incumbent found before timeout with :optimal? false
      :strategy         Sat4j phase selection strategy (:positive, :negative, :random, :rsat,
                        :rsat-learned, :last-learned, :auto-erase, or IPhaseSelectionStrategy)
-     :graph-encoding   connectivity encoding for :hcp/:connected/:path (:auto, :eager, or :lazy;
-                       :auto uses eager ranks for n <= 128 and incremental lazy cutsets for n > 128)
+     :graph-encoding   connectivity/cycle encoding for :hcp/:connected/:path/:tree/:acyclic/:circuit/:subcircuit
+                       (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 and incremental lazy cuts for n > 128)
+     :opt-strategy     optimization strategy (:auto, :binary, or :linear; :auto uses pure-SAT binary search
+                       for single-var objectives on PB-free problems and binary PB search for large spans)
    Returns a unified map {var-key value ...} with Sat4j + encoding stats in metadata,
    or nil if unsatisfiable (or timed out)."
   ([constraints] (solve constraints nil))
@@ -5939,6 +6583,8 @@
      (:unsat? compiled) nil
      :when-let [res (pb/solve-ir (:ir compiled)
                                  (cond-> (assoc opts :objective (:int-obj compiled))
+                                   (:sat-opt compiled)
+                                   (assoc :sat-opt (:sat-opt compiled))
                                    (:lazy-cuts-fn compiled)
                                    (assoc :lazy-cuts-fn (:lazy-cuts-fn compiled))))]
      (attach-solution-meta compiled

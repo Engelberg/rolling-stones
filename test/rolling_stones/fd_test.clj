@@ -1901,3 +1901,181 @@
       (is (= :sat (:solver (meta sol))))
       (is (= (* R C) (count (:nodes sg))))
       (is (= (* R C) (count (:edges sg)))))))
+
+(deftest lazy-circuit-tree-acyclic-test
+  (testing "Lazy CEGAR matches eager solution sets for circuit, subcircuit, tree, and acyclic"
+    ;; 4-node circuit & subcircuit (direct-encoded)
+    (let [cs [(fd/in-all [:s0 :s1 :s2 :s3] 0 3) (fd/circuit [:s0 :s1 :s2 :s3])]]
+      (is (= (set (fd/solutions cs {:graph-encoding :eager}))
+             (set (fd/solutions cs {:graph-encoding :lazy}))))
+      (is (= 6 (count (fd/solutions cs {:graph-encoding :lazy})))))
+
+    (let [cs [(fd/in-all [:s0 :s1 :s2 :s3] 0 3) (fd/subcircuit [:s0 :s1 :s2 :s3])]]
+      (is (= (set (fd/solutions cs {:graph-encoding :eager}))
+             (set (fd/solutions cs {:graph-encoding :lazy}))))
+      (is (= 21 (count (fd/solutions cs {:graph-encoding :lazy})))))
+
+    ;; 4-node circuit & subcircuit with forced :binary encoding (exercises primary-literal cycle cuts)
+    (let [cs [(fd/in-all [:s0 :s1 :s2 :s3] 0 3 {:encoding :binary}) (fd/circuit [:s0 :s1 :s2 :s3])]]
+      (is (= 6 (count (fd/solutions cs {:graph-encoding :lazy})))))
+    (let [cs [(fd/in-all [:s0 :s1 :s2 :s3] 0 3 {:encoding :binary}) (fd/subcircuit [:s0 :s1 :s2 :s3])]]
+      (is (= 21 (count (fd/solutions cs {:graph-encoding :lazy})))))
+
+    ;; Undirected tree (spanning & non-spanning) and directed arborescence
+    (let [g4 [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c]]
+          dg4 [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c] [:b :d]]]
+      (doseq [c [(fd/tree g4 {:spanning true})
+                 (fd/tree g4)
+                 (fd/tree dg4 {:directed true :spanning true})
+                 (fd/acyclic g4)
+                 (fd/acyclic dg4 {:directed true})]]
+        (is (= (set (fd/solutions [c] {:graph-encoding :eager}))
+               (set (fd/solutions [c] {:graph-encoding :lazy}))))))
+
+    ;; Large 150-node sparse circuit & 200-node spanning tree (auto-lazy, pure SAT!)
+    (let [n 150
+          succs (mapv #(keyword (str "s" %)) (range n))
+          decls (for [i (range n)]
+                  (fd/in (succs i) #{(mod (inc i) n) (mod (+ i 2) n)}))
+          sol (fd/solve (conj (vec decls) (fd/circuit succs)))]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol)))))
+
+    (let [n 200
+          edges (concat (for [i (range (dec n))] [i (inc i)])
+                        (for [i (range 0 (- n 3) 3)] [i (+ i 3)]))
+          sol (fd/solve [(fd/tree edges {:spanning true})])
+          sg (fd/subgraph sol)]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol))))
+      (is (= n (count (:nodes sg))))
+      (is (= (dec n) (count (:edges sg)))))))
+
+(deftest binary-addition-and-abs-test
+  (testing "Pure-CNF 2-var and 3-var binary addition (x+y=z, x+y<=z, binary abs) emit 0 PB"
+    (let [sols (vec (fd/solutions [(fd/in :x 2 5 {:encoding :binary})
+                                   (fd/in :y 3 6 {:encoding :binary})
+                                   (fd/in :z 6 10 {:encoding :binary})
+                                   (fd/= (fd/+ :x :y) :z)]))
+          exp (into #{}
+                    (for [x (range 2 6) y (range 3 7) z (range 6 11)
+                          :when (= (+ x y) z)]
+                      {:x x :y y :z z}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; fd/abs on signed binary var [-5..5] stays pure :sat (0 PB!)
+    (let [sols (vec (fd/solutions [(fd/in :x -5 5 {:encoding :binary})
+                                   (fd/in :a 0 5 {:encoding :binary})
+                                   (fd/= :a (fd/abs :x))]))
+          exp (into #{} (for [x (range -5 6)] {:x x :a (Math/abs (long x))}))]
+      (is (= 11 (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Variable-duration disjunctive on binary vars stays pure :sat!
+    (let [sol (fd/solve [(fd/in-all [:s1 :s2 :s3] 0 200 {:encoding :binary})
+                         (fd/in-all [:d1 :d2 :d3] 50 70 {:encoding :binary})
+                         (fd/disjunctive [:s1 :s2 :s3] [:d1 :d2 :d3])])]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol)))))))
+
+(deftest bool-sum-pure-cnf-and-binary-opt-test
+  (testing "fd/count and fd/nvalue with variable cnt compile to pure :sat (totalizer & adder tree)"
+    ;; Small order-encoded cnt (totalizer)
+    (let [xs [:x0 :x1 :x2 :x3]
+          sols (vec (fd/solutions [(fd/in-all xs 0 2)
+                                   (fd/in :c 0 4)
+                                   (fd/count xs 1 :c)]))
+          exp (into #{}
+                    (for [a [0 1 2] b [0 1 2] c [0 1 2] d [0 1 2]]
+                      {:x0 a :x1 b :x2 c :x3 d :c (count (filter #(= 1 %) [a b c d]))}))]
+      (is (= 81 (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Binary-encoded cnt (balanced binary adder tree)
+    (let [xs [:x0 :x1 :x2 :x3]
+          sols (vec (fd/solutions [(fd/in-all xs 0 2)
+                                   (fd/in :c 0 4 {:encoding :binary})
+                                   (fd/count xs 1 :c)]))]
+      (is (= 81 (count sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; fd/nvalue with variable cnt stays pure :sat
+    (let [xs [:a :b :c]
+          sols (vec (fd/solutions [(fd/in-all xs 1 3)
+                                   (fd/in :nv 1 3)
+                                   (fd/nvalue xs :nv)]))]
+      (is (= 27 (count sols)))
+      (is (= :sat (:solver (meta (first sols)))))))
+
+  (testing "Pure-SAT binary-search optimization on :order and :binary single-var objectives"
+    ;; Order-encoded min & max in pure MiniSat (0 PB!)
+    (let [cs [(fd/in :x 0 50) (fd/in :y 0 50) (fd/>= :x 13) (fd/<= :x 37)]
+          s-min (fd/solve cs {:minimize :x})
+          s-max (fd/solve cs {:maximize :x})]
+      (is (= 13 (:x s-min) (:objective (meta s-min))))
+      (is (= 37 (:x s-max) (:objective (meta s-max))))
+      (is (= :sat (:solver (meta s-min))))
+      (is (= :sat (:solver (meta s-max)))))
+
+    ;; Large binary-encoded :count maximization via adder tree + pure-SAT binary search!
+    (let [n 200
+          bs (mapv #(keyword (str "b" %)) (range n))
+          ;; Forbid adjacent trues -> max count on path of 200 nodes is 100
+          no-adj (for [i (range (dec n))] (sat/OR (sat/! (bs i)) (sat/! (bs (inc i)))))
+          sol (fd/solve (into [(fd/in :cnt 0 n {:encoding :binary})
+                               (fd/= (fd/sum (mapv fd/bool->int bs)) :cnt)]
+                              no-adj)
+                        {:maximize :cnt})]
+      (is (= 100 (:cnt sol) (:objective (meta sol))))
+      (is (= :sat (:solver (meta sol))))
+      (is (= 0 (:pb-constraints (meta sol))))))
+
+  (testing "PB binary-search optimization matches linear PB optimization"
+    (let [cs [(fd/in-all [:x :y :z] 0 100)
+              (fd/<= (fd/+ (fd/* 3 :x) (fd/* 5 :y) (fd/* 7 :z)) 250)]
+          obj (fd/+ (fd/* 4 :x) (fd/* 7 :y) (fd/* 11 :z))
+          s-lin (fd/solve cs {:maximize obj :opt-strategy :linear})
+          s-bin (fd/solve cs {:maximize obj :opt-strategy :binary})]
+      (is (= (:objective (meta s-lin)) (:objective (meta s-bin))))
+      (is (true? (:optimal? (meta s-bin)))))))
+
+(deftest diffn-cell-occupancy-test
+  (testing "Redundant 2D cell-occupancy preserves exact solution set and solves tight tiling fast"
+    ;; Exhaustive 3x3 check: three 1x2 / 2x1 / 1x1 rects inside 3x3
+    (let [sols (vec (fd/solutions [(fd/in :x0 0 1) (fd/in :y0 0 2)
+                                   (fd/in :x1 0 2) (fd/in :y1 0 1)
+                                   (fd/in :x2 0 2) (fd/in :y2 0 2)
+                                   (fd/diffn [:x0 :x1 :x2] [:y0 :y1 :y2] [2 1 1] [1 2 1])]))
+          overlap? (fn [[x1 y1 w1 h1] [x2 y2 w2 h2]]
+                     (not (or (<= (+ x1 w1) x2) (<= (+ x2 w2) x1)
+                              (<= (+ y1 h1) y2) (<= (+ y2 h2) y1))))
+          exp (into #{}
+                    (for [x0 [0 1] y0 [0 1 2]
+                          x1 [0 1 2] y1 [0 1]
+                          x2 [0 1 2] y2 [0 1 2]
+                          :let [r0 [x0 y0 2 1] r1 [x1 y1 1 2] r2 [x2 y2 1 1]]
+                          :when (and (not (overlap? r0 r1))
+                                     (not (overlap? r0 r2))
+                                     (not (overlap? r1 r2)))]
+                      {:x0 x0 :y0 y0 :x1 x1 :y1 y1 :x2 x2 :y2 y2}))]
+      (is (= (count exp) (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Tight 6x6 exact tiling with 9 rectangles (sum of areas = 36)
+    (let [rects [[3 3] [3 2] [3 1] [2 2] [2 2] [2 1] [2 1] [1 2] [1 2]]
+          n (count rects)
+          xs (mapv #(keyword (str "x" %)) (range n))
+          ys (mapv #(keyword (str "y" %)) (range n))
+          decls (mapcat (fn [i [w h]]
+                          [(fd/in (xs i) 0 (- 6 w))
+                           (fd/in (ys i) 0 (- 6 h))])
+                        (range n) rects)
+          sol (fd/solve (conj (vec decls)
+                              (fd/diffn xs ys (mapv first rects) (mapv second rects))))]
+      (is (some? sol))
+      (is (= :sat (:solver (meta sol)))))))
