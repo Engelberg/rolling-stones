@@ -336,8 +336,18 @@ The rolling-stones.fd namespace (fd stands for "finite domain") is the home for 
 (require '[rolling-stones.fd :as fd])
 ```
 
+### Setting up the bounds for your variables
 
+As with the other rolling-stones functions, variables in fd can be represented by any Clojure data. Most commonly, your variables will be symbols (e.g., :x), or coordinates (e.g, [5 7], or vectors representing subscripted variables (e.g., [:a 1] denoting a_1), but it's totally up to you what you choose to be your variables.
 
+To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which work very similarly to the solvers you've already seen, but they can handle constraints on integer variables as well as Booleans.
+
+With Boolean variables, you could just start using them in logical formulas because it was implicit from their usage that they were true/false variables. However, with integer variables, it is important for your declarative model to contain some information about the range of integers for each variable. Here are some ways to do that:
+
+- `(fd/in :x 1 5)` - declares :x as an integer variable ranging from 1 to 5.
+- `(fd/in :x #{2 3 5})` - :x must be either 2, 3, or 5
+- `(fd/in-all [:x :y :z] 1 10)` - declares :x, :y, and :z as ranging from 1 to 10
+- `(fd/in-all [:x :y :z] #{10 20 30})` - declares :x, :y, and :z to be 10, 20, or 30.
 
 ## License
 
