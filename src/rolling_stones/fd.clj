@@ -222,15 +222,25 @@
       (->FDAdd v))))
 
 (defn scalar-product
-  "Weighted sum sum(c_i * expr_i) for integer coeffs and FD expressions."
-  [coeffs exprs]
-  (let [cs (vec coeffs)
-        es (vec exprs)]
-    (when (not= (clojure.core/count cs) (clojure.core/count es))
-      (throw (ex-info "scalar-product requires equal-length coeffs and exprs"
-                      {:coeffs-count (clojure.core/count cs)
-                       :exprs-count (clojure.core/count es)})))
-    (->FDScalarProd cs es)))
+  "Weighted sum sum(c_i * expr_i) for integer coeffs and FD expressions.
+   Arities:
+     (fd/scalar-product [[c1 e1] [c2 e2] ...])  ; paired [coeff expr] terms (matching pb/<=)
+     (fd/scalar-product coeffs exprs)           ; parallel sequences of coeffs and exprs"
+  ([weighted-exprs]
+   (let [pairs (vec weighted-exprs)]
+     (doseq [p pairs]
+       (when-not (and (sequential? p) (clojure.core/= (clojure.core/count p) 2))
+         (throw (ex-info "1-arg scalar-product expects a sequence of [coeff expr] pairs"
+                         {:term p}))))
+     (->FDScalarProd (mapv first pairs) (mapv second pairs))))
+  ([coeffs exprs]
+   (let [cs (vec coeffs)
+         es (vec exprs)]
+     (when (not= (clojure.core/count cs) (clojure.core/count es))
+       (throw (ex-info "scalar-product requires equal-length coeffs and exprs"
+                       {:coeffs-count (clojure.core/count cs)
+                        :exprs-count (clojure.core/count es)})))
+     (->FDScalarProd cs es))))
 
 (defn bool->int
   "Coerce a Boolean symbolic variable or Boolean formula into a 0/1 integer expression."

@@ -106,6 +106,13 @@
                          (fd/= (fd/- :x) 4)
                          (fd/= (fd/scalar-product [2 -3] [:x :y]) 1)])]
       ;; x = -4, 2*(-4) - 3*y = 1 => -3y = 9 => y = -3
+      (is (= {:x -4 :y -3} sol)))
+
+    ;; 1-arg paired [[coeff expr] ...] form (matching pb/<=)
+    (let [sol (fd/solve [(fd/in :x -10 10)
+                         (fd/in :y -10 10)
+                         (fd/= (fd/- :x) 4)
+                         (fd/= (fd/scalar-product [[2 :x] [-3 :y]]) 1)])]
       (is (= {:x -4 :y -3} sol)))))
 
 (deftest reified-relations-and-hybrid-logic-test
