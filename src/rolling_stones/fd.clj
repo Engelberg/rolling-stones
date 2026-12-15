@@ -126,7 +126,7 @@
   "Declare a finite-domain integer variable.
    Arities:
      (fd/in var-key vals)            ; sparse discrete domain (set or seq of ints)
-     (fd/in var-key vals opts)       ; sparse domain with options {:encoding :direct|:binary}
+     (fd/in var-key vals opts)       ; sparse domain with options {:encoding :direct|:order|:binary}
      (fd/in var-key lo hi)           ; contiguous inclusive integer range [lo, hi]
      (fd/in var-key lo hi opts)      ; contiguous range with options"
   ([var-key vals]

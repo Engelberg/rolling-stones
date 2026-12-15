@@ -152,7 +152,8 @@
 (defn solve
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints) and optional timeout (ms) or options map (supporting
-   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   :timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {int-lit weight} or a collection of int literals.
    Returns solution vector or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-pb clauses))
@@ -171,7 +172,8 @@
 (defn solutions
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints) and optional timeout (ms) or options map (supporting
-   :timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   :timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    When :minimize or :maximize is given, lazily enumerates all optimal solutions.
    Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-pb clauses))
@@ -194,8 +196,9 @@
 (defn solve-symbolic-cnf
   "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
-   timeout (ms) or options map (supporting :timeout, :timeout-atom, :minimize,
-   :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   timeout (ms) or options map (supporting :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy),
+   or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {literal weight} or a collection of literals.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-symbolic-pb clauses {:formula-mode? false}))
@@ -216,8 +219,9 @@
 (defn solutions-symbolic-cnf
   "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
    and/or PBConstraints over arbitrary Clojure data and ! literals) and optional
-   timeout (ms) or options map (supporting :timeout, :timeout-atom, :minimize,
-   :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   timeout (ms) or options map (supporting :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy),
+   or timeout + timeout-atom.
    When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
    Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-symbolic-pb clauses {:formula-mode? false}))
@@ -234,7 +238,9 @@
         :args (s/cat :formula-or-formulas
                      (s/alt :single-formula (s/or :formula ::symbolic-formula
                                                   :constraint ::constraint
-                                                  :pb-constraint ::pb-constraint)
+                                                  :pb-constraint ::pb-constraint
+                                                  :boolean boolean?
+                                                  :var (complement sequential?))
                             :multiple-formulas (s/coll-of any? :into ()))
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
@@ -242,11 +248,11 @@
 
 (defn solve-symbolic-formula
   "Takes a symbolic formula or collection of formulas, cardinality constraints,
-   and/or PBConstraints built with AND, OR, XOR, IFF, NAND, NOR, IMP, NOT,
+   and/or PBConstraints built with AND, OR, XOR, IFF, NAND, NOR, IMP, IF-ELSE, COND, NOT,
    at-most, at-least, exactly, and arbitrary Clojure variables.
    Supports nested/reified cardinality and PB constraints, plus optional timeout (ms),
-   options map (:timeout, :timeout-atom, :minimize, :maximize, :solver-fn, :strategy),
-   or timeout + timeout-atom.
+   options map (:timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
+   :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {formula-or-literal weight} or a collection of literals/formulas.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([wffs] (pb/solve-symbolic-pb wffs {:formula-mode? true}))
@@ -259,7 +265,9 @@
         :args (s/cat :formula-or-formulas
                      (s/alt :single-formula (s/or :formula ::symbolic-formula
                                                   :constraint ::constraint
-                                                  :pb-constraint ::pb-constraint)
+                                                  :pb-constraint ::pb-constraint
+                                                  :boolean boolean?
+                                                  :var (complement sequential?))
                             :multiple-formulas (s/coll-of any? :into ()))
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
@@ -268,7 +276,8 @@
 (defn solutions-symbolic-formula
   "Takes a symbolic formula or collection of formulas, cardinality constraints,
    and/or PBConstraints and optional timeout (ms), options map (supporting :timeout,
-   :timeout-atom, :minimize, :maximize, :solver-fn, :strategy), or timeout + timeout-atom.
+   :timeout-on-conflicts, :timeout-atom, :minimize, :maximize, :allow-suboptimal?,
+   :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
    Returns lazy sequence of distinct solutions. Stats attached as metadata."
   ([wffs] (pb/solutions-symbolic-pb wffs {:formula-mode? true}))

@@ -70,7 +70,6 @@ A variety of statistics about the solving process are attached as metadata to th
  :learned-literals 0}
 ```
 
-
 We can get all the true combinations as follows:
 
 ```clojure
@@ -78,16 +77,12 @@ We can get all the true combinations as follows:
 ([1 -2 -3] [1 2 -3] [1 2 3])
 ```
 
-Both functions take an optional second argument, the timeout in milliseconds.  If you need to know when and whether a timeout has occurred, you can pass in an optional third argument, an atom which will be set to true upon timeout.
-
-Keep in mind that `solutions` produces a lazy sequence, so if you specify a timeout, you need to do something to force the evaluation of the lazy sequence before the timeout occurs.
-
-Another point to be aware of relating to timeouts: due to the architecture of SAT4J, if you specify a timeout, the solver is not eligible for garbage collection until the timeout time has elapsed, because SAT4J creates a separate timer process that holds a reference to the solver. This could be an issue if you solve a lot of small problems rapidly, each with a long timeout. If this poses a problem for you, you can bind the dynamic variable `*timeout-on-conflicts*` to true when invoking your solver, which causes the timeout integer to be interpreted as a limit on the number of conflicts encountered in the solving process, rather than a number of milliseconds -- conflict-based timeouts do not have this GC caveat. Conflict-based timeouts are also useful in scenarios that require reproducible results across different platforms.
+Both functions take an optional second argument, an options map, which offer various ways of controlling or restricting the solving process, such as a timeout after a certain number of milliseconds. These options will be described in more detail below.
 
 Unsatisfiable formulas return nil:
 
 ```clojure
-=> (solve [[1] [-1]])
+=> (sat/solve [[1] [-1]])
 nil
 ```
 
@@ -239,7 +234,7 @@ Internally, `!` is just a constructor that builds a Not record, and I've tweaked
 
 ```clojure
 => (! :x)
-#rolling_stones.core.Not{:literal :x}
+#rolling_stones.sat.Not{:literal :x}
 ```
 
 So as you can see, the contents of the Not are stored in a field called `:literal`, so if you need to extract the contents out of a Not, that's one way to do it (we'll see another way in a moment that doesn't require knowing the internal representation of Not).
@@ -391,7 +386,7 @@ The rolling-stones.fd namespace (fd stands for "finite domain") is the home for 
 
 As with the other rolling-stones functions, variables in fd can be represented by any Clojure data. Most commonly, your variables will be symbols (e.g., :x), or coordinates (e.g, [5 7], or vectors representing subscripted variables (e.g., [:a 1] denoting a_1), but it's totally up to you what you choose to be your variables.
 
-To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which are rolling-stones' most sophisticated solvers. They process symbolic formulas similarly to `sat/solve-symbolic-formula` and `sat/solutions-symbolic-formula, respectively, but they can handle constraints on integer variables as well as Booleans.
+To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which are rolling-stones' most sophisticated solvers. They process symbolic formulas similarly to `sat/solve-symbolic-formula` and `sat/solutions-symbolic-formula`, respectively, but they can handle constraints on integer variables as well as Booleans.
 
 When working with Boolean variables, you can just start using them in logical formulas because it is implicit from their usage that they were true/false variables. However, with integer variables, it is important for your declarative model to contain some information establishing the range of integers for each variable. Here are some ways to do that:
 
@@ -484,7 +479,7 @@ More commonly, you'll take advantage of comparators returning Boolean variables 
 {:x 5, :y 1, :z 3}
 ```
 
-When working with Boolean variables and comparator outputs in fd's solvers, all formula building constructors and the logical constraints `exactly`, `at-least`, and `at-most` behave exactly as they did in core's solvers. 
+When working with Boolean variables and comparator outputs in fd's solvers, all formula building constructors and the logical constraints `exactly`, `at-least`, and `at-most` behave exactly as they did in core's solvers.
 
 ### Minimize/Maximize
 
@@ -741,7 +736,7 @@ rolling-stones.fd/assignment
 
 Channels two equal-length vectors of FD variables so that they represent inverse permutations of each other: `xs[i] = j` if and only if `ys[j] = i` (which also implies both `xs` and `ys` are `all-different`).
 
-**Good for:** Dual-viewpoint modeling in permutation and matching problems â for instance, tracking both "which job worker `i` does" (`xs`) and "which worker is assigned to job `j`" (`ys`), or both "which value is in position `i`" and "where value `j` is located" in ordering puzzles.
+**Good for:** Dual-viewpoint modeling in permutation and matching problems — for instance, tracking both "which job worker `i` does" (`xs`) and "which worker is assigned to job `j`" (`ys`), or both "which value is in position `i`" and "where value `j` is located" in ordering puzzles.
 
 ```clojure
 ;; 3 workers (:w0..:w2) matched 1-to-1 with 3 jobs (:j0..:j2)
@@ -771,7 +766,7 @@ rolling-stones.fd/table-notin
 
 Extensional constraints that directly specify the exact list of allowed (`table-in`) or forbidden (`table-notin`) value combinations for a tuple of FD expressions.
 
-**Good for:** Arbitrary business rules that don't have a neat algebraic formula â product configuration compatibility matrices, tiered pricing/tax tables, valid state transitions, and crossword/word-list constraints.
+**Good for:** Arbitrary business rules that don't have a neat algebraic formula — product configuration compatibility matrices, tiered pricing/tax tables, valid state transitions, and crossword/word-list constraints.
 
 ```clojure
 ;; Only specific [size color] combinations are in stock
@@ -842,7 +837,7 @@ rolling-stones.fd/lex<
 
 Compare two equal-length vectors of FD expressions dictionary-style: at the first index `i` where `xs[i] != ys[i]`, `xs[i] < ys[i]` must hold (and `lex<` forbids the two vectors from being completely equal).
 
-**Good for:** Breaking row and column symmetry in 2D matrix models â sports league scheduling, Balanced Incomplete Block Designs (BIBD), social golfer problems, and timetable grids where swapping two rows or columns produces an identical schedule.
+**Good for:** Breaking row and column symmetry in 2D matrix models — sports league scheduling, Balanced Incomplete Block Designs (BIBD), social golfer problems, and timetable grids where swapping two rows or columns produces an identical schedule.
 
 ```clojure
 => (fd/solutions [(fd/in-all [:a1 :a2 :b1 :b2] 0 1)
@@ -999,7 +994,7 @@ rolling-stones.fd/disjunctive
    `durations` do not overlap on a unary resource (zero-duration tasks do not overlap).
 ```
 
-Ensures that a set of tasks (given by their start-time expressions and durations) never overlap in time on a single exclusive resource â for every pair of tasks `i` and `j`, either task `i` finishes before task `j` starts (`starts[i] + durations[i] <= starts[j]`) or vice versa.
+Ensures that a set of tasks (given by their start-time expressions and durations) never overlap in time on a single exclusive resource — for every pair of tasks `i` and `j`, either task `i` finishes before task `j` starts (`starts[i] + durations[i] <= starts[j]`) or vice versa.
 
 **Good for:** Single-machine scheduling, job-shop scheduling (one `disjunctive` per machine), meeting-room booking, and 1D interval packing.
 
@@ -1137,13 +1132,13 @@ rolling-stones.fd/automaton-intersect
 
 `rolling-stones.fd` provides two complementary families of graph and routing constraints:
 
-1. **Subgraph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`)** operate directly on graphs specified in [Ubergraph](https://github.com/Engelberg/ubergraph#usage)-style init formats â edge vectors `[[:a :b] [:a :c] [:b :c]]`, adjacency maps `{:a [:b :c], :b [:c]}`, or edge maps `{:src :a :dest :b ...}` (including Ubergraph's own `(uber/edges g)` output, with no dependency on Ubergraph). The constraints also can consume init formats with weighted edges to define the graph, but the constraints do not utilize the weight information.
+1. **Subgraph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`)** operate directly on graphs specified in [Ubergraph](https://github.com/Engelberg/ubergraph#usage)-style init formats — edge vectors `[[:a :b] [:a :c] [:b :c]]`, adjacency maps `{:a [:b :c], :b [:c]}`, or edge maps `{:src :a :dest :b ...}` (including Ubergraph's own `(uber/edges g)` output, with no dependency on Ubergraph). The constraints also can consume init formats with weighted edges to define the graph, but the constraints do not utilize the weight information.
    - By default, **each node `v` and each edge `[u v]` is its own Boolean decision variable** in the model (true iff included in the selected subgraph), so you can add constraints based on edge weights directly with `fd/scalar-product` or add logical constraints like `(IMP [:a :b] (NOT [:c :d]))`.
    - All five subgraph constraints share a uniform options map:
-     - `:directed` â `false` (default, undirected) or `true` (directed)
-     - `:multigraph` â `false` (default) or `true` (allow parallel edges with distinguishing third elements/attribute maps)
-     - `:spanning` â `false` (default), `true` (all nodes must be included), or a collection/set of required nodes
-     - `:node-var-fn` / `:edge-var-fn` â optional functions to customize the Boolean variables associated with the nodes and edges (useful, e.g., when combining two subgraphs over the same underlying graph)
+     - `:directed` — `false` (default, undirected) or `true` (directed)
+     - `:multigraph` — `false` (default) or `true` (allow parallel edges with distinguishing third elements/attribute maps)
+     - `:spanning` — `false` (default), `true` (all nodes must be included), or a collection/set of required nodes
+     - `:node-var-fn` / `:edge-var-fn` — optional functions to customize the Boolean variables associated with the nodes and edges (useful, e.g., when combining two subgraphs over the same underlying graph)
    - Helper functions let you inspect variables before solving (`fd/node-vars`, `fd/edge-vars`, `fd/graph-vars`) and cleanly extract the selected subgraph afterward (`fd/subgraph`, `fd/subgraphs`, and `fd/subgraph-inits` for feeding straight into `(apply uber/graph ...)`).
 2. **Successor-variable cycle constraints (`circuit`, `subcircuit`)** model single-cycle routing using FD integer variables where `succs[i]` gives the next node visited after node `i`.
 
@@ -1328,7 +1323,7 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
 ## FD Solver API Summary
 
 * Declaring variables
-  + `in`, `in-all` to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional `{:encoding :direct|:binary}` hint)
+  + `in`, `in-all` to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional `{:encoding :direct|:order|:binary}` hint)
   + `bool`, `bool-all` to declare Boolean variables usable directly in arithmetic and logic
   + `bool->int` to coerce a Boolean variable or formula into a 0/1 integer expression
 * Arithmetic & Aggregation Expressions
@@ -1346,7 +1341,7 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
   + Sequences & regular expressions: `regular`, `string->automaton`, `automaton-cat`, `automaton-union`, `automaton-intersect`
   + Graphs, paths & circuits: `connected`, `acyclic`, `tree`, `path`, `hcp`, `circuit`, `subcircuit`
 * Solving & Diagnostics
-  + `solve` returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports `:timeout`, `:timeout-atom`, `:minimize`, `:maximize`, `:allow-suboptimal?`, `:strategy`, `:opt-strategy`, `:graph-encoding`
+  + `solve` returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:minimize`, `:maximize`, `:allow-suboptimal?`, `:strategy`, `:opt-strategy`, `:graph-encoding`
   + `solutions` returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when `:minimize` or `:maximize` is given)
   + `stats` compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
   + Call `clojure.core/meta` on any solution to inspect solver statistics (plus `:objective` and `:optimal?` when optimizing)
@@ -1366,7 +1361,7 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
 
 ## License
 
-Copyright Â© 2016 Mark Engelberg
+Copyright © 2016 Mark Engelberg
 
 Distributed under the Eclipse Public License either version 1.0 or (at
 your option) any later version.

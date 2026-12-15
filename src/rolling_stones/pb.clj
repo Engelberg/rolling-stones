@@ -1800,8 +1800,8 @@
 
 (defn solve-pb
   "Solve integer-level clauses, cardinality constraints, and PBConstraints.
-   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?.
+   Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
    Returns vector of integer literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-pb items nil))
   ([items opts]
@@ -1815,8 +1815,8 @@
 (defn solutions-pb
   "Return lazy sequence of all solutions (or all optimal solutions when :minimize
    or :maximize is specified) to integer-level PB/CNF items.
-   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?, :block-vars, :solver-fn, :strategy."
+   Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :block-vars, :solver-fn, :strategy."
   ([items] (solutions-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
@@ -1961,8 +1961,8 @@
 (defn solve-symbolic-pb
   "Solve symbolic CNF clauses, cardinality constraints, PBConstraints, and
    rolling-stones.sat formulas (including nested/reified cardinality and PB).
-   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?, :formula-mode?, :solver-fn, :strategy.
+   Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :formula-mode?, :solver-fn, :strategy.
    Returns vector of symbolic literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-symbolic-pb items nil))
   ([items opts]
