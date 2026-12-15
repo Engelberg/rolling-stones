@@ -2770,3 +2770,70 @@
                             (fd/nth [5 7] :i {:base (inc' hi)})))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer"
                             (fd/element :i [5 7] 5 {:base false}))))))
+
+(deftest division-product-bounds-test
+  (testing "#41: Incompatible quotient and divisor extrema must not overflow the product"
+    (let [large 100000000000000
+          x 100000]
+      (doseq [[op target] [[fd/quot 0] [fd/rem x] [fd/mod x]]
+              n [16 17]]
+        (let [ys (conj (vec (range 1 n)) large)
+              solve-for (fn [ds]
+                          (fd/solutions [(fd/in :x x x) (fd/in :y ds)
+                                         (fd/= (op :x :y) target)]))]
+          (is (= #{{:x x :y large}}
+                 (set (mapcat #(solve-for [%]) ys))
+                 (set (solve-for ys))))))))
+  (testing "A zero divisor remains possible only when the quotient is guarded"
+    (let [ys (conj (vec (range 17)) -100000000000000)
+          items [(fd/in :y ys)]
+          zero-q (fd/= (fd/quot 100000 :y) 0)]
+      (is (= #{{:y -100000000000000}} (set (fd/solutions (conj items zero-q)))))
+      (is (= #{{:y 0} {:y -100000000000000}}
+             (set (fd/solutions (conj items (IMP (fd/!= :y 0) zero-q))))))))
+  (testing "Contiguous divisors can also have incompatible extrema"
+    (is (= #{{:y 1} {:y 7}}
+           (set (fd/solutions [(fd/in :y 1 17) (fd/= (fd/rem Long/MAX_VALUE :y) 0)])))))
+  (testing "A large range uses the division bounds before membership narrows the divisor"
+    (doseq [[op reference] [[fd/quot quot] [fd/rem rem] [fd/mod mod]]
+            x [100000 -100000]]
+      (let [ys [-7 0 7]
+            target (reference x 7)
+            expected (set (for [y ys :when (or (zero? y) (= target (reference x y)))]
+                            {:y y}))]
+        (is (= expected
+               (set (fd/solutions [(fd/in :y -100000000000000 100000000000000)
+                                   (fd/member :y ys)
+                                   (IMP (fd/!= :y 0) (fd/= (op x :y) target))])))))))
+  (testing "Independent multiplication still checks its full range"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                          (fd/solve [(fd/in :x 1 100000) (fd/in :y 1 100000000000000)
+                                     (fd/= (fd/* :x :y) 0)])))))
+
+(deftest lazy-circuit-min-base-test
+  (testing "#42: Successor offsets are representable even when the base cannot be negated"
+    (let [lo Long/MIN_VALUE
+          pair [(fd/in-all [:a :b] lo (inc lo)) (fd/circuit [:a :b] {:base lo})]]
+      (is (= {:a (inc lo) :b lo} (fd/solve pair {:graph-encoding :lazy})))
+      (doseq [[op expected] [[fd/circuit 6] [fd/subcircuit 21]]
+              enc [:direct :order :binary]]
+        (let [items [(fd/in :a lo (+ lo 3) {:encoding enc})
+                     (fd/in-all [:b :c :d] lo (+ lo 3) {:encoding :order})
+                     (op [:a :b :c :d] {:base lo})]
+              eager (set (fd/solutions items {:graph-encoding :eager}))
+              lazy-sols (vec (take (inc expected) (fd/solutions items {:graph-encoding :lazy})))]
+          (is (= expected (count eager) (count lazy-sols)))
+          (is (= eager (set lazy-sols))))))))
+
+(deftest isolated-node-inits-test
+  (testing "#43: Export isolated nil and false labels without dropping or duplicating nodes"
+    (let [opts {:spanning true :node-var-fn #(vector :node %)}]
+      (doseq [label [nil false]]
+        (let [c (fd/connected [label] opts)
+              sol (fd/solve [c])]
+          (is (= [label] (fd/subgraph-inits sol) (fd/subgraph-inits c sol)))
+          (is (= (fd/subgraph sol)
+                 (fd/subgraph (fd/solve [(fd/connected (fd/subgraph-inits sol) opts)]))))))
+      (let [c (fd/connected [[nil :b]] opts)
+            sol (fd/solve [c])]
+        (is (= [[nil :b]] (fd/subgraph-inits sol) (fd/subgraph-inits c sol)))))))

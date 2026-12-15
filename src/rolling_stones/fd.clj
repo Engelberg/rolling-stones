@@ -2237,9 +2237,11 @@
     (zero? y-hi) [y-lo -1]
     :else [y-lo -1 1 y-hi]))
 
+(def ^:private direct-threshold 64)
+
 (defn- divisor-domain-info
   "Analyze divisor linear expression `y-lin` given `dm`, using exact discrete values when
-   `y-lin` is an affine function of a single variable with a `:set` or small (<= 16) domain.
+   `y-lin` is an affine function of one variable with a sparse or small domain.
    Returns {:y-lo :y-hi :y-cands :may-be-zero? :straddles-zero? :discrete-nonzeros}."
   [y-lin dm]
   (let [vc (:var-coeffs y-lin)
@@ -2249,7 +2251,7 @@
                      (let [[[v c]] (seq vc)
                            d (:dom (get dm v))]
                        (when (or (clojure.core/= (:kind d) :set)
-                                 (clojure.core/<= (dom-size d) 16))
+                                 (clojure.core/<= (dom-size d) direct-threshold))
                          [c d])))]
     (if single-dom
       (let [[c d] single-dom
@@ -2267,8 +2269,7 @@
          :y-cands y-cands
          :may-be-zero? may-be-zero?
          :straddles-zero? (boolean (and (seq negs) (seq poss)))
-         :discrete-nonzeros (when (clojure.core/<= (clojure.core/count nonzeros) 16)
-                              (vec (sort nonzeros)))})
+         :discrete-nonzeros nonzeros})
       (let [[y-lo y-hi] (linear-bounds y-lin dm)
             y-cands (nonzero-divisor-cands y-lo y-hi)
             may-be-zero? (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))]
@@ -2278,6 +2279,40 @@
          :may-be-zero? may-be-zero?
          :straddles-zero? (and (clojure.core/< y-lo 0) (clojure.core/< 0 y-hi))
          :discrete-nonzeros nil}))))
+
+(defn- division-equation
+  "Post q*y + r = x without assuming q and y can independently reach their extrema."
+  [x y q r {:keys [y-lo y-hi discrete-nonzeros may-be-zero?]}
+   [prod-lo prod-hi] guarded? dm fresh-aux-fd]
+  (let [q-dom (:dom (get dm q))
+        wide? (some (fn [v] (not (clojure.core/<= Long/MIN_VALUE v Long/MAX_VALUE)))
+                    (for [a [(dom-min q-dom) (dom-max q-dom)] b [y-lo y-hi]] (*' a b)))
+        equation (fn [prod] (->FDRel := (+ prod r) x))]
+    (cond
+      (clojure.core/= y-lo y-hi)
+      [dm [(equation (->FDMul [y-lo q]))]]
+
+      ;; Keep the usual small-domain fast path. For a wide product, splitting
+      ;; on the actual discrete values avoids allocating a product variable.
+      (and discrete-nonzeros
+           (or wide? (clojure.core/<= (clojure.core/count discrete-nonzeros) 16)))
+      [dm (mapv (fn [v] (sat/IMP (->FDRel := y v) (equation (->FDMul [v q]))))
+                discrete-nonzeros)]
+
+      :else
+      (let [[prod dm' cs]
+            (if wide?
+              ;; Include zero because truncation gives q=0 when |x| < |y|,
+              ;; and because guarded division can leave the multiplier active at y=0.
+              (let [[lo hi] (check-long-bounds (min 0 prod-lo) (max 0 prod-hi) "fd/*")
+                    [vy dm1 extra] (ensure-fd-var y dm fresh-aux-fd)
+                    [p dm2] (fresh-aux-fd (dom-from-range lo hi) dm1)]
+                [p dm2 (conj extra (->FDMulConstr p q vy))])
+              (hoist-mul q y dm fresh-aux-fd))
+            eq (equation prod)]
+        [dm' (conj cs (if (and guarded? may-be-zero?)
+                        (sat/IMP (->FDRel :!= y 0) eq)
+                        eq))]))))
 
 (defn- hoist-quot-rem
   "Hoist truncating (quot x' y') or (rem x' y') into auxiliary FD vars + defining constraints.
@@ -2313,7 +2348,7 @@
 
       :else
       (let [[x-lo x-hi] (linear-bounds x-lin dm)
-            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero? discrete-nonzeros]}
+            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero?] :as divisor}
             (divisor-domain-info y-lin dm)]
         (if (empty? y-cands)
           [0 dm [] [false]]
@@ -2332,26 +2367,9 @@
                 [r dm2] (fresh-aux-fd (dom-from-range r-lo r-hi) dm1)
                 _ (do (cse-put! [:quot x-lin y-lin] [q defs])
                       (cse-put! [:rem x-lin y-lin] [r defs]))
-                ;; Equation: q * y' + r = x' (linear if y' constant or small discrete set!)
-                [dm3 base-cs]
-                (cond
-                  yc
-                  (let [eq-rel (->FDRel := (+ (->FDMul [yc q]) r) x')]
-                    [dm2 [eq-rel]])
-
-                  discrete-nonzeros
-                  [dm2 (mapv (fn [yv]
-                               (sat/IMP (->FDRel := y' yv)
-                                        (->FDRel := (+ (->FDMul [yv q]) r) x')))
-                             discrete-nonzeros)]
-
-                  :else
-                  (let [[prod dm3 cs-mul] (hoist-mul q y' dm2 fresh-aux-fd)
-                        eq-rel (->FDRel := (+ prod r) x')
-                        eq-cs (if (and guarded? may-be-zero?)
-                                (sat/IMP (->FDRel :!= y' 0) eq-rel)
-                                eq-rel)]
-                    [dm3 (conj cs-mul eq-cs)]))
+                ;; Truncation puts q*y between x and zero.
+                [dm3 base-cs] (division-equation x' y' q r divisor [x-lo x-hi]
+                                                 guarded? dm2 fresh-aux-fd)
                 mixed-sign? (or may-be-zero? straddles-zero?)
                 cs (cond-> base-cs
                      ;; Remainder sign matches x when x straddles 0
@@ -2406,7 +2424,7 @@
 
       :else
       (let [[x-lo x-hi] (linear-bounds x-lin dm)
-            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero? discrete-nonzeros]}
+            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero?] :as divisor}
             (divisor-domain-info y-lin dm)]
         (if (empty? y-cands)
           [0 dm [] [false]]
@@ -2421,25 +2439,10 @@
                 [q dm1] (fresh-aux-fd (dom-from-range q-lo q-hi) dm)
                 [m dm2] (fresh-aux-fd (dom-from-range m-lo m-hi) dm1)
                 _ (cse-put! ck [m defs])
-                [dm3 base-cs]
-                (cond
-                  yc
-                  (let [eq-rel (->FDRel := (+ (->FDMul [yc q]) m) x')]
-                    [dm2 [eq-rel]])
-
-                  discrete-nonzeros
-                  [dm2 (mapv (fn [yv]
-                               (sat/IMP (->FDRel := y' yv)
-                                        (->FDRel := (+ (->FDMul [yv q]) m) x')))
-                             discrete-nonzeros)]
-
-                  :else
-                  (let [[prod dm3 cs-mul] (hoist-mul q y' dm2 fresh-aux-fd)
-                        eq-rel (->FDRel := (+ prod m) x')
-                        eq-cs (if (and guarded? may-be-zero?)
-                                (sat/IMP (->FDRel :!= y' 0) eq-rel)
-                                eq-rel)]
-                    [dm3 (conj cs-mul eq-cs)]))
+                ;; Floor division can round away from zero, so bound q*y by x-m.
+                [dm3 base-cs] (division-equation x' y' q m divisor
+                                                 [(-' x-lo m-hi) (-' x-hi m-lo)]
+                                                 guarded? dm2 fresh-aux-fd)
                 mixed-sign? (or may-be-zero? straddles-zero?)
                 cs (cond-> base-cs
                      (clojure.core/> y-lo 0)
@@ -3090,7 +3093,6 @@
                          (conj (sat/IFF si (sat/OR sp bi))))))
             {:fixed nil :roots roots :nonempty (peek seens) :cs cs}))))))
 
-(def ^:private direct-threshold 64)
 (def ^:private order-threshold 128)
 (def ^:private lazy-graph-threshold 128)
 
@@ -6621,7 +6623,7 @@
     (let [il (sym-lit->int (direct-eq-lit plan val))]
       (if (integer? il) [(clojure.core/- (int il))] []))
     :order
-    (let [le-prev (order-le-lit plan (dec val))
+    (let [le-prev (order-lt-lit plan val)
           gt-val (lit-not (order-le-lit plan val))
           l1 (sym-lit->int le-prev)
           l2 (sym-lit->int gt-val)]
@@ -6809,7 +6811,7 @@
                               v (if-let [cv (:const info)]
                                   cv
                                   (long (decode-fd-var-arr (:plan info) sym->int pos-arr)))]
-                          (aset next-of i (int (clojure.core/- v base)))))
+                          (aset next-of i (int (-' v base)))))
                     ^booleans seen (boolean-array n)
                     cycles (loop [i 0 acc []]
                              (if (clojure.core/< i n)
@@ -6844,7 +6846,7 @@
                                               :when (nil? (:const info))
                                               :let [p (:plan info)]
                                               val (:vals p)
-                                              :let [j (clojure.core/- (long val) base)]
+                                              :let [j (-' (long val) base)]
                                               :when (not (contains? cyc-set j))
                                               :let [il (sym-lit->int (direct-eq-lit p (long val)))]
                                               :when (integer? il)]
@@ -6872,7 +6874,7 @@
                                                 :when (nil? (:const info))
                                                 :let [p (:plan info)]
                                                 val (:vals p)
-                                                :let [j (clojure.core/- (long val) base)]
+                                                :let [j (-' (long val) base)]
                                                 :when (not (contains? cyc-set j))
                                                 :let [il (sym-lit->int (direct-eq-lit p (long val)))]
                                                 :when (integer? il)]
@@ -7409,21 +7411,18 @@
        (subgraph-inits c sol))))
   ([^FDGraphConstraint c sol]
    (when sol
-     (let [sel-nodes (into #{}
-                           (comp (filter #(true? (get sol (:var %))))
-                                 (map :node))
-                           (:nodes c))
-           sel-edges (filterv (fn [{:keys [var]}] (true? (get sol var))) (:edges c))
+     (let [selected? #(true? (get sol (:var %)))
+           sel-edges (filterv selected? (:edges c))
            covered (reduce (fn [s {:keys [src dest]}] (-> s (conj src) (conj dest)))
                            #{}
                            sel-edges)
-           edge-inits (mapv edge->ubergraph-init sel-edges)
-           iso-inits (into []
-                           (keep (fn [{:keys [node]}]
-                                   (when (and (contains? sel-nodes node)
-                                              (not (contains? covered node)))
-                                     (if (or (vector? node) (map? node))
-                                       (vary-meta node assoc :node true)
-                                       node))))
-                           (:nodes c))]
-       (into edge-inits iso-inits)))))
+           edge-inits (mapv edge->ubergraph-init sel-edges)]
+       (into edge-inits
+             (comp (filter selected?)
+                   (map :node)
+                   (remove #(contains? covered %))
+                   (map (fn [node]
+                          (if (or (vector? node) (map? node))
+                            (vary-meta node assoc :node true)
+                            node))))
+             (:nodes c))))))
