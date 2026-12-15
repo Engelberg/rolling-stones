@@ -1363,8 +1363,8 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
   + [`stats`](#stats) compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
   + Call `clojure.core/meta` on any solution to inspect solver statistics (plus `:objective` and `:optimal?` when optimizing)
 * Working with Solutions & Graph Constraints
-  + `int-values` extracts a sub-map of integer-valued keys from a solution
-  + `true-bools` extracts a set of keys whose value is `true` from a solution
+  + [`int-values`](#working-with-fd-solutions) extracts a sub-map of integer-valued keys from a solution
+  + [`true-bools`](#working-with-fd-solutions) extracts a set of keys whose value is `true` from a solution
   + [`node-vars`](#graphs-paths--circuits), [`edge-vars`](#graphs-paths--circuits), [`graph-vars`](#graphs-paths--circuits) inspect a graph constraint's Boolean decision variables
   + [`subgraph`](#graphs-paths--circuits), [`subgraphs`](#graphs-paths--circuits), [`subgraph-inits`](#graphs-paths--circuits) extract selected subgraphs from a solution (with `subgraph-inits` ready for Ubergraph)
 * Predicates
