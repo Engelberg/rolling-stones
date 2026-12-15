@@ -2988,3 +2988,141 @@
       (is (= (set (for [x (range 1 4) y (range 10 13)]
                     {:x x :y y :eq false :ne true}))
              (set (fd/solutions m-disj)))))))
+
+(deftest non-spanning-hcp-path-pure-sat-test
+  (testing "Non-spanning undirected fd/hcp and fd/path stay pure :sat (0 PB constraints) for low- and high-degree graphs"
+    ;; Low-degree 3x3 grid (degree <= 4)
+    (let [grid-edges (concat (for [r (range 3) c (range 2)] [[r c] [r (inc c)]])
+                             (for [r (range 2) c (range 3)] [[r c] [(inc r) c]]))
+          c-hcp  (fd/hcp grid-edges)
+          c-path (fd/path grid-edges [0 0] [2 2])
+          st-hcp  (fd/stats [c-hcp (at-least 1 (fd/edge-vars c-hcp))])
+          st-path (fd/stats [c-path])]
+      (is (= :sat (:solver st-hcp)))
+      (is (zero? (:pb-constraints st-hcp)))
+      (is (= :sat (:solver st-path)))
+      (is (zero? (:pb-constraints st-path)))
+      ;; Sanity check exact cycle count on 3x3 grid: 13 simple cycles
+      (is (= 13 (count (fd/solutions [c-hcp (at-least 1 (fd/edge-vars c-hcp))]))))
+      ;; Sanity check exact simple path count from (0,0) to (2,2) on 3x3 grid: 12 paths
+      (is (= 12 (count (fd/solutions [c-path])))))
+    ;; High-degree K_7 (degree 6 > 5) exercises the cardinality-guard branch
+    (let [k7-edges (for [i (range 7) j (range (inc i) 7)] [i j])
+          c-k7     (fd/hcp k7-edges)
+          st-k7    (fd/stats [c-k7 (at-least 1 (fd/edge-vars c-k7))])]
+      (is (= :sat (:solver st-k7)))
+      (is (zero? (:pb-constraints st-k7)))
+      (is (some? (fd/solve [c-k7 (at-least 5 (fd/node-vars c-k7))]))))))
+
+(deftest unit-order-2var-and-3var-pure-sat-test
+  (testing "2-variable same-sign order inequalities & equalities stay pure :sat (0 PB) on contiguous and sparse domains"
+    (doseq [[dom-x dom-y] [[[1 4] [1 4]]
+                           [[0 3 6] [1 4 8]]]]
+      (let [xs (if (= 2 (count dom-x)) (range (first dom-x) (inc (second dom-x))) dom-x)
+            ys (if (= 2 (count dom-y)) (range (first dom-y) (inc (second dom-y))) dom-y)
+            decl-x (if (= 2 (count dom-x)) (fd/in :x (first dom-x) (second dom-x)) (fd/in :x dom-x))
+            decl-y (if (= 2 (count dom-y)) (fd/in :y (first dom-y) (second dom-y)) (fd/in :y dom-y))]
+        (doseq [[fd-op clj-op bound] [[fd/<= <= 5] [fd/< < 5] [fd/>= >= 5] [fd/> > 5] [fd/= = 5]]]
+          (let [dx (if (= fd-op fd/=)
+                     (if (= 2 (count dom-x)) (fd/in :x (first dom-x) (second dom-x) {:encoding :order}) (fd/in :x dom-x {:encoding :order}))
+                     decl-x)
+                dy (if (= fd-op fd/=)
+                     (if (= 2 (count dom-y)) (fd/in :y (first dom-y) (second dom-y) {:encoding :order}) (fd/in :y dom-y {:encoding :order}))
+                     decl-y)
+                m [dx dy (fd-op (fd/+ :x :y) bound)]
+                st (fd/stats m)
+                expected (set (for [x xs y ys :when (clj-op (+ x y) bound)]
+                                {:x x :y y}))]
+            (is (= :sat (:solver st)))
+            (is (zero? (:pb-constraints st)))
+            (is (= expected (set (fd/solutions m))))))
+        ;; Reified (IFF, :both polarity) for all 4 inequalities
+        (doseq [[fd-op clj-op bound] [[fd/<= <= 5] [fd/< < 5] [fd/>= >= 5] [fd/> > 5]]]
+          (let [m [decl-x decl-y (fd/bool :f) (IFF :f (fd-op (fd/+ :x :y) bound))]
+                st (fd/stats m)
+                expected (set (for [x xs y ys]
+                                {:x x :y y :f (clj-op (+ x y) bound)}))]
+            (is (= :sat (:solver st)))
+            (is (zero? (:pb-constraints st)))
+            (is (= expected (set (fd/solutions m)))))))))
+
+  (testing "3-variable small-domain order inequalities (x + d <= y, x + y + z <= k, IFF, guarded IMP) stay pure :sat"
+    ;; Exhaustive check on contiguous and sparse domains across top-level, IFF, and guarded IMP
+    (doseq [[dom-x dom-d dom-y] [[[0 3] [1 3] [0 4]]
+                                 [[0 2 5] [1 4] [1 3 6]]]]
+      (let [xs (if (= 2 (count dom-x)) (range (first dom-x) (inc (second dom-x))) dom-x)
+            ds (if (= 2 (count dom-d)) (range (first dom-d) (inc (second dom-d))) dom-d)
+            ys (if (= 2 (count dom-y)) (range (first dom-y) (inc (second dom-y))) dom-y)
+            decl-x (if (= 2 (count dom-x)) (fd/in :x (first dom-x) (second dom-x)) (fd/in :x dom-x))
+            decl-d (if (= 2 (count dom-d)) (fd/in :d (first dom-d) (second dom-d)) (fd/in :d dom-d))
+            decl-y (if (= 2 (count dom-y)) (fd/in :y (first dom-y) (second dom-y)) (fd/in :y dom-y))]
+        ;; Top-level x + d <op> y
+        (doseq [[fd-op clj-op] [[fd/<= <=] [fd/< <] [fd/>= >=] [fd/> >]]]
+          (let [m [decl-x decl-d decl-y (fd-op (fd/+ :x :d) :y)]
+                st (fd/stats m)
+                expected (set (for [x xs d ds y ys :when (clj-op (+ x d) y)]
+                                {:x x :d d :y y}))]
+            (is (= :sat (:solver st)))
+            (is (zero? (:pb-constraints st)))
+            (is (= expected (set (fd/solutions m))))))
+        ;; Reified IFF (both polarities) on x + d <= y and x + d + y <= 6
+        (let [m-diff [decl-x decl-d decl-y (fd/bool :f) (IFF :f (fd/<= (fd/+ :x :d) :y))]
+              st-diff (fd/stats m-diff)
+              exp-diff (set (for [x xs d ds y ys]
+                              {:x x :d d :y y :f (<= (+ x d) y)}))
+              m-sum [decl-x decl-d decl-y (fd/bool :f) (IFF :f (fd/<= (fd/+ :x :d :y) 6))]
+              st-sum (fd/stats m-sum)
+              exp-sum (set (for [x xs d ds y ys]
+                             {:x x :d d :y y :f (<= (+ x d y) 6)}))]
+          (is (= :sat (:solver st-diff)))
+          (is (zero? (:pb-constraints st-diff)))
+          (is (= exp-diff (set (fd/solutions m-diff))))
+          (is (= :sat (:solver st-sum)))
+          (is (zero? (:pb-constraints st-sum)))
+          (is (= exp-sum (set (fd/solutions m-sum)))))
+        ;; Zero-Tseitin guarded IMP with both positive and negated 3-var inequality
+        (let [m-imp [decl-x decl-d decl-y (fd/bool :p) (IMP :p (fd/<= (fd/+ :x :d) :y))]
+              st-imp (fd/stats m-imp)
+              expected-vars (+ (dec (count xs)) (dec (count ds)) (dec (count ys)) 1)
+              exp-imp (set (for [x xs d ds y ys p [false true]
+                                 :when (or (not p) (<= (+ x d) y))]
+                             {:x x :d d :y y :p p}))
+              m-neg [decl-x decl-d decl-y (fd/bool :p) (IMP :p (NOT (fd/<= (fd/+ :x :d) :y)))]
+              st-neg (fd/stats m-neg)
+              exp-neg (set (for [x xs d ds y ys p [false true]
+                                 :when (or (not p) (not (<= (+ x d) y)))]
+                             {:x x :d d :y y :p p}))]
+          (is (= :sat (:solver st-imp)))
+          (is (zero? (:pb-constraints st-imp)))
+          (is (= expected-vars (:sat-vars st-imp)))
+          (is (= exp-imp (set (fd/solutions m-imp))))
+          (is (= :sat (:solver st-neg)))
+          (is (zero? (:pb-constraints st-neg)))
+          (is (= expected-vars (:sat-vars st-neg)))
+          (is (= exp-neg (set (fd/solutions m-neg))))))))
+
+  (testing "Variable-size fd/diffn and variable-duration fd/disjunctive compile to pure :sat (0 PB)"
+    (let [m-diffn [(fd/in-all [:x1 :x2 :y1 :y2] 0 3)
+                   (fd/in-all [:w1 :w2 :h1 :h2] 1 2)
+                   (fd/<= (fd/+ :x1 :w1) 4)
+                   (fd/<= (fd/+ :x2 :w2) 4)
+                   (fd/<= (fd/+ :y1 :h1) 4)
+                   (fd/<= (fd/+ :y2 :h2) 4)
+                   (fd/diffn [[:x1 :y1 :w1 :h1]
+                              [:x2 :y2 :w2 :h2]])]
+          st-diffn (fd/stats m-diffn)
+          sol-diffn (fd/solve m-diffn)
+          m-disj [(fd/in-all [:s1 :s2 :s3] 0 5)
+                  (fd/in-all [:d1 :d2 :d3] 1 2)
+                  (fd/<= (fd/+ :s1 :d1) 6)
+                  (fd/<= (fd/+ :s2 :d2) 6)
+                  (fd/<= (fd/+ :s3 :d3) 6)
+                  (fd/disjunctive [:s1 :s2 :s3] [:d1 :d2 :d3])]
+          st-disj (fd/stats m-disj)
+          sol-disj (fd/solve m-disj)]
+      (is (= :sat (:solver st-diffn)))
+      (is (zero? (:pb-constraints st-diffn)))
+      (is (some? sol-diffn))
+      (is (= :sat (:solver st-disj)))
+      (is (zero? (:pb-constraints st-disj)))
+      (is (some? sol-disj)))))

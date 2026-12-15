@@ -1297,7 +1297,7 @@ rolling-stones.fd/path
 
 Constrains the selected subgraph to be a single simple (non-self-intersecting) path starting at `source` and ending at `dest`. Both endpoints are flexible: pass a specific node, a set of candidate nodes, a predicate function, or a `{node bool-expr}` eligibility map.
 
-**Good for:** Constrained shortest paths (e.g., shortest path with negative weights, resource budgets, or mandatory/forbidden waypoints), Hamiltonian paths (`{:spanning true}`), Numberlink / Flow Free / Hidato puzzles, and routing from any of several depots to any of several exits.
+**Good for:** Constrained shortest paths (e.g., shortest path with negative weights, resource budgets, or mandatory/forbidden waypoints), Hamiltonian paths (`{:spanning true}`), Hidato puzzles, and routing from any of several depots to any of several exits.
 
 ```clojure
 ;; Hamiltonian path from :a to :d visiting every node exactly once
@@ -1410,10 +1410,10 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
 ## Additional Documentation
 
 * [Fixed-Width Bitvectors (`rolling-stones.bv`)](bv.md) — unsigned modular arithmetic and bitwise constraints (`bv/and`, `bv/xor`, `bv/shl`, `bv/rol`, `bv/slice`, `bv/concat`, etc.)
-* [Pseudo-Boolean Engine (`rolling-stones.pb`)](pb.md) — lower-level `pb/<=`, `pb/>=`, `pb/=`, IR compilation, and custom Sat4j solver integration
+* [Pseudo-Boolean Engine (`rolling-stones.pb`)](pb.md) — lower-level `pb/<=`, `pb/>=`, `pb/=` (accepting weighted maps `{lit coeff}` or `[coeff lit]` pairs), `:minimize`/`:maximize` optimization, IR compilation, and custom Sat4j solver integration
 * [Advanced Tuning Guide](AdvancedTuning.md) — per-variable `:encoding` hints, `:opt-strategy`, `:graph-encoding`, custom Sat4j `:solver-fn` engines, and modeling tips
 
-## AI Disclaimer
+## AI Disclosure
 
 Version 2.0 was primarily written by Gemini Neon, with design direction from me.
 Version 1.0.3 is the most recent version written without the use of AI.

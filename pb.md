@@ -6,7 +6,7 @@ Most users do not need to call `rolling-stones.pb` directly:
 - In `rolling-stones.core`, weighted maps on `at-most`, `at-least`, `exactly`, `:minimize`, and `:maximize` cover standard Pseudo-Boolean modeling with a cleaner Clojure interface.
 - In `rolling-stones.fd`, full finite-domain arithmetic and `fd/scalar-product` automatically lower linear expressions to PB (or pure SAT) behind the scenes.
 
-However, `rolling-stones.pb` is publicly available if you want direct access to `pb/<=`, `pb/>=`, `pb/=` with `[coeff lit]` pair vectors, objective constant offsets, custom Sat4j PB solver factories, the [experimental compiler API](#experimental-compiler-api), or the protocols `IBooleanFormula` and `IGuardedPB`.
+However, `rolling-stones.pb` is publicly available if you want direct access to `pb/<=`, `pb/>=`, `pb/=` (accepting either weighted maps `{lit coeff}` or `[coeff lit]` pair vectors), objective constant offsets, custom Sat4j PB solver factories, the [experimental compiler API](#experimental-compiler-api), or the protocols `IBooleanFormula`, `IGuardedPB`, and `IGuardedDirect`.
 
 ## Usage
 
@@ -25,9 +25,11 @@ $$\sum_i c_i \cdot \ell_i \;\bowtie\; k \qquad (\bowtie \;\in\; \{\le, \ge, =\})
 
 where each coefficient $c_i$ and right-hand side $k$ is an arbitrary-precision integer (Clojure `long`, `BigInt`, or `java.math.BigInteger`), and each $\ell_i$ is a Boolean literal (evaluating to `1` when satisfied and `0` when falsified).
 
-- `(pb/<= [[c1 l1] [c2 l2] ...] rhs)` — $\sum c_i \ell_i \le \text{rhs}$
-- `(pb/>= [[c1 l1] [c2 l2] ...] rhs)` — $\sum c_i \ell_i \ge \text{rhs}$
-- `(pb/=  [[c1 l1] [c2 l2] ...] rhs)` — $\sum c_i \ell_i = \text{rhs}$
+- `(pb/<= terms rhs)` — $\sum c_i \ell_i \le \text{rhs}$
+- `(pb/>= terms rhs)` — $\sum c_i \ell_i \ge \text{rhs}$
+- `(pb/=  terms rhs)` — $\sum c_i \ell_i = \text{rhs}$
+
+where `terms` may be either a weighted map `{lit1 c1, lit2 c2, ...}` or a sequence of `[coeff lit]` pairs `[[c1 l1] [c2 l2] ...]`.
 
 **Important literal semantics:**
 - In integer-level PB constraints, a negated literal like `-2` represents $\neg x_2$ (`1` when variable `2` is `false`, `0` when variable `2` is `true`). So `[5 -2]` adds `5` when variable `2` is `false`.
@@ -55,9 +57,17 @@ In symbolic mode, literals can be arbitrary Clojure values, `(! v)` negations, o
 - Nested PB constraints use **half-reification** when they appear in a single polarity (`:pos` or `:neg`) and full reification only when needed (`:both`, e.g., inside `IFF` or `XOR`).
 - Normalized PB constraints whose coefficients all reduce to `1` automatically downgrade to pure SAT clauses or native Sat4j cardinality constraints, allowing pure-SAT problems to auto-dispatch to `org.sat4j.minisat.SolverFactory/newDefault` (`:solver :sat`).
 
-Objectives in `pb/solve-pb` and `pb/solve-symbolic-pb` accept either `[[coeff lit] ...]` or `{:terms [[coeff lit] ...] :offset n}`:
+Objectives in `pb/solve-pb` and `pb/solve-symbolic-pb` accept a weighted map `{lit weight, ...}`, a sequence of `[coeff lit]` pairs `[[coeff lit] ...]`, or `{:terms ... :offset n}` (where `:terms` may also be a weighted map or pair sequence):
 
 ```clojure
+;; Weighted-map 0-1 knapsack directly in rolling-stones.pb
+=> (let [sol (pb/solve-symbolic-pb
+               [(pb/<= {:tent 6, :stove 4, :bag 5, :camera 3} 12)]
+               {:maximize {:tent 14, :stove 10, :bag 12, :camera 13}})]
+     [sol (select-keys (meta sol) [:objective :optimal? :solver])])
+[[(! :tent) :stove :bag :camera] {:objective 35, :optimal? true, :solver :pb}]
+
+;; Structured objective with a constant :offset
 => (let [sol (pb/solve-symbolic-pb
                [(IMP :rush (pb/>= [[4 :a] [3 :b] [2 :c]] 5))
                 :rush]
@@ -88,7 +98,7 @@ You can pass `:solver-fn` (a 0-arg function returning a Sat4j `ISolver` / `IPBSo
 ## Pseudo-Boolean API Summary
 
 * Constraint Constructors & Predicates
-  + `<=`, `>=`, `=` — construct a `PBConstraint` over `[[coeff lit] ...]` and integer `rhs`
+  + `<=`, `>=`, `=` — construct a `PBConstraint` over `{lit coeff, ...}` or `[[coeff lit] ...]` and integer `rhs`
   + `pb-constraint?` — predicate for `PBConstraint`
   + `aux-var?` — predicate for compiler-introduced auxiliary variables
 * High-Level PB Solvers

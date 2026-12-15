@@ -3105,9 +3105,56 @@
              (sat/IMP b (apply sat/OR lits))]
             (map #(sat/IMP % b) lits)))))
 
+(defn- emit-imp-at-least-2
+  "Pure-SAT (0 PB) encoding of `b => (at-least 2 lits)` for Boolean literal `b`."
+  [b lits fresh-aux-bool]
+  (let [lits (vec lits)
+        k (clojure.core/count lits)
+        nb (sat/NOT b)]
+    (cond
+      (clojure.core/< k 2)
+      [nb]
+
+      (clojure.core/<= k 5)
+      ;; For small degree (e.g. all 2D grid vertices), dropping any 1 lit leaves >= 1 true
+      (mapv (fn [i]
+              (apply sat/OR nb (concat (subvec lits 0 i) (subvec lits (inc i)))))
+            (range k))
+
+      :else
+      ;; For higher degree, duplicate `b` into one aux var so the cardinality constraint stays unweighted (all coeff 1)
+      (let [b2 (fresh-aux-bool)]
+        [(sat/IFF b2 b)
+         (sat/at-least 2 (into [nb (sat/NOT b2)] lits))]))))
+
+(defn- emit-iff-at-least-2
+  "Pure-SAT (0 PB) encoding of `nt <=> (at-least 2 lits)` for n >= 2."
+  [nt lits fresh-aux-bool]
+  (let [lits (vec lits)
+        n (clojure.core/count lits)
+        ;; Forward: nt => (at-least 2 lits)
+        fwd (emit-imp-at-least-2 nt lits fresh-aux-bool)
+        ;; Reverse: (at-least 2 lits) => nt, via linear prefix-OR chain p_i = (l_0 | ... | l_i)
+        rev (loop [i 1
+                   prev-p (clojure.core/nth lits 0)
+                   acc (transient [])]
+              (if (clojure.core/>= i n)
+                (persistent! acc)
+                (let [li (clojure.core/nth lits i)
+                      acc1 (conj! acc (sat/OR (sat/NOT prev-p) (sat/NOT li) nt))]
+                  (if (clojure.core/< (inc i) n)
+                    (let [pi (fresh-aux-bool)]
+                      (recur (inc i)
+                             pi
+                             (-> acc1
+                                 (conj! (sat/IMP prev-p pi))
+                                 (conj! (sat/IMP li pi)))))
+                    (persistent! acc1)))))]
+    (into fwd rev)))
+
 (defn- emit-sum-eq-2bool
-  "Encoding of sum(lits) = 2 * b (for Boolean literal/const b)."
-  [lits b]
+  "Pure-SAT (0 PB) encoding of sum(lits) = 2 * b (for Boolean literal/const b)."
+  [lits b fresh-aux-bool]
   (let [k (clojure.core/count lits)]
     (cond
       (clojure.core/< k 2)
@@ -3125,8 +3172,8 @@
       (mapv sat/NOT lits)
 
       :else
-      (into [(sat/at-most 2 lits)
-             (sat/IMP b (sat/at-least 2 lits))]
+      (into (into [(sat/at-most 2 lits)]
+                  (emit-imp-at-least-2 b lits fresh-aux-bool))
             (map #(sat/IMP % b) lits)))))
 
 (defn- build-root-selector
@@ -3598,7 +3645,7 @@
                             (into acc (emit-sum-eq-bool inc-es true))
 
                             (and (false? is-src) (false? is-dest))
-                            (into acc (emit-sum-eq-2bool inc-es bi))
+                            (into acc (emit-sum-eq-2bool inc-es bi fresh-aux-bool))
 
                             (true? is-src)
                             (into acc (emit-sum-eq-bool inc-es (sat/NOT is-dest)))
@@ -3703,7 +3750,7 @@
                 (clojure.core/>= (clojure.core/count req-idxs) 2) [true cs-collapsed]
                 (clojure.core/< n 2) [false cs-collapsed]
                 :else (let [nt (fresh-aux-bool)]
-                        [nt (conj cs-collapsed (sat/IFF nt (sat/at-least 2 nvars)))]))]
+                        [nt (into cs-collapsed (emit-iff-at-least-2 nt nvars fresh-aux-bool))]))]
           (if (not directed?)
             ;; Undirected HCP: peel degree < 2 vertices, deg = 2*in-cycle, + connectivity (or lazy cuts)
             (let [active-set
@@ -3754,7 +3801,7 @@
                                       {}
                                       raw-edges)
                       cs4 (reduce (fn [acc ai]
-                                    (into acc (emit-sum-eq-2bool (get act-inc ai []) (clojure.core/nth in-cyc ai))))
+                                    (into acc (emit-sum-eq-2bool (get act-inc ai []) (clojure.core/nth in-cyc ai) fresh-aux-bool)))
                                   cs3
                                   (range k))
                       act-simple (into []
@@ -4632,9 +4679,9 @@
                     :else
                     (mark m [l r t] :binary-pref)))
                 (instance? FDLex x) (mark-exprs m (concat (:xs x) (:ys x)) :order)
-                (instance? FDDisjunctive x) (mark-exprs m (:starts x) :order)
-                (instance? FDDiffn x) (mark-exprs m (concat (:xs x) (:ys x)) :order)
-                (instance? FDCumulative x) (mark-exprs m (:starts x) :order)
+                (instance? FDDisjunctive x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
+                (instance? FDDiffn x) (mark-exprs m (concat (:xs x) (:ys x) (:dxs x) (:dys x)) :order)
+                (instance? FDCumulative x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
                 :else m))]
       (reduce walk {} constraints))))
 
@@ -5126,81 +5173,210 @@
     (if eq? eq-lit (sat/! eq-lit))))
 
 (defn- emit-guarded-order-le!
-  "Assert (OR guard-lits (x + shift <= y)) using bounds-consistent order clauses:
-   for every vy in dom(y): (OR guard-lits (! [y <= vy]) [x <= vy - shift])."
+  "Assert (OR guard-lits (x + shift <= y)) using bounds-consistent order clauses.
+   Iterates over the smaller of dom(x) and dom(y)."
   [ctx guard-lits px py shift]
-  (doseq [vy (:vals py)]
-    (let [vy (long vy)
-          le-y (order-le-lit py vy)
-          le-x (order-le-lit px (-' vy shift))]
-      (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x])))))
+  (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
+    (doseq [vy (:vals py)]
+      (let [vy (long vy)
+            le-y (order-le-lit py vy)
+            le-x (order-le-lit px (-' vy shift))]
+        (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x]))))
+    (doseq [vx (:vals px)]
+      (let [vx (long vx)
+            lt-x (order-lt-lit px vx)
+            ge-y (order-ge-lit py (+' vx shift))]
+        (pb/emit-clause! ctx (into guard-lits [lt-x ge-y]))))))
 
-(defn- extract-two-order-diff
-  "If lin (with op in #{:< :<= :> :>= :=}) represents a difference between two
-   order-encoded variables, return [px py shift norm-op] representing
-   `x + shift <norm-op> y` where norm-op is :<= or :=. Otherwise nil."
-  [plans lin op]
+(defn- emit-guarded-order-sum-le!
+  "Assert (OR guard-lits (x + y <= bound)) using bounds-consistent order clauses:
+   for every vy in dom(y): (OR guard-lits [y < vy] [x <= bound - vy])."
+  [ctx guard-lits px py bound]
+  (let [[pa pb] (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
+                  [px py]
+                  [py px])]
+    (doseq [vb (:vals pb)]
+      (let [vb (long vb)
+            lt-b (order-lt-lit pb vb)
+            le-a (order-le-lit pa (-' bound vb))]
+        (pb/emit-clause! ctx (into guard-lits [lt-b le-a]))))))
+
+(defn- emit-guarded-order-sum-ge!
+  "Assert (OR guard-lits (x + y >= bound)) using bounds-consistent order clauses:
+   for every vy in dom(y): (OR guard-lits [y > vy] [x >= bound - vy])."
+  [ctx guard-lits px py bound]
+  (let [[pa pb] (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
+                  [px py]
+                  [py px])]
+    (doseq [vb (:vals pb)]
+      (let [vb (long vb)
+            gt-b (order-gt-lit pb vb)
+            ge-a (order-ge-lit pa (-' bound vb))]
+        (pb/emit-clause! ctx (into guard-lits [gt-b ge-a]))))))
+
+(defn- emit-guarded-order-2var-le!
+  "Assert (OR guard-lits (c1*v1 + c2*v2 + k <= 0)) where c1, c2 in {+1, -1}."
+  [ctx guard-lits p1 c1 p2 c2 k]
+  (cond
+    (and (clojure.core/= c1 1) (clojure.core/= c2 -1))
+    (emit-guarded-order-le! ctx guard-lits p1 p2 k)
+
+    (and (clojure.core/= c1 -1) (clojure.core/= c2 1))
+    (emit-guarded-order-le! ctx guard-lits p2 p1 k)
+
+    (and (clojure.core/= c1 1) (clojure.core/= c2 1))
+    (emit-guarded-order-sum-le! ctx guard-lits p1 p2 (-' k))
+
+    :else
+    (emit-guarded-order-sum-ge! ctx guard-lits p1 p2 k)))
+
+(defn- term-min-max
+  "Return [min-val max-val] of (c * var) where c in {+1, -1}."
+  [plan c]
+  (let [lo (dom-min (:dom plan))
+        hi (dom-max (:dom plan))]
+    (if (pos? c) [lo hi] [(-' hi) (-' lo)])))
+
+(defn- normalize-unit-order-terms
+  "If lin (with op in #{:< :<= :> :>= :=}) has exactly `arity` order-encoded variables
+   with unit coefficients (+1 / -1) and no bool-terms, return:
+     {:terms [[plan coeff] ...] :k offset :norm-op (:<= or :=)}
+   representing sum_i(coeff_i * v_i) + k <norm-op> 0. Otherwise nil."
+  [plans lin op arity]
   (b/cond
     (not (and (contains? #{:< :<= :> :>= :=} op)
               (empty? (:bool-terms lin))
-              (clojure.core/= (clojure.core/count (:var-coeffs lin)) 2)))
+              (clojure.core/= (clojure.core/count (:var-coeffs lin)) arity)))
     nil
-    :let [[[v1 c1] [v2 c2]] (seq (:var-coeffs lin))
-          p1 (get plans v1)
-          p2 (get plans v2)]
-    (not (and (contains? (:encodings p1) :order)
-              (contains? (:encodings p2) :order)
-              (or (and (clojure.core/= c1 1) (clojure.core/= c2 -1))
-                  (and (clojure.core/= c1 -1) (clojure.core/= c2 1)))))
+    :let [raw (mapv (fn [[v c]] [(get plans v) c]) (:var-coeffs lin))]
+    (not (every? (fn [[p c]]
+                   (and p
+                        (contains? (:encodings p) :order)
+                        (or (clojure.core/= c 1) (clojure.core/= c -1))))
+                 raw))
     nil
-    ;; Canonicalize to (x - y + off <op> 0) where x has coeff +1 and y has coeff -1
-    :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])
-          off (:offset lin)]
+    :let [off (:offset lin)]
     (case op
-      ;; x - y + off <= 0  <=>  x + off <= y
-      :<= [px py off :<=]
-      ;; x - y + off < 0   <=>  x + (off + 1) <= y
-      :<  [px py (inc' off) :<=]
-      ;; x - y + off >= 0  <=>  y + (-off) <= x
-      :>= [py px (-' off) :<=]
-      ;; x - y + off > 0   <=>  y + (1 - off) <= x
-      :>  [py px (-' 1 off) :<=]
-      ;; x - y + off = 0   <=>  x + off = y
-      :=  [px py off :=])))
+      :<= {:terms raw :k off :norm-op :<=}
+      :<  {:terms raw :k (inc' off) :norm-op :<=}
+      :>= {:terms (mapv (fn [[p c]] [p (clojure.core/- c)]) raw) :k (-' off) :norm-op :<=}
+      :>  {:terms (mapv (fn [[p c]] [p (clojure.core/- c)]) raw) :k (inc' (-' off)) :norm-op :<=}
+      :=  {:terms raw :k off :norm-op :=})))
 
 (defn- try-two-order-vars-post!
-  "Fast path for top-level (x + shift <= y) or (x + shift = y) on two order-encoded vars.
-   Emits pure binary clauses with bounds consistency (0 PB constraints). Returns true if handled."
+  "Fast path for top-level unit 2-variable linear constraints on order-encoded vars
+   (x - y <= k, x + y <= k, x + y >= k, and =). Emits pure binary clauses with
+   bounds consistency (0 PB constraints). Returns true if handled."
   [ctx lin op]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py shift norm-op] (extract-two-order-diff plans lin op)]
+    :when-let [{:keys [terms k norm-op]} (normalize-unit-order-terms plans lin op 2)]
+    :let [[[p1 c1] [p2 c2]] terms]
     :do (if (clojure.core/= norm-op :=)
           (do
-            (emit-guarded-order-le! ctx [] px py shift)
-            (emit-guarded-order-le! ctx [] py px (-' shift)))
-          (emit-guarded-order-le! ctx [] px py shift))
+            (emit-guarded-order-2var-le! ctx [] p1 c1 p2 c2 k)
+            (emit-guarded-order-2var-le! ctx [] p1 (clojure.core/- c1) p2 (clojure.core/- c2) (-' k)))
+          (emit-guarded-order-2var-le! ctx [] p1 c1 p2 c2 k))
     true))
 
 (defn- try-two-order-vars-reify!
-  "Fast path for reifying (x + shift <= y) on two order-encoded vars under polarity.
-   Uses pure ternary clauses (0 PB constraints). Returns literal or nil if not applicable."
+  "Fast path for reifying unit 2-variable linear inequalities on order-encoded vars
+   (x - y <= k, x + y <= k, x + y >= k) under polarity. Uses pure ternary clauses
+   (0 PB constraints). Returns literal or nil if not applicable."
   [ctx lin op polarity]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py shift norm-op] (extract-two-order-diff plans lin op)]
+    :when-let [{:keys [terms k norm-op]} (normalize-unit-order-terms plans lin op 2)]
     (not (clojure.core/= norm-op :<=)) nil
-    :let [x-lo (dom-min (:dom px)) x-hi (dom-max (:dom px))
-          y-lo (dom-min (:dom py)) y-hi (dom-max (:dom py))]
-    (clojure.core/<= (+' x-hi shift) y-lo) true
-    (clojure.core/> (+' x-lo shift) y-hi) false
+    :let [[[p1 c1] [p2 c2]] terms
+          [lo1 hi1] (term-min-max p1 c1)
+          [lo2 hi2] (term-min-max p2 c2)
+          min-lhs (+' lo1 lo2 k)
+          max-lhs (+' hi1 hi2 k)]
+    (clojure.core/<= max-lhs 0) true
+    (clojure.core/> min-lhs 0) false
     :let [r (pb/fresh-aux! ctx)]
-    ;; Forward: r => (x + shift <= y)
+    ;; Forward: r => (c1*v1 + c2*v2 + k <= 0)
     :do (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
-          (emit-guarded-order-le! ctx [(sat/! r)] px py shift))
-    ;; Reverse: (x + shift <= y) => r  <=>  (!r) => (y + (1 - shift) <= x)
+          (emit-guarded-order-2var-le! ctx [(sat/! r)] p1 c1 p2 c2 k))
+    ;; Reverse: (!r) => (-c1*v1 - c2*v2 + (1 - k) <= 0)
     :do (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
-          (emit-guarded-order-le! ctx [r] py px (-' 1 shift)))
+          (emit-guarded-order-2var-le! ctx [r] p1 (clojure.core/- c1) p2 (clojure.core/- c2) (-' 1 k)))
+    r))
+
+(def ^:private order-3var-split-limit 16)
+(def ^:private order-3var-clause-limit 160)
+
+(defn- emit-guarded-order-3var-le!
+  "Assert (OR guard-lits (c0*v0 + c1*v1 + c2*v2 + k <= 0)) by monotone order-splitting
+   on the smallest-domain variable p0 and delegating to emit-guarded-order-2var-le!."
+  [ctx guard-lits p0 c0 p1 c1 p2 c2 k]
+  (let [[lo1 hi1] (term-min-max p1 c1)
+        [lo2 hi2] (term-min-max p2 c2)
+        min12 (+' lo1 lo2)
+        max12 (+' hi1 hi2)]
+    (doseq [v0 (:vals p0)]
+      (let [v0 (long v0)
+            g-lit (if (pos? c0) (order-lt-lit p0 v0) (order-gt-lit p0 v0))
+            k' (if (pos? c0) (+' k v0) (-' k v0))]
+        (when-not (or (true? g-lit) (clojure.core/<= (+' max12 k') 0))
+          (let [guards (if (false? g-lit) guard-lits (conj guard-lits g-lit))]
+            (if (clojure.core/> (+' min12 k') 0)
+              (pb/emit-clause! ctx guards)
+              (emit-guarded-order-2var-le! ctx guards p1 c1 p2 c2 k'))))))))
+
+(defn- extract-small-three-order-terms
+  "Return {:terms [[p0 c0] [p1 c1] [p2 c2]] :k k :norm-op norm-op} sorted by domain
+   size ascending if within the 3-variable pure-SAT clause budget, else nil."
+  [plans lin op]
+  (b/cond
+    :when-let [{:keys [terms k norm-op]} (normalize-unit-order-terms plans lin op 3)]
+    :let [sorted (vec (sort-by (fn [[p _]] (clojure.core/count (:vals p))) terms))
+          sz0 (clojure.core/count (:vals (first (clojure.core/nth sorted 0))))
+          sz1 (clojure.core/count (:vals (first (clojure.core/nth sorted 1))))
+          mult (if (clojure.core/= norm-op :=) 2 1)]
+    (and (clojure.core/<= sz0 order-3var-split-limit)
+         (clojure.core/<= (*' mult sz0 sz1) order-3var-clause-limit))
+    {:terms sorted :k k :norm-op norm-op}))
+
+(defn- try-three-order-vars-post!
+  "Fast path for top-level unit 3-variable linear constraints on small-domain order-encoded
+   vars (e.g., x + w <= y in variable-size diffn/disjunctive). Pure CNF, 0 PB constraints."
+  [ctx lin op]
+  (b/cond
+    :let [{:keys [plans]} (fd-ctx ctx)]
+    :when-let [{:keys [terms k norm-op]} (extract-small-three-order-terms plans lin op)]
+    :let [[[p0 c0] [p1 c1] [p2 c2]] terms]
+    :do (if (clojure.core/= norm-op :=)
+          (do
+            (emit-guarded-order-3var-le! ctx [] p0 c0 p1 c1 p2 c2 k)
+            (emit-guarded-order-3var-le! ctx [] p0 (clojure.core/- c0) p1 (clojure.core/- c1) p2 (clojure.core/- c2) (-' k)))
+          (emit-guarded-order-3var-le! ctx [] p0 c0 p1 c1 p2 c2 k))
+    true))
+
+(defn- try-three-order-vars-reify!
+  "Fast path for reifying unit 3-variable linear inequalities on small-domain order-encoded
+   vars (e.g., x_i + dx_i <= x_j inside diffn/disjunctive). Pure CNF, 0 PB constraints."
+  [ctx lin op polarity]
+  (b/cond
+    :let [{:keys [plans]} (fd-ctx ctx)]
+    :when-let [{:keys [terms k norm-op]} (extract-small-three-order-terms plans lin op)]
+    (not (clojure.core/= norm-op :<=)) nil
+    :let [[[p0 c0] [p1 c1] [p2 c2]] terms
+          [lo0 hi0] (term-min-max p0 c0)
+          [lo1 hi1] (term-min-max p1 c1)
+          [lo2 hi2] (term-min-max p2 c2)
+          min-lhs (+' lo0 lo1 lo2 k)
+          max-lhs (+' hi0 hi1 hi2 k)]
+    (clojure.core/<= max-lhs 0) true
+    (clojure.core/> min-lhs 0) false
+    :let [r (pb/fresh-aux! ctx)]
+    ;; Forward: r => (c0*v0 + c1*v1 + c2*v2 + k <= 0)
+    :do (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
+          (emit-guarded-order-3var-le! ctx [(sat/! r)] p0 c0 p1 c1 p2 c2 k))
+    ;; Reverse: (!r) => (-c0*v0 - c1*v1 - c2*v2 + (1 - k) <= 0)
+    :do (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
+          (emit-guarded-order-3var-le! ctx [r] p0 (clojure.core/- c0) p1 (clojure.core/- c1) p2 (clojure.core/- c2) (-' 1 k)))
     r))
 
 (defn- binary-var-bits
@@ -5613,6 +5789,9 @@
     ;; Two order vars inequality/equality fast path (0 PB constraints, bounds consistent!)
     (try-two-order-vars-post! ctx lin op) nil
 
+    ;; Three small-domain order vars inequality/equality fast path (0 PB constraints!)
+    (try-three-order-vars-post! ctx lin op) nil
+
     ;; Two binary vars inequality/equality fast path (pure CNF bit-vector circuits, 0 PB!)
     (try-two-binary-vars-post! ctx lin op) nil
 
@@ -5668,6 +5847,10 @@
     ;; Two order vars inequality fast path (0 PB constraints!)
     :let [order-reified (try-two-order-vars-reify! ctx lin op polarity)]
     (some? order-reified) order-reified
+
+    ;; Three small-domain order vars inequality fast path (0 PB constraints!)
+    :let [order3-reified (try-three-order-vars-reify! ctx lin op polarity)]
+    (some? order3-reified) order3-reified
 
     ;; Two binary vars inequality/equality fast path (pure CNF bit-vector circuits, 0 PB!)
     :let [bin-reified (try-two-binary-vars-reify! ctx lin op polarity)]
@@ -6079,16 +6262,17 @@
 
 (defn- post-guarded-le!
   "Post (OR guard-lits (lhs <= rhs)), using zero-PB order clauses when lhs/rhs are
-   order-encoded affine expressions, else delegating to pb/post-formula."
+   order-encoded affine expressions (2-var or small-domain 3-var), else delegating to pb/post-formula."
   [ctx guard-lits lhs rhs]
-  (b/cond
-    :let [{:keys [domains plans]} (fd-ctx ctx)
-          lin (flatten-linear-expr (->FDSub lhs [rhs]) domains)
-          order-diff (extract-two-order-diff plans lin :<=)]
-    (and order-diff (clojure.core/= (clojure.core/nth order-diff 3) :<=))
-    (let [[px py shift _] order-diff]
-      (emit-guarded-order-le! ctx guard-lits px py shift))
-    (pb/post-formula (apply sat/OR (conj (vec guard-lits) (->FDRel :<= lhs rhs))) ctx :pos)))
+  (let [{:keys [domains plans]} (fd-ctx ctx)
+        lin (flatten-linear-expr (->FDSub lhs [rhs]) domains)]
+    (if-let [{:keys [terms k]} (normalize-unit-order-terms plans lin :<= 2)]
+      (let [[[p1 c1] [p2 c2]] terms]
+        (emit-guarded-order-2var-le! ctx guard-lits p1 c1 p2 c2 k))
+      (if-let [{:keys [terms k]} (extract-small-three-order-terms plans lin :<=)]
+        (let [[[p0 c0] [p1 c1] [p2 c2]] terms]
+          (emit-guarded-order-3var-le! ctx guard-lits p0 c0 p1 c1 p2 c2 k))
+        (pb/post-formula (apply sat/OR (conj (vec guard-lits) (->FDRel :<= lhs rhs))) ctx :pos)))))
 
 (defn- post-disjunctive! [^FDDisjunctive c ctx]
   (let [starts (:starts c)
@@ -6669,6 +6853,26 @@
     (validate-and-collect-fd-arith! (:val this) ctx)
     (validate-and-collect-fd-arith! (:cnt this) ctx)))
 
+(extend-protocol pb/IGuardedDirect
+  FDRel
+  (try-post-guarded! [this ctx guard-lits polarity]
+    (let [{:keys [domains plans]} (fd-ctx ctx)
+          op (if (clojure.core/= polarity :pos) (:op this) (flip-rel-op (:op this)))
+          lin (flatten-linear-expr (->FDSub (:lhs this) [(:rhs this)]) domains)]
+      (if-let [{:keys [terms k norm-op]} (normalize-unit-order-terms plans lin op 2)]
+        (if (clojure.core/= norm-op :<=)
+          (let [[[p1 c1] [p2 c2]] terms]
+            (emit-guarded-order-2var-le! ctx guard-lits p1 c1 p2 c2 k)
+            true)
+          false)
+        (if-let [{:keys [terms k norm-op]} (extract-small-three-order-terms plans lin op)]
+          (if (clojure.core/= norm-op :<=)
+            (let [[[p0 c0] [p1 c1] [p2 c2]] terms]
+              (emit-guarded-order-3var-le! ctx guard-lits p0 c0 p1 c1 p2 c2 k)
+              true)
+            false)
+          false)))))
+
 ;; Participate in zero-Tseitin guarded PB inside (IMP p (fd/<= ...)) and (OR p (fd/< ...))!
 ;; Return nil for 2-var order-encoded differences so they lower to pure ternary order clauses.
 (extend-protocol pb/IGuardedPB
@@ -6687,7 +6891,8 @@
              (or (contains? (:encodings p) :order)
                  (clojure.core/= (:primary p) :binary))))
       nil
-      (or (some? (extract-two-order-diff plans lin op))
+      (or (some? (normalize-unit-order-terms plans lin op 2))
+          (some? (extract-small-three-order-terms plans lin op))
           (some? (extract-small-binary-linear plans lin op)))
       nil
       :let [{:keys [terms offset]} (linear->pb-terms ctx lin op :pos)

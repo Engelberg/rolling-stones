@@ -20,23 +20,36 @@
 ;; Data types
 ;; ---------------------------------------------------------------------------
 
+(defn- ->pb-terms
+  "Normalize PB terms from either a weighted map `{lit coeff, ...}` or a sequence
+   of `[coeff lit]` pairs into a vector of `[coeff lit]` pairs."
+  [terms]
+  (if (map? terms)
+    (mapv (fn [[lit coeff]]
+            (when-not (integer? coeff)
+              (throw (ex-info "Weighted PB map values must be integers"
+                              {:literal lit :weight coeff})))
+            [coeff lit])
+          terms)
+    (vec terms)))
+
 (defn <=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) <= rhs.
-   terms is a collection of [coeff literal] pairs."
+   `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint :<= (vec terms) rhs))
+  (sat/->PBConstraint :<= (->pb-terms terms) rhs))
 
 (defn >=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) >= rhs.
-   terms is a collection of [coeff literal] pairs."
+   `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint :>= (vec terms) rhs))
+  (sat/->PBConstraint :>= (->pb-terms terms) rhs))
 
 (defn =
   "Construct a Pseudo-Boolean equality sum(c_i * lit_i) = rhs.
-   terms is a collection of [coeff literal] pairs."
+   `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint := (vec terms) rhs))
+  (sat/->PBConstraint := (->pb-terms terms) rhs))
 
 (defn pb-constraint?
   "Returns true if x is a PBConstraint."
@@ -709,6 +722,19 @@
                       sym-var-fn sym-neg?-fn sym-negate-fn)))
     nil))
 
+(defprotocol IGuardedDirect
+  (try-post-guarded! [this ctx guard-lits polarity]
+    "Optionally post (OR guard-lits this) directly in pure CNF without allocating a
+     Tseitin aux variable or PB constraint. Returns true if handled, false otherwise."))
+
+(extend-protocol IGuardedDirect
+  Object
+  (try-post-guarded! [_ _ _ _] false)
+
+  rolling_stones.sat.Not
+  (try-post-guarded! [this ctx guard-lits polarity]
+    (try-post-guarded! (:literal this) ctx guard-lits (flip-polarity polarity))))
+
 (defprotocol IGuardedPB
   (single-pb-ineq? [this]
     "Pure predicate: true if this formula lowers to a single PB >= inequality under :pos or :neg.")
@@ -821,8 +847,9 @@
           other-exprs (keep-indexed (fn [i e] (when (not= i ineq-idx) e)) flat)
           guard-lits (mapv #(reify-formula % ctx :pos) other-exprs)]
     (some true? guard-lits) (do (record-formula-user-bools! node ctx) nil)
-    :let [clean-guards (filterv #(not (false? %)) guard-lits)
-          norm (as-norm-ge node ctx :pos)]
+    :let [clean-guards (filterv #(not (false? %)) guard-lits)]
+    (try-post-guarded! node ctx clean-guards :pos) nil
+    :let [norm (as-norm-ge node ctx :pos)]
     (nil? norm) (emit-clause! ctx (conj clean-guards (reify-formula node ctx :pos)))
     (empty? clean-guards) (emit-pb-ge! ctx norm)
     (emit-guarded-pb-ge! ctx clean-guards norm)))
@@ -2116,21 +2143,33 @@
 (defn- normalize-opts [opts]
   (validate-solver-opts! opts))
 
+(defn- structured-objective-map? [o]
+  (and (map? o)
+       (contains? o :terms)
+       (not (integer? (:terms o)))
+       (every? #{:terms :offset :sense} (keys o))))
+
+(defn- normalize-objective-spec [sense o]
+  (cond
+    (structured-objective-map? o)
+    (-> o
+        (assoc :sense sense)
+        (update :terms ->pb-terms)
+        (update :offset #(or % 0)))
+
+    (map? o)
+    {:sense sense :terms (->pb-terms o) :offset 0}
+
+    :else
+    {:sense sense :terms o :offset 0}))
+
 (defn- parse-objective-opt [opts]
   (when (and (some? (:minimize opts)) (some? (:maximize opts)))
     (throw (ex-info "Cannot specify both :minimize and :maximize"
                     {:minimize (:minimize opts) :maximize (:maximize opts)})))
   (cond
-    (some? (:minimize opts))
-    (let [o (:minimize opts)]
-      (if (map? o)
-        (assoc o :sense :min)
-        {:sense :min :terms o :offset 0}))
-    (some? (:maximize opts))
-    (let [o (:maximize opts)]
-      (if (map? o)
-        (assoc o :sense :max)
-        {:sense :max :terms o :offset 0}))
+    (some? (:minimize opts)) (normalize-objective-spec :min (:minimize opts))
+    (some? (:maximize opts)) (normalize-objective-spec :max (:maximize opts))
     :else nil))
 
 (defn- valid-int-lit? [x]
@@ -2311,6 +2350,8 @@
   "Solve integer-level clauses, cardinality constraints, and PBConstraints.
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
+   `:minimize` and `:maximize` accept a weighted map `{int-lit weight}`, a sequence
+   of `[weight int-lit]` pairs, or `{:terms ... :offset n}`.
    Returns vector of integer literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-pb items nil))
   ([items opts]
@@ -2325,7 +2366,9 @@
   "Return lazy sequence of all solutions (or all optimal solutions when :minimize
    or :maximize is specified) to integer-level PB/CNF items.
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
-   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :block-vars, :solver-fn, :strategy."
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :block-vars, :solver-fn, :strategy.
+   `:minimize` and `:maximize` accept a weighted map `{int-lit weight}`, a sequence
+   of `[weight int-lit]` pairs, or `{:terms ... :offset n}`."
   ([items] (solutions-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
@@ -2546,6 +2589,8 @@
    rolling-stones.sat formulas (including nested/reified cardinality and PB).
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :formula-mode?, :solver-fn, :strategy.
+   `:minimize` and `:maximize` accept a weighted map `{lit weight}`, a sequence of
+   `[weight lit]` pairs, or `{:terms ... :offset n}`.
    Returns vector of symbolic literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-symbolic-pb items nil))
   ([items opts]
@@ -2565,7 +2610,9 @@
 (defn solutions-symbolic-pb
   "Return lazy sequence of distinct solutions (projected over user variables)
    to symbolic CNF/PB/cardinality/formula constraints.
-   When :minimize or :maximize is specified, lazily enumerates all distinct optimal solutions."
+   When :minimize or :maximize is specified (accepting a weighted map `{lit weight}`,
+   a sequence of `[weight lit]` pairs, or `{:terms ... :offset n}`), lazily enumerates
+   all distinct optimal solutions."
   ([items] (solutions-symbolic-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)

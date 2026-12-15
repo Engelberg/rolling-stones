@@ -449,3 +449,35 @@
                                        :timeout-atom ta})]
         (is (nil? res))
         (is (true? @ta))))))
+
+(deftest weighted-map-pb-and-objectives-test
+  (testing "pb/<=, pb/>=, pb/= and :minimize/:maximize accept weighted maps {lit weight} cleanly"
+    ;; Symbolic knapsack via weighted maps in both constraints and objective
+    (let [sol (pb/solve-symbolic-pb
+                [(pb/<= {:tent 6, :stove 4, :bag 5, :camera 3} 12)]
+                {:maximize {:tent 14, :stove 10, :bag 12, :camera 13}})]
+      (is (= 35 (:objective (meta sol))))
+      (is (true? (:optimal? (meta sol))))
+      (is (= #{:stove :bag :camera}
+             (into #{} (remove sat/not?) sol))))
+    ;; Integer-level PB with weighted maps
+    (let [sol (pb/solve-pb [(pb/<= {1 2, 2 3, 3 4, 4 5} 5)]
+                           {:maximize {1 3, 2 4, 3 5, 4 6}})]
+      (is (= 7 (:objective (meta sol))))
+      (is (= [1 2 -3 -4] sol)))
+    ;; Structured {:terms ... :offset ...} accepts a weighted map in :terms too
+    (let [sol (pb/solve-symbolic-pb
+                [(pb/>= {:a 4, :b 3, :c 2} 5)]
+                {:minimize {:terms {:a 10, :b 3, :c 7} :offset 100}})]
+      (is (= 110 (:objective (meta sol)))))
+    ;; A symbolic variable literally named :terms with an integer weight is treated as a weighted map
+    (let [sol (pb/solve-symbolic-pb
+                [(pb/= {:terms 1, :other 1} 1)]
+                {:maximize {:terms 5, :other 2}})]
+      (is (= 5 (:objective (meta sol))))
+      (is (= #{:terms} (into #{} (remove sat/not?) sol))))
+    ;; Non-integer weight throws a clear error instead of silently optimizing 0
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Weighted PB map values must be integers"
+                          (pb/solve-symbolic-pb [(pb/<= {:a 1} 1)] {:maximize {:a :bad}})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Weighted PB map values must be integers"
+                          (pb/<= {:a "bad"} 1)))))
