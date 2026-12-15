@@ -172,7 +172,10 @@
    and/or PBConstraints) and optional timeout (ms) or options map (supporting
    :timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
    :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
-   When :minimize or :maximize is given, lazily enumerates all optimal solutions.
+   With :minimize or :maximize, enumerate only globally optimal solutions.
+   :distinct-by accepts a sequence or set of positive variable IDs from the model
+   or objective. Return one complete solution per combination of their values.
+   [] yields at most one solution.
    Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-pb clauses))
   ([clauses timeout-or-opts] (pb/solutions-pb clauses (->opts timeout-or-opts true)))
@@ -220,7 +223,9 @@
    timeout (ms) or options map (supporting :timeout, :timeout-on-conflicts, :timeout-atom,
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy),
    or timeout + timeout-atom.
-   When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
+   With :minimize or :maximize, enumerate only globally optimal solutions.
+   :distinct-by accepts a sequence or set of symbolic variable keys. Return one
+   complete solution per combination of their values. [] yields at most one solution.
    Returns lazy sequence of solutions. Stats attached as metadata to each solution."
   ([clauses] (pb/solutions-symbolic-pb clauses {:formula-mode? false}))
   ([clauses timeout-or-opts]
@@ -276,7 +281,9 @@
    and/or PBConstraints and optional timeout (ms), options map (supporting :timeout,
    :timeout-on-conflicts, :timeout-atom, :minimize, :maximize, :allow-suboptimal?,
    :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
-   When :minimize or :maximize is given, lazily enumerates all distinct optimal solutions.
+   With :minimize or :maximize, enumerate only globally optimal solutions.
+   :distinct-by accepts a sequence or set of symbolic variable keys. Return one
+   complete solution per combination of their values. [] yields at most one solution.
    Returns lazy sequence of distinct solutions. Stats attached as metadata."
   ([wffs] (pb/solutions-symbolic-pb wffs {:formula-mode? true}))
   ([wffs timeout-or-opts]

@@ -246,6 +246,7 @@
 (defrecord FDPow [base exp])
 (defrecord FDScalarProd [coeffs exprs])
 (defrecord FDBoolToInt [expr])
+(defrecord FDIfElse [test then-expr else-expr])
 (defrecord FDMin [exprs])
 (defrecord FDMax [exprs])
 (defrecord FDAbs [expr])
@@ -266,6 +267,7 @@
       (instance? FDPow x)
       (instance? FDScalarProd x)
       (instance? FDBoolToInt x)
+      (instance? FDIfElse x)
       (instance? FDMin x)
       (instance? FDMax x)
       (instance? FDAbs x)
@@ -385,6 +387,14 @@
   "Coerce a Boolean symbolic variable or Boolean formula into a 0/1 integer expression."
   [expr]
   (->FDBoolToInt expr))
+
+(defn if-else
+  "An integer expression that takes then-expr when test holds and else-expr otherwise.
+   The test may be a Boolean variable, constant or reifiable formula. Only the
+   selected branch must be defined. Clojure evaluates both branch arguments
+   when building the model."
+  [test then-expr else-expr]
+  (->FDIfElse test then-expr else-expr))
 
 (defn min-of
   "Minimum of a non-empty collection of FD expressions (or 2+ expression arguments).
@@ -1541,6 +1551,7 @@
   FDPow             (-library-node? [_] true)
   FDScalarProd      (-library-node? [_] true)
   FDBoolToInt       (-library-node? [_] true)
+  FDIfElse          (-library-node? [_] true)
   FDMin             (-library-node? [_] true)
   FDMax             (-library-node? [_] true)
   FDAbs             (-library-node? [_] true)
@@ -1622,7 +1633,7 @@
   (reify-formula [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this)))
 
 (doseq [cls [FDAdd FDNeg FDSub FDMul FDQuot FDRem FDMod FDPow
-             FDScalarProd FDBoolToInt FDMin FDMax FDAbs FDNth FDArgMax FDArgMin]]
+             FDScalarProd FDBoolToInt FDIfElse FDMin FDMax FDAbs FDNth FDArgMax FDArgMin]]
   (extend cls
     pb/IBooleanFormula
     {:post-formula  (fn [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this))
@@ -1632,15 +1643,17 @@
 ;; Linear Expression Flattening & Validation
 ;; ---------------------------------------------------------------------------
 
-(defn- boolean-formula-like? [x]
+(defn- reifiable-formula? [x]
   (or (boolean? x)
       (sat/formula? x)
       (sat/constraint? x)
       (pb/pb-constraint? x)
       (instance? FDRel x)
       (instance? FDMember x)
-      (instance? FDCount x)
-      (instance? FDLex x)))
+      (instance? FDCount x)))
+
+(defn- boolean-formula-like? [x]
+  (or (reifiable-formula? x) (instance? FDLex x)))
 
 (defn- scale-linear [lin factor]
   (if (zero? factor)
@@ -1808,6 +1821,8 @@
     (instance? FDMul x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDScalarProd x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDBoolToInt x) (contains-partial-expr? (:expr x))
+    (instance? FDIfElse x) (or (contains-partial-expr? (:then-expr x))
+                               (contains-partial-expr? (:else-expr x)))
     (instance? FDMin x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDMax x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDAbs x) (contains-partial-expr? (:expr x))
@@ -1836,6 +1851,9 @@
         :else x))
     x))
 
+;; When folding an expression, reuse the variable walk to check arithmetic
+;; leaves in discarded operands without lowering any of their operations.
+(def ^:private ^:dynamic *validation-domains* nil)
 (declare collect-bool-vars-in-fd-arg)
 
 (defn- collect-bool-vars-in-expr
@@ -1862,8 +1880,16 @@
     (pb/pb-constraint? x) (reduce #(collect-bool-vars-in-expr (second %2) %1) acc (:terms x))
     (sat/constraint? x) (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
 
-    ;; Inside FD arithmetic expressions: only FDBoolToInt (or nested formulas) introduce Boolean vars
+    ;; Only Boolean positions introduce implicit Boolean variables.
     (instance? FDBoolToInt x) (collect-bool-vars-in-expr (:expr x) acc)
+    (instance? FDIfElse x)
+    (let [test (:test x)]
+      (when (or (nil? test) (and (sat/library-node? test) (not (reifiable-formula? test))))
+        (throw (ex-info "fd/if-else requires a Boolean variable, constant or reifiable test"
+                        {:test test})))
+      (let [acc (collect-bool-vars-in-expr test acc)
+            acc (collect-bool-vars-in-fd-arg (:then-expr x) acc)]
+        (collect-bool-vars-in-fd-arg (:else-expr x) acc)))
     (instance? FDAdd x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
     (instance? FDNeg x) (collect-bool-vars-in-fd-arg (:expr x) acc)
     (instance? FDSub x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
@@ -1955,9 +1981,21 @@
    unless they are wrapped in FDBoolToInt or nested inside a Boolean formula."
   [x acc]
   (cond
-    (or (fd-expr? x) (boolean-formula-like? x) (fd-constraint? x))
+    (or (fd-expr? x) (reifiable-formula? x))
     (collect-bool-vars-in-expr x acc)
+
+    (integer? x) acc
+    (fd-constraint? x)
+    (if *validation-domains*
+      (throw (ex-info "Cannot use a non-reifiable constraint as an arithmetic operand"
+                      {:expr x}))
+      (collect-bool-vars-in-expr x acc))
+    *validation-domains* (do (flatten-linear-expr x *validation-domains*) acc)
     :else acc))
+
+(defn- validate-folded-operand! [x domains]
+  (binding [*validation-domains* domains]
+    (collect-bool-vars-in-fd-arg x #{})))
 
 (defn- exact-quot
   "Exact truncated integer quotient a / b without 64-bit Long/MIN_VALUE / -1 overflow."
@@ -2600,9 +2638,45 @@
         :>  [(sat/OR (->FDRel :< e (-' k)) (->FDRel :> e k)) []]
         :>= [(sat/OR (->FDRel :<= e (-' k)) (->FDRel :>= e k)) []]))))
 
+(defn- hoist-if-else
+  "Lower both arms in guarded mode. Only the selected arm contributes definedness
+   conditions to the enclosing relation or objective."
+  [{:keys [test then-expr else-expr] :as node} dm fresh-aux-fd fresh-aux-bool
+   desugar-form desugar-arith]
+  (let [ck [:if-else node]]
+    (if-let [[result defs] (cse-get ck)]
+      [result dm [] defs]
+      (let [test-key [:if-test test]
+            cached-test (cse-get test-key)
+            [selector dm1 test-cs]
+            (cond
+              (contains? *known-bool-vars* test) [test dm []]
+              cached-test [cached-test dm []]
+              :else
+              (let [[form dm' cs _] (desugar-form test dm true)
+                    lit (fresh-aux-bool)]
+                [(cse-put! test-key lit) dm' (conj cs (sat/IFF lit form))]))
+            [a dm2 a-cs a-defs] (desugar-arith then-expr dm1 true)
+            [b dm3 b-cs b-defs] (desugar-arith else-expr dm2 true)
+            [a-lo a-hi] (linear-bounds (flatten-linear-expr a dm3) dm3)
+            [b-lo b-hi] (linear-bounds (flatten-linear-expr b dm3) dm3)
+            [lo hi] (check-long-bounds (min a-lo b-lo) (max a-hi b-hi) "fd/if-else")
+            domain (if (and (clojure.core/= a-lo a-hi) (clojure.core/= b-lo b-hi))
+                     (dom-from-coll [lo hi])
+                     (dom-from-range lo hi))
+            [result dm4] (fresh-aux-fd domain dm3)
+            other (sat/NOT selector)
+            cs (conj (into (into test-cs a-cs) b-cs)
+                     (sat/IMP selector (->FDRel := result a))
+                     (sat/IMP other (->FDRel := result b)))
+            defs (into (mapv #(sat/IMP selector %) a-defs)
+                       (map #(sat/IMP other %) b-defs))]
+        (cse-put! ck [result defs])
+        [result dm4 cs defs]))))
+
 (defn- desugar-expr-node
   "Recursively hoist FDMin, FDMax, FDAbs, nonlinear FDMul, FDQuot, FDRem, FDMod, FDPow,
-   FDNth, and FDArgMax/FDArgMin expressions into auxiliary FD variables with tight domains
+   FDIfElse, FDNth, and FDArgMax/FDArgMin expressions into auxiliary FD variables with tight domains
    and auxiliary defining constraints.
    Under `guarded?` (inside Boolean connectives/reification), partial-operation definedness
    conditions (nonzero divisor, non-negative exponent, in-bounds index) are attached to the
@@ -2612,9 +2686,9 @@
    `FDBoolToInt` before desugaring so implicit and explicit 0/1 conversions obey the exact
    same guarded definedness semantics.
    Returns [rewritten-node updated-domains extra-constraints defs]."
-  ([node doms fresh-aux-fd] (desugar-expr-node node doms fresh-aux-fd false false))
-  ([node doms fresh-aux-fd guarded?] (desugar-expr-node node doms fresh-aux-fd guarded? false))
-  ([root-node root-doms fresh-aux-fd root-guarded? root-arith?]
+  ([node doms fresh-aux-fd fresh-aux-bool]
+   (desugar-expr-node node doms fresh-aux-fd fresh-aux-bool false))
+  ([root-node root-doms fresh-aux-fd fresh-aux-bool root-arith?]
    (letfn [(desugar-arith [x dm g?] (go x dm g? true))
            (desugar-form  [x dm g?] (go x dm g? false))
            (attach-defs [rel-node dm cs defs guarded?]
@@ -2739,6 +2813,16 @@
                   (if (empty? ds2) ds1 (into ds1 ds2))])
 
                ;; Non-linear expression nodes to hoist (with Stage 1 CSE memoization)
+               (instance? FDIfElse node)
+               (let [{:keys [test then-expr else-expr]} node]
+                 (when-not arith? (reject-fd-expr-in-bool-pos! node))
+                 (if (boolean? test)
+                   (let [[chosen unused] (if test [then-expr else-expr] [else-expr then-expr])]
+                     (validate-folded-operand! unused doms)
+                     (desugar-arith chosen doms guarded?))
+                   (hoist-if-else node doms fresh-aux-fd fresh-aux-bool
+                                  desugar-form desugar-arith)))
+
                (instance? FDMin node)
                (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
                  (if (clojure.core/= (clojure.core/count es') 1)
@@ -2890,7 +2974,8 @@
                (if (contains-partial-expr? expr)
                  (let [[_ dm1 cs1 ds1] (desugar-arith expr doms guarded?)]
                    [base dm1 cs1 ds1])
-                 [base doms [] []]))
+                 (do (validate-folded-operand! expr doms)
+                     [base doms [] []])))
              (let [[es' dm1 cs1 ds1] (desugar-arith-seq es doms guarded?)
                    ck [(if is-max? :argmax :argmin)
                        (mapv #(flatten-linear-expr % dm1) es')
@@ -3054,7 +3139,7 @@
              [(assoc node :sources srcs' :dests dsts') dm2 (into cs2 ds2) []]))
 
          :else [node doms [] []]))]
-     (go root-node root-doms root-guarded? root-arith?))))
+     (go root-node root-doms false root-arith?))))
 
 (defn- preprocess-pass
   "Run unary relation, member, element, and positive table domain-tightening pass."
@@ -4470,9 +4555,10 @@
           _ (doseq [c constraints]
               (when (fd-expr? c)
                 (reject-fd-expr-in-bool-pos! c)))]
-    ;; Check for empty initial domain
-    (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)
-    {:unsat? true}
+    ;; An empty domain settles satisfiability immediately. Only :distinct-by
+    ;; still needs the full set of input keys for validation.
+    :let [empty-domain? (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)]
+    (and empty-domain? (nil? (:distinct-by opts))) {:unsat? true}
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
     :let [bool-vars (reduce #(collect-bool-vars-in-expr %2 %1)
@@ -4480,14 +4566,19 @@
                               (collect-bool-vars-in-fd-arg obj-expr declared-bool-vars)
                               declared-bool-vars)
                             constraints)
+          unsat-result (cond-> {:unsat? true}
+                         (some? (:distinct-by opts))
+                         (assoc :user-fd-vars (keys init-domains) :user-bools bool-vars))
           collisions (seq (filter #(contains? init-domains %) bool-vars))]
+    empty-domain? unsat-result
+
     collisions
     (let [collision (first collisions)]
       (throw (ex-info (str "Variable key cannot be used as both an FD integer variable and a Boolean variable: "
                            (pr-str collision))
                       {:var collision})))
 
-    ;; 3a. Hoist min-of, max-of, abs, nonlinear *, quot, rem, mod, pow, nth, argmax/argmin (with CSE!)
+    ;; 3a. Hoist nonlinear and conditional expressions with common subexpression elimination.
     (binding [*known-bool-vars* bool-vars
               *cse-cache* (volatile! {})]
       (b/cond
@@ -4504,13 +4595,13 @@
                                (pb/->AuxVar [:fd-g (vswap! aux-bool-ctr inc)]))
               [doms-nl cs-nl]
               (reduce (fn [[dm cs] c]
-                        (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd false)]
+                        (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd fresh-aux-bool)]
                           [dm' (into (into (conj cs c') extra) defs)]))
                       [init-domains []]
                       constraints)
               [obj-expr' doms-nl cs-nl]
               (if (some? obj-expr)
-                (let [[oe' dm' extra defs] (desugar-expr-node obj-expr doms-nl fresh-aux-fd false true)]
+                (let [[oe' dm' extra defs] (desugar-expr-node obj-expr doms-nl fresh-aux-fd fresh-aux-bool true)]
                   [oe' dm' (into (into cs-nl extra) defs)])
                 [nil doms-nl cs-nl])
 
@@ -4563,7 +4654,7 @@
               pass1 (preprocess-pass constraints0 domains0)]
         (or (:unsat? pass1)
             (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) (:domains pass1)))
-        {:unsat? true}
+        unsat-result
 
         ;; 4b. Expand Phase 4 & high-level globals (graph, circuit, regular, nvalue, assignment, value-precede)
         :let [has-p4? (some #(or (instance? FDGraphConstraint %)
@@ -4625,7 +4716,7 @@
                       (preprocess-pass cs-p4 doms-p4))]
         (or (:unsat? pass2)
             (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) (:domains pass2)))
-        {:unsat? true}
+        unsat-result
         {:unsat? false
          :domains (:domains pass2)
          :constraints (:constraints pass2)
@@ -7519,7 +7610,7 @@
                          (some? (:maximize opts)) (:maximize opts)
                          :else nil)
           stage1 (preprocess-stage1 items obj-expr opts)]
-    (:unsat? stage1) {:unsat? true}
+    (:unsat? stage1) stage1
     :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars declared-bool-vars bool-vars]} stage1
           obj-expr' (:obj-expr stage1)
           usage0 (analyze-var-usage constraints domains)
@@ -7743,19 +7834,24 @@
 (defn solutions
   "Return a lazy sequence of all distinct solutions (as maps with stats metadata)
    for a collection of FD/PB/Boolean constraints.
-   When :minimize or :maximize is specified, finds the optimal objective value and
-   lazily enumerates all distinct optimal solutions.
+   With :minimize or :maximize, enumerate only globally optimal solutions.
+   :distinct-by accepts a sequence or set of variable keys. Return one complete
+   solution per combination of their values. [] yields at most one solution.
    Blocks only on primary literals of user variables so auxiliary variables never
    produce duplicate user-level solutions."
   ([constraints] (solutions constraints nil))
   ([constraints opts]
    (b/cond
      :let [opts (normalize-fd-opts opts)
-           compiled (compile-fd-problem constraints opts)]
+           {:keys [ir plans user-fd-vars user-bools sym->int lazy-cuts-fn int-obj sat-opt] :as compiled}
+           (compile-fd-problem constraints opts)
+           block-keys (pb/solution-keys (:distinct-by opts) user-fd-vars user-bools)]
      (:unsat? compiled) ()
-     :let [{:keys [ir plans user-fd-vars user-bools sym->int lazy-cuts-fn int-obj sat-opt]} compiled
-           primary-sat-syms (concat (mapcat #(primary-sat-vars (get plans %)) user-fd-vars)
-                                    user-bools)
+     :let [primary-sat-syms (mapcat (fn [k]
+                                      (if-let [plan (get plans k)]
+                                        (primary-sat-vars plan)
+                                        [k]))
+                                    block-keys)
            block-var-ids (into [] (keep sym->int) primary-sat-syms)]
      (map (fn [res]
             (attach-solution-meta compiled

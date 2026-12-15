@@ -490,33 +490,33 @@ More commonly, you'll take advantage of comparators returning Boolean variables 
 
 When working with Boolean variables and comparator outputs in fd's solvers, all formula building constructors and the logical constraints `exactly`, `at-least`, and `at-most` behave exactly as they did in core's solvers.
 
-### Negating and reifying FD constraints
+### Conditional arithmetic expressions
 
-Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct negation** means wrapping a top-level constraint in `NOT` (or `!`), whereas **reification** means introducing a Boolean truth value for the constraint so it can appear inside `IMP`, `OR`, `IFF`, `XOR`, `IF-ELSE`, `at-most`/`at-least`/`exactly`, or arithmetic via `fd/bool->int`. Constraints that support neither must be posted as positive top-level constraints (or inside a top-level `AND`).
+Another useful mix of integer and Boolean expressions shows up in `fd/if-else` which makes conditional arithmetic constraints possible.
 
-| Construct | Direct negation | Reification |
-| :--- | :---: | :---: |
-| FD relations (`=`, `!=`, `<`, `<=`, `>`, `>=`), `member`, `count`, `increasing`/`decreasing` variants, `sliding-sum` | Yes | Yes |
-| `table-in`, `table-notin`, `lex<`, `lex<=` | Yes | No |
-| `all-different`, `all-different-except-0`, `cardinality`, `element`, `disjunctive`, `diffn`, `cumulative` | No | No |
-| Graph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`), `circuit`, `subcircuit`, `regular`, `nvalue`, `assignment`, `value-precede`, `value-precede-chain` | No | No |
+`(fd/if-else test then-expr else-expr)` constructs an integer expression whose value depends on whether `test` is true or false. The test can be a Boolean variable, a Boolean constant, or any reifiable formula. Both branches can be arbitrary FD arithmetic expressions.
+
+For example, suppose you want to divide 12 by `:n`, with the convention that the result is zero when `:n` is zero.
 
 ```clojure
-;; Direct negation of a negatable constraint (equivalent to (fd/lex< [:c :d] [:a :b]))
-=> (fd/solve [(fd/in-all [:a :b :c :d] 0 1)
-              (NOT (fd/lex<= [:a :b] [:c :d]))])
-{:a 1, :b 1, :c 0, :d 1}
-
-;; Reifying a constraint inside an implication
-=> (fd/solutions [(fd/in :x 1 3)
-                  (fd/bool :restricted)
-                  (IMP :restricted (fd/member :x #{1 3}))])
-({:x 1, :restricted false}
- {:x 3, :restricted false}
- {:x 2, :restricted false}
- {:x 3, :restricted true}
- {:x 1, :restricted true})
+=> (let [cost (fd/if-else (fd/= :n 0) 0 (fd/quot 12 :n))]
+     (set (fd/solutions [(fd/in :n 0 2)
+                         (fd/in :cost 0 12)
+                         (fd/= :cost cost)])))
+#{{:n 0, :cost 0} {:n 1, :cost 12} {:n 2, :cost 6}}
 ```
+
+Notice that `:n` can still be zero. Only the selected branch needs to be defined, so the division by zero in the unselected branch doesn't rule out that solution.
+
+Conditional expressions can be nested and used in arithmetic, comparisons, global constraints, and optimization objectives. For example, you could assign a task a cost only if it is scheduled:
+
+```clojure
+(fd/if-else :scheduled (fd/* :hours :rate) 0)
+```
+
+Keep in mind that `fd/if-else` is a function, so Clojure evaluates both arguments when constructing the model. The conditional selection happens when solving the model.
+
+Use `sat/IF-ELSE` to construct a Boolean formula and `fd/if-else` to construct an integer expression.
 
 ### Working with FD solutions
 
@@ -534,6 +534,42 @@ When a model mixes integer variables and Boolean variables, `fd/solve` returns a
 => (fd/true-bools sol)
 #{:b}
 ```
+
+### Distinct solutions
+
+Sometimes your model contains auxiliary variables that help express the problem, but whose values you don't really care about when deciding whether two solutions are different. For example, you might be interested in every distinct coloring of a puzzle board, even if there are many ways to assign the other variables in your model for any given coloring.
+
+All five solution enumeration functions (`sat/solutions`, `sat/solutions-symbolic-cnf`, `sat/solutions-symbolic-formula`, `fd/solutions`, and `bv/solutions`) accept a `:distinct-by` option that specifies which variables distinguish solutions.
+
+```clojure
+=> (sat/solutions-symbolic-formula (OR :x :y) {:distinct-by [:x]})
+([(! :x) :y] [:x (! :y)])
+```
+
+Normally, `(OR :x :y)` has three solutions. With `:distinct-by [:x]`, you get just two, one for each possible value of `:x`.
+
+Here's a similar example using finite-domain variables:
+
+```clojure
+=> (fd/solutions [(fd/in :digit 1 2) (fd/bool :helper)]
+                 {:distinct-by [:digit]})
+({:digit 1, :helper false} {:digit 2, :helper false})
+```
+
+Without `:distinct-by`, this problem has four solutions. With `:distinct-by [:digit]`, you get just two, one for each possible value of `:digit`.
+
+Notice that each solution is still a **complete solution**, including the values of variables omitted from `:distinct-by`. Which representative of each group you get is unspecified.
+
+This can be considerably more efficient than filtering the solutions yourself, because the solver can rule out all the remaining solutions with the same combination of values in a single step.
+
+- `:distinct-by` accepts a sequence or set of variables.
+- For `sat/solutions`, specify positive integer variable IDs, e.g. `{:distinct-by [1 3 5]}`.
+- For symbolic, finite-domain, and bitvector solvers, specify variable keys. Vector-valued keys work as usual, e.g. `{:distinct-by [[:cell 2 3] [:cell 2 4]]}`.
+- Repeated keys are ignored. Unknown keys result in an exception.
+- `:distinct-by []` returns at most one solution.
+- Omitting `:distinct-by` or passing `nil` gives the usual behavior of enumerating all distinct solutions.
+
+When combined with `:minimize` or `:maximize`, the solver first finds the global optimum and then enumerates distinct solutions having that optimum, even if the objective depends on variables omitted from `:distinct-by`.
 
 ### Minimize/Maximize
 
@@ -1373,6 +1409,34 @@ Whereas `fd/hcp` models a cycle using Boolean variables on edges of a graph, `ci
 Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` point to themselves (omitted from the cycle).
 
 ---
+
+### Negating and reifying FD constraints
+
+Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct negation** means wrapping a top-level constraint in `NOT` (or `!`), whereas **reification** means introducing a Boolean truth value for the constraint so it can appear inside `IMP`, `OR`, `IFF`, `XOR`, `IF-ELSE`, `at-most`/`at-least`/`exactly`, the test position of `fd/if-else`, or arithmetic via `fd/bool->int`. Constraints that support neither must be posted as positive top-level constraints (or inside a top-level `AND`).
+
+| Construct | Direct negation | Reification |
+| :--- | :---: | :---: |
+| FD relations (`=`, `!=`, `<`, `<=`, `>`, `>=`), `member`, `count`, `increasing`/`decreasing` variants, `sliding-sum` | Yes | Yes |
+| `table-in`, `table-notin`, `lex<`, `lex<=` | Yes | No |
+| `all-different`, `all-different-except-0`, `cardinality`, `element`, `disjunctive`, `diffn`, `cumulative` | No | No |
+| Graph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`), `circuit`, `subcircuit`, `regular`, `nvalue`, `assignment`, `value-precede`, `value-precede-chain` | No | No |
+
+```clojure
+;; Direct negation of a negatable constraint (equivalent to (fd/lex< [:c :d] [:a :b]))
+=> (fd/solve [(fd/in-all [:a :b :c :d] 0 1)
+              (NOT (fd/lex<= [:a :b] [:c :d]))])
+{:a 1, :b 1, :c 0, :d 1}
+
+;; Reifying a constraint inside an implication
+=> (fd/solutions [(fd/in :x 1 3)
+                  (fd/bool :restricted)
+                  (IMP :restricted (fd/member :x #{1 3}))])
+({:x 1, :restricted false}
+ {:x 3, :restricted false}
+ {:x 2, :restricted false}
+ {:x 3, :restricted true}
+ {:x 1, :restricted true})
+```
 
 ## FD Solver API Summary
 

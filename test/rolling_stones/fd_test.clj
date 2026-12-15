@@ -3126,3 +3126,146 @@
       (is (= :sat (:solver st-disj)))
       (is (zero? (:pb-constraints st-disj)))
       (is (some? sol-disj)))))
+
+(deftest fd-distinct-by-test
+  (testing "Each group contributes one complete solution across all FD encodings"
+    (doseq [encoding [:direct :order :binary]]
+      (let [cell [:cell 0 1]
+            model [(fd/in cell [-3 2 7] {:encoding encoding})
+                   (fd/in :helper 1 2) (fd/bool :flag)
+                   (IMP :flag (fd/> cell 0))]
+            all (set (fd/solutions model))]
+        (is (= all (set (fd/solutions model {:distinct-by nil}))))
+        (doseq [ks [[cell] [cell cell] #{:flag} [cell :flag] []]]
+          (let [group-key #(select-keys % ks)
+                groups (set (map group-key all))
+                sols (vec (fd/solutions model {:distinct-by ks}))]
+            (is (= (count groups) (count sols)))
+            (is (= groups (set (map group-key sols))))
+            (is (every? all sols))
+            (is (every? #(:solver (meta %)) sols)))))))
+  (testing "The maximum is global, and ties are blocked from the first model onward"
+    (let [model [(fd/in :x 0 2) (fd/in :score 0 2 {:encoding :order})
+                 (fd/bool :helper) (fd/<= :score (fd/+ :x 1))]]
+      (doseq [strategy [:auto :linear :binary]]
+        (let [sols (vec (fd/solutions model {:maximize :score :opt-strategy strategy
+                                             :distinct-by [:x]}))]
+          (is (= [1 2] (sort (map :x sols))))
+          (is (every? #(and (boolean? (:helper %)) (= 2 (:score %) (:objective (meta %)))
+                            (:optimal? (meta %))) sols))))
+      (is (= [2] (map :score (fd/solutions model {:maximize :score :distinct-by []}))))))
+  (testing "Fixed keys and contradictions"
+    (is (= 1 (count (fd/solutions [(fd/in :x 3 3) (fd/bool :b)] {:distinct-by [:x]}))))
+    (is (empty? (fd/solutions [(fd/in :x 1 0)] {:distinct-by [:x]})))
+    (is (empty? (fd/solutions [false] {:distinct-by []})))
+    (doseq [model [[(fd/bool :known)] [(fd/in :known 1 0)]]]
+      (is (= :missing (try (fd/solutions model {:distinct-by [:missing]})
+                           (catch clojure.lang.ExceptionInfo e (:key (ex-data e)))))))
+    (doseq [invalid [:x false {:x true}]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"distinct-by"
+                            (fd/solutions [(fd/bool :x)] {:distinct-by invalid})))))
+  (testing "Graph metadata and all decision keys survive grouping"
+    (let [g (fd/tree [[:a :b] [:b :c] [:a :c]] {:spanning true})]
+      (doseq [mode [:eager :lazy]]
+        (let [sols (vec (fd/solutions [g] {:distinct-by [[:a :b]] :graph-encoding mode}))]
+          (is (= #{true false} (set (map #(get % [:a :b]) sols))))
+          (is (= 2 (count sols)))
+          (doseq [sol sols]
+            (is (= 2 (count (:edges (fd/subgraph sol)))))
+            (is (= (fd/subgraph g sol) (fd/subgraph sol))))))))
+  (testing "One incremental solver decodes two representatives despite 20 free helpers"
+    (let [starts (atom 0) decoded (atom 0)
+          decode @#'fd/decode-solution-map
+          model [(fd/bool :pick) (fd/bool-all (map #(vector :helper %) (range 20)))]
+          opts {:distinct-by [:pick]
+                :solver-fn #(do (swap! starts inc) (org.sat4j.minisat.SolverFactory/newDefault))}]
+      (with-redefs-fn {#'fd/decode-solution-map
+                       (fn [compiled m] (swap! decoded inc) (decode compiled m))}
+        (fn []
+          (let [sols (fd/solutions model opts)]
+            (is (zero? @decoded))
+            (is (= #{true false} (set (map :pick sols))))
+            (is (= [21 21] (map count sols)))
+            (is (= 2 @decoded))
+            (is (= 1 @starts))))))))
+
+(deftest fd-if-else-test
+  (let [n (fd/in :n 0 2)
+        q (fd/quot 12 :n)
+        zero (fd/= :n 0)
+        cost (fd/if-else zero 0 q)
+        costs (fn [expr]
+                (set (fd/solutions [n (fd/in :cost 0 12) (fd/= :cost expr)])))]
+    (testing "Only the selected branch must be defined"
+      (is (= #{{:n 0 :cost 0} {:n 1 :cost 12} {:n 2 :cost 6}}
+             (costs cost) (costs (fd/if-else (NOT zero) q 0))))
+      (is (= #{{:n 1 :cost 5} {:n 2 :cost 5}}
+             (costs (fd/if-else zero q 5))))
+      (is (= #{{:n 0} {:n 2}} (set (fd/solutions [n (fd/all-different [cost 12])]))))
+      (is (= #{{:n 0} {:n 1} {:n 2}}
+             (set (fd/solutions [n (fd/= (fd/+ cost 1) (fd/if-else zero 1 (fd/+ q 1)))])))))
+    (testing "A false atomic test includes the case where its quotient is undefined"
+      (is (= #{{:n 0 :cost 3} {:n 1 :cost 3} {:n 2 :cost 4}}
+             (costs (fd/if-else (fd/= q 6) 4 3))
+             (costs (fd/if-else (exactly 1 [(fd/= q 6) false]) 4 3)))))
+    (testing "Two distant constants need only a two-value domain"
+      (is (= #{{:pick true :x Long/MIN_VALUE} {:pick false :x Long/MAX_VALUE}}
+             (set (fd/solutions [(fd/in :x [Long/MIN_VALUE Long/MAX_VALUE])
+                                 (fd/= :x (fd/if-else :pick Long/MIN_VALUE Long/MAX_VALUE))])))))
+    (testing "Undefined selected branches make reified relations false"
+      (let [expr (fd/if-else :pick q 6)
+            rel (fd/= expr 6)
+            yes #{{:n 0 :pick false} {:n 1 :pick false} {:n 2 :pick false}
+                  {:n 2 :pick true}}
+            no #{{:n 0 :pick true} {:n 1 :pick true}}]
+        (is (= yes (set (fd/solutions [n rel]))))
+        (is (= no (set (fd/solutions [n (NOT rel)]))))
+        (is (= (set (concat (map #(assoc % :guard true) yes)
+                            (map #(assoc % :guard false) (concat yes no))))
+               (set (fd/solutions [n (IMP :guard rel)]))))
+        (is (= #{{:n 0 :pick true}}
+               (set (fd/solutions [n (NOT (fd/= (fd/argmin [expr]) 0))]))))))
+    (testing "Sharing a partial expression preserves each use's guard"
+      (let [rel (fd/= (fd/if-else :pick q 0) 0)
+            other (NOT (fd/= q 6))]
+        (doseq [model [[n rel other] [n other rel]]]
+          (is (= #{{:n 0 :pick false} {:n 1 :pick false}} (set (fd/solutions model)))))))
+    (testing "An inactive lookup, power or division does not restrict the model"
+      (doseq [bad [(fd/nth [:n] 1) (fd/pow :n -1) (fd/quot :n 0)]]
+        (is (= #{{:n 0 :pick false} {:n 1 :pick false} {:n 2 :pick false}}
+               (set (fd/solutions [n (fd/= (fd/if-else :pick bad :n) :n)]))))))
+    (testing "Nested objectives with a shared test agree with exhaustive evaluation"
+      (let [test (AND :on (fd/> :n 0))
+            objective (fd/+ (fd/if-else test q (fd/if-else :on 3 -1))
+                            (fd/if-else test :n 2))
+            by-score (group-by (fn [{:keys [n on]}]
+                                 (if (and on (pos? n)) (+ (quot 12 n) n) (+ (if on 3 -1) 2)))
+                               (for [n (range 3) on [true false]] {:n n :on on}))]
+        (doseq [[sense best] [[:minimize min] [:maximize max]]]
+          (let [opt (apply best (keys by-score))
+                sols (vec (fd/solutions [n] {sense objective}))]
+            (is (= (set (get by-score opt)) (set sols)))
+            (is (every? #(= opt (:objective (meta %))) sols)))))
+      (is (= #{{:n 1} {:n 2}}
+             (set (fd/solutions [n] {:minimize (fd/if-else zero q 4)}))))
+      (is (= #{{:pick true} {:pick false}}
+             (set (fd/solutions [] {:maximize (fd/if-else :pick 5 5)}))))
+      (is (= [0 2] (sort (map :n (fd/solutions [n (fd/bool :extra)]
+                                               {:maximize (fd/if-else (fd/member :n [0 2]) 1 0)
+                                                :distinct-by [:n]}))))))
+    (testing "Constant tests fold after validation"
+      (is (= (costs :n) (costs (fd/if-else true :n (fd/quot 12 0)))
+             (costs (fd/if-else false (fd/nth [] :n) :n))))
+      (is (zero? (:aux-fd-vars (fd/stats [n (fd/= (fd/if-else true :n q) 1)]))))
+      (doseq [bad [:missing (fd/= :missing 1) (fd/* :n :missing)]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                              (fd/solve [n (fd/= (fd/if-else true :n bad) 1)]))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                            (fd/solve [n (fd/= (fd/argmin [(fd/if-else true :missing 1)]) 0)])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-reifiable"
+                            (fd/solve [n (fd/= (fd/if-else false (fd/lex< [:n] [1]) 2) 2)])))
+      (doseq [test [nil (fd/+ :n 1) (fd/in :x 1 2) (fd/all-different [:n 2])]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fd/if-else"
+                              (fd/solve [n (fd/= (fd/if-else test 0 1) 1)]))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
+                            (fd/solve [n (NOT (fd/if-else true 1 2))]))))))

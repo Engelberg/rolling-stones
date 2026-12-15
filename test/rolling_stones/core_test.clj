@@ -390,3 +390,63 @@
         (is (= idx (:index (ex-data ex))) (str "Expected index " idx " for " clauses))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 0"
                           (doall (core/solutions-symbolic-cnf [[(! nil) :x]]))))))
+
+(deftest core-distinct-by-test
+  (let [x [:cell 1 2]]
+    (doseq [[enumerate model true-vars k score]
+            [[core/solutions [[1 3] [-3 7] [9 -9]]
+              core/true-integer-variables 1 3]
+             [core/solutions-symbolic-cnf [[x :score] [(! :score) :a] [:b (! :b)]]
+              core/true-symbolic-variables x :score]
+             [core/solutions-symbolic-formula (AND (OR x :score) (IMP :score (XOR :a :b)))
+              core/true-symbolic-variables x :score]]]
+      (testing "Each group contributes exactly one complete solution with metadata"
+        (let [all (set (enumerate model))]
+          (is (= all (set (enumerate model {:distinct-by nil}))))
+          (doseq [ks [[k] (list k k) #{score} [k score] []]]
+            (let [group-key (fn [sol] (let [ts (true-vars sol)] (mapv #(contains? ts %) ks)))
+                  groups (set (map group-key all))
+                  sols (vec (enumerate model {:distinct-by ks}))]
+              (is (= (count groups) (count sols)))
+              (is (= groups (set (map group-key sols))))
+              (is (every? all sols))
+              (is (every? #(:solver (meta %)) sols))))))
+      (testing "Group only the global optima, including the first optimum"
+        (doseq [[sense opt expected] [[:maximize 3 [false true]] [:minimize 0 [true]]]]
+          (let [opts {sense {score 3} :distinct-by [k]}
+                sols (vec (enumerate model opts))]
+            (is (= expected (sort (map #(contains? (true-vars %) k) sols))))
+            (is (every? #(and (= 4 (count %)) (= opt (:objective (meta %)))
+                              (:optimal? (meta %))) sols))
+            (is (= 1 (count (enumerate model (assoc opts :distinct-by []))))))))
+      (testing "Variables appearing only in an objective are valid keys"
+        (let [sols (enumerate model {:maximize {42 0} :distinct-by [42]})]
+          (is (= [false true] (sort (map #(contains? (true-vars %) 42) sols))))))
+      (testing "Unknown variables and invalid option types fail before enumeration"
+        (is (= :unknown (try (enumerate model {:distinct-by [:unknown]})
+                             (catch clojure.lang.ExceptionInfo e (:key (ex-data e))))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"distinct-by"
+                              (enumerate model {:distinct-by :invalid}))))))
+
+  (testing "Empty and contradictory inputs still validate keys"
+    (doseq [[enumerate model k] [[core/solutions [[] [1]] 1]
+                                 [core/solutions-symbolic-cnf [[] [:x]] :x]
+                                 [core/solutions-symbolic-formula [false :x] :x]]]
+      (is (= [[]] (vec (enumerate [] {:distinct-by []}))))
+      (is (empty? (enumerate model {:distinct-by [k]})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown variable"
+                            (enumerate model {:distinct-by [2]})))))
+
+  (testing "Integer keys are positive IDs, not signed literals or unused gaps"
+    (doseq [k [0 -1 2 4]]
+      (is (= k (try (core/solutions [[-1 3]] {:distinct-by [k]})
+                    (catch clojure.lang.ExceptionInfo e (:key (ex-data e)))))))
+    (is (= 2 (count (core/solutions [[-1 3]] {:distinct-by [1]})))))
+
+  (testing "Legacy :block-vars can introduce a free ID unless :distinct-by takes precedence"
+    (let [opts {:block-vars [2]}
+          legacy (core/solutions [[1 3]] opts)
+          grouped (core/solutions [[1 3]] (assoc opts :distinct-by [1]))]
+      (is (= [-2 2] (sort (map second legacy))))
+      (is (= [-1 1] (sort (map first grouped))))
+      (is (every? #(= 2 (count %)) grouped)))))

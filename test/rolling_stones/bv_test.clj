@@ -305,3 +305,26 @@
     (let [st (bv/stats [(bv/in :x 4) (IMP false (at-least 1 [(bv/= :x 1)]))])]
       (is (= 0 (:clauses st)))
       (is (= 0 (:pb-constraints st))))))
+
+(deftest bv-distinct-by-test
+  (let [word [:word 1]
+        model [(bv/in-all [word :helper] 2) (OR :flag (! :flag))]
+        all (set (bv/solutions model))]
+    (is (= 32 (count all)))
+    (is (= all (set (bv/solutions model {:distinct-by nil}))))
+    (doseq [ks [[word] (list word word) #{:flag} [word :flag] []]]
+      (let [group-key #(select-keys % ks)
+            groups (set (map group-key all))
+            sols (vec (bv/solutions model {:distinct-by ks}))]
+        (is (= (count groups) (count sols)))
+        (is (= groups (set (map group-key sols))))
+        (is (every? all sols))
+        (is (every? #(:solver (meta %)) sols))))
+    (testing "Only globally optimal representatives when the objective is a helper"
+      (let [sols (vec (bv/solutions model {:maximize :helper :distinct-by [word]}))]
+        (is (= (range 4) (sort (map #(get % word) sols))))
+        (is (every? #(and (= 3 (:helper %) (:objective (meta %)))
+                          (:optimal? (meta %)) (boolean? (:flag %))) sols))))
+    (is (empty? (bv/solutions (conj model false) {:distinct-by []})))
+    (is (= :unknown (try (bv/solutions model {:distinct-by [:unknown]})
+                         (catch clojure.lang.ExceptionInfo e (:key (ex-data e))))))))

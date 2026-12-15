@@ -941,16 +941,22 @@
 (defn solutions
   "Return lazy sequence of distinct solutions (maps with stats metadata) for
    bitvector and Boolean constraints.
-   When :minimize or :maximize is specified, lazily enumerates all distinct optimal solutions."
+   With :minimize or :maximize, enumerate only globally optimal solutions.
+   :distinct-by accepts a sequence or set of variable keys. Return one complete
+   solution per combination of their values. [] yields at most one solution."
   ([constraints] (solutions constraints nil))
   ([constraints opts]
    (b/cond
      :let [opts (pb/validate-solver-opts! opts)
-           compiled (compile-bv-problem constraints opts)]
+           {:keys [ir widths user-bools sym->int int-obj] :as compiled}
+           (compile-bv-problem constraints opts)
+           block-keys (pb/solution-keys (:distinct-by opts) (keys widths) user-bools)]
      (:unsat? compiled) ()
-     :let [{:keys [ir widths user-bools sym->int int-obj]} compiled
-           primary-syms (clojure.core/concat (for [[v w] widths, j (range (int w))] (->BVBitLit v j))
-                                             user-bools)
+     :let [primary-syms (mapcat (fn [v]
+                                 (if-let [w (get widths v)]
+                                   (map #(->BVBitLit v %) (range (int w)))
+                                   [v]))
+                               block-keys)
            block-ids (into [] (keep sym->int) primary-syms)]
      (map (fn [res]
             (with-meta (decode-bv-solution compiled (:model res))

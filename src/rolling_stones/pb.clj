@@ -233,6 +233,24 @@
                      :supported valid-opt-strategies})))
   opt-strategy)
 
+(defn ^:no-doc solution-keys
+  "Choose user variables for blocking clauses. Decoding always uses the full model."
+  ([requested vars]
+   (if (nil? requested)
+     vars
+     (do
+       (when-not (or (sequential? requested) (set? requested))
+         (throw (ex-info ":distinct-by expects a sequence or set of variable keys"
+                         {:option :distinct-by :value requested})))
+       (let [known (set vars)]
+         (doseq [k requested]
+           (when-not (contains? known k)
+             (throw (ex-info (str "Unknown variable in :distinct-by: " (pr-str k))
+                             {:option :distinct-by :key k}))))
+         (distinct (seq requested))))))
+  ([requested vars bools]
+   (solution-keys requested (concat vars bools))))
+
 (defn- validate-block-vars!
   "Validate :block-vars option when supplied (must be a collection of positive 32-bit integers).
    Returns a vector of distinct int variable IDs, or nil when block-vars is nil."
@@ -2353,7 +2371,8 @@
                                  "; expected a clause collection of non-zero integers, cardinality constraint, or PBConstraint")
                             {:index idx :item x}))))
         (if unsat?
-          {:unsat? true}
+          ;; Retain even variables encountered after a contradiction for :distinct-by validation.
+          {:unsat? true :model-vars (persistent! mentioned)}
           {:unsat? false
            :num-vars max-var
            :model-vars (vec (sort (persistent! mentioned)))
@@ -2382,15 +2401,20 @@
    or :maximize is specified) to integer-level PB/CNF items.
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :block-vars, :solver-fn, :strategy.
+   :distinct-by selects existing positive variable IDs for uniqueness and takes
+   precedence over :block-vars. Results still include every modeled variable.
    `:minimize` and `:maximize` accept a weighted map `{int-lit weight}`, a sequence
    of `[weight int-lit]` pairs, or `{:terms ... :offset n}`."
   ([items] (solutions-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
-         ir (integer-items->ir items opts)
-         obj (parse-objective-opt opts)]
+         requested (:distinct-by opts)
+         ;; Only the low-level :block-vars option can introduce free variables.
+         ir (integer-items->ir items (if (some? requested) (dissoc opts :block-vars) opts))
+         opts (cond-> (assoc opts :objective (parse-objective-opt opts))
+                (some? requested) (assoc :block-vars (solution-keys requested (:model-vars ir))))]
      (map (fn [res] (with-meta (:model res) (:stats res)))
-          (solutions-ir ir (assoc opts :objective obj))))))
+          (solutions-ir ir opts)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Symbolic PB & Formula compilation -> Integer IR
@@ -2623,8 +2647,9 @@
                 (:stats res)))))
 
 (defn solutions-symbolic-pb
-  "Return lazy sequence of distinct solutions (projected over user variables)
-   to symbolic CNF/PB/cardinality/formula constraints.
+  "Return a lazy sequence of distinct solutions to symbolic CNF/PB/cardinality/formula
+   constraints. :distinct-by selects which user variables distinguish solutions.
+   Each result still contains all user variables.
    When :minimize or :maximize is specified (accepting a weighted map `{lit weight}`,
    a sequence of `[weight lit]` pairs, or `{:terms ... :offset n}`), lazily enumerates
    all distinct optimal solutions."
@@ -2637,9 +2662,10 @@
          _ (post-symbolic-items! ctx items formula-mode?)
          obj-spec (compile-symbolic-objective ctx (parse-objective-opt opts))
          compiled (finalize-ctx ctx)
+         block-keys (solution-keys (:distinct-by opts) (:user-bools compiled))
          {:keys [ir vars sym->int int-obj]} (compiled->int-ir compiled obj-spec)
          user-var-ids (when-not (:unsat? ir)
-                        (keep sym->int (:user-bools compiled)))]
+                        (keep sym->int block-keys))]
      (map (fn [res]
             (with-meta (filter-user-model (:model res) vars sym->int)
                        (:stats res)))
