@@ -306,10 +306,10 @@ false
 
 All solvers accept timeout controls in their options map:
 
-- `:timeout`  Wall-clock time limit in milliseconds. If a solve times out, it returns `nil` (or stops the lazy sequence in `solutions`). You can also pass an integer directly in place of the options map as a shorthand, e.g. `(fd/solve constraints 5000)`.
-- `:timeout-on-conflicts`  Limit on the number of Sat4j search conflicts (mutually exclusive with `:timeout`). Conflict-based limits are reproducible across machines and avoid Sat4j's millisecond timer-thread GC caveat (where a solver with a millisecond timeout remains ineligible for garbage collection until the timeout duration elapses).
-- `:timeout-atom`  An atom that is reset to `true` if a timeout occurs, letting you distinguish a timeout from an unsatisfiable model (since both return `nil`).
-- `:allow-suboptimal?`  Relevant when optimizing with `:minimize` or `:maximize` under a timeout. By default (`false`), timing out before optimality is *proven* returns `nil`, even if valid solutions were already found. Setting `:allow-suboptimal? true` returns the **best solution found before the timeout** instead, with `:optimal? false` and `:objective <best-value-found>` in its metadata (and `:timeout-atom` still set to `true`). If optimality is proven before the timeout, `:optimal?` is `true`; if no feasible solution was found in time, it still returns `nil`.
+- `:timeout` — Wall-clock time limit in milliseconds. If a solve times out, it returns `nil` (or stops the lazy sequence in `solutions`). You can also pass an integer directly in place of the options map as a shorthand, e.g. `(fd/solve constraints 5000)`.
+- `:timeout-on-conflicts` — Limit on the number of Sat4j search conflicts (mutually exclusive with `:timeout`). Conflict-based limits are reproducible across machines and avoid Sat4j's millisecond timer-thread GC caveat (where a solver with a millisecond timeout remains ineligible for garbage collection until the timeout duration elapses).
+- `:timeout-atom` — An atom that is reset to `true` if a timeout occurs, letting you distinguish a timeout from an unsatisfiable model (since both return `nil`).
+- `:allow-suboptimal?` — Relevant when optimizing with `:minimize` or `:maximize` under a timeout. By default (`false`), timing out before optimality is *proven* returns `nil`, even if valid solutions were already found. Setting `:allow-suboptimal? true` returns the **best solution found before the timeout** instead, with `:optimal? false` and `:objective <best-value-found>` in its metadata (and `:timeout-atom` still set to `true`). If optimality is proven before the timeout, `:optimal?` is `true`; if no feasible solution was found in time, it still returns `nil`.
 
 ```clojure
 (let [timed-out? (atom false)
@@ -1358,6 +1358,24 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
 * [Fixed-Width Bitvectors (`rolling-stones.bv`)](bv.md) — unsigned modular arithmetic and bitwise constraints (`bv/and`, `bv/xor`, `bv/shl`, `bv/rol`, `bv/slice`, `bv/concat`, etc.)
 * [Pseudo-Boolean Engine (`rolling-stones.pb`)](pb.md) — lower-level `pb/<=`, `pb/>=`, `pb/=`, IR compilation, and custom Sat4j solver integration
 * [Advanced Tuning Guide](AdvancedTuning.md) — per-variable `:encoding` hints, `:opt-strategy`, `:graph-encoding`, custom Sat4j `:solver-fn` engines, and modeling tips
+
+## AI Disclaimer
+
+Version 2.0 was primarily written by Gemini Neon, with design direction from me.
+Version 1.0.3 is the most recent version written without the use of AI.
+
+## Acknowledgements
+
+Rolling Stones is built on top of [Sat4j](https://www.sat4j.org/) by Daniel Le Berre and Anne Parrain.
+
+Version 2.0 was inspired by my experience with the Picat programming language, a Prolog dialect with an integrated SAT solver. The finite-domain constraint-to-SAT compiler (`rolling-stones.fd`) draws heavily on research from the SAT-based constraint programming community, in particular:
+
+* Neng-Fa Zhou & Hakan Kjellerstrand, [*Optimizing SAT Encodings for Arithmetic Constraints*](https://doi.org/10.1007/978-3-319-66158-2_43) (CP 2017) -- PicatSAT's binary/log arithmetic encodings, common subexpression elimination, and circuit optimizations.
+* Neng-Fa Zhou, [*In Pursuit of an Efficient SAT Encoding for the Hamiltonian Cycle Problem*](https://doi.org/10.1007/978-3-030-58475-7_34) (CP 2020) -- graph preprocessing and distance-based cycle encodings.
+* Naoyuki Tamura, Akiko Taga, Satoshi Kitagawa & Mutsunori Banbara, [*Compiling Finite Linear CSP into SAT*](https://doi.org/10.1007/s10601-008-9060-3) (*Constraints* 14(2), 2009; originally CP 2006) -- Sugar's order encoding for finite-domain linear constraints.
+* Amit Metodi & Michael Codish, [*Compiling Finite Domain Constraints to SAT with BEE*](https://arxiv.org/abs/1206.3883) (*TPLP* 2012; extended version [arXiv:1308.3937](https://arxiv.org/abs/1308.3937)) -- hybrid SAT encodings and modeling-level constraint simplification.
+
+Several API ergonomics (including regex-to-automaton compilation via `fd/string->automaton`) were also inspired by Alex Engelberg's [Loco](https://github.com/aengelberg/loco) constraint programming library for Clojure.
 
 ## License
 

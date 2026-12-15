@@ -1,5 +1,11 @@
 # Rolling Stones Change Log
 
+## 2.0.0
+
+* Major upgrade including pseudo-boolean and constraint solving. Sat solvers have also been improved with reification of exactly/at-least/at-most constraints and optional branching strategies.
+* Much of the underlying solving has been moved to the sat.clj namespace, but core.clj is still the home of the primary API for the sat solvers.
+* fd is the namespace for the constraint solver.
+
 ## 1.0.3
 
 * Added exclusion for abs to prevent warning on new version of Clojure which has abs in core.
