@@ -2861,3 +2861,19 @@
             model (conj vars (fd/= (arg [(fd/* :x :y)]) 0))
             size #(select-keys (fd/stats %) [:sat-vars :aux-fd-vars :total-constraints])]
         (is (= (size vars) (size model)))))))
+
+(deftest acyclic-auto-threshold-test
+  (testing "Sparse 180-node grid auto-selects eager binary ranks for fd/acyclic; dense graph selects lazy"
+    (let [R 12 C 15 ;; 180 nodes, 333 edges (333 * 8 = 2664 <= 8192)
+          grid-edges (concat (for [r (range R) c (range (dec C))] [[r c] [r (inc c)]])
+                             (for [r (range (dec R)) c (range C)] [[r c] [(inc r) c]]))
+          c-grid (fd/acyclic grid-edges)
+          st-auto (fd/stats [c-grid])
+          st-lazy (fd/stats [c-grid] {:graph-encoding :lazy})
+          ;; Dense 140-node graph with 1200 edges (1200 * 8 = 9600 > 8192)
+          dense-edges (take 1200 (for [i (range 140) j (range (inc i) 140)] [i j]))
+          st-dense (fd/stats [(fd/acyclic dense-edges)])]
+      (is (nil? (:lazy-graphs st-auto)))
+      (is (= :sat (:solver st-auto)))
+      (is (= 1 (:lazy-graphs st-lazy)))
+      (is (= 1 (:lazy-graphs st-dense))))))

@@ -4,7 +4,7 @@
             [rolling-stones.sat :as sat])
   (:import [java.math BigInteger]
            [org.sat4j.core Vec VecInt]
-           [org.sat4j.minisat.core ICDCL IPhaseSelectionStrategy Solver SolverStats]
+           [org.sat4j.minisat.core ICDCL IPhaseSelectionStrategy]
            [org.sat4j.minisat.orders NegativeLiteralSelectionStrategy
                                      PhaseCachingAutoEraseStrategy
                                      PhaseInLastLearnedClauseSelectionStrategy
@@ -117,27 +117,30 @@
   (let [^"[Ljava.math.BigInteger;" arr (into-array BigInteger (map ->bigint coll))]
     (Vec. arr)))
 
+(def ^:private sat4j-stat-key-map
+  {"starts"                :starts
+   "decisions"             :decisions
+   "propagations"          :propagations
+   "inspects"              :inspects
+   "shortcuts"             :shortcuts
+   "conflicts"             :conflicts
+   "learnedliterals"       :learned-literals
+   "learnedclauses"        :learned-clauses
+   "ignoredclauses"        :ignored-clauses
+   "learnedbinaryclauses"  :learned-binary-clauses
+   "learnedternaryclauses" :learned-ternary-clauses
+   "rootSimplifications"   :root-simplifications
+   "reducedliterals"       :reduced-literals
+   "changedreason"         :changed-reason
+   "reduceddb"             :reduced-db
+   "updateLBD"             :update-lbd
+   "importedUnits"         :imported-units})
+
 (defn- stats-map [^ISolver solver]
-  (if (instance? Solver solver)
-    (let [^SolverStats stats (.getStats ^Solver solver)]
-      {:starts (.getStarts stats)
-       :decisions (.getDecisions stats)
-       :propagations (.getPropagations stats)
-       :inspects (.getInspects stats)
-       :shortcuts (.getShortcuts stats)
-       :conflicts (.getConflicts stats)
-       :learned-literals (.getLearnedliterals stats)
-       :learned-clauses (.getLearnedclauses stats)
-       :ignored-clauses (.getIgnoredclauses stats)
-       :learned-binary-clauses (.getLearnedbinaryclauses stats)
-       :learned-ternary-clauses (.getLearnedternaryclauses stats)
-       :root-simplifications (.getRootSimplifications stats)
-       :reduced-literals (.getReducedliterals stats)
-       :changed-reason (.getChangedreason stats)
-       :reduced-db (.getReduceddb stats)
-       :update-lbd (.getUpdateLBD stats)
-       :imported-units (.getImportedUnits stats)})
-    (into {} (for [[k v] (.getStat solver)] [(keyword k) v]))))
+  (into {}
+        (map (fn [[k v]]
+               [(get sat4j-stat-key-map k (keyword k)) v]))
+        (.getStat solver)))
 
 (def ^:private valid-opt-strategies #{:auto :binary :linear})
 
@@ -268,9 +271,8 @@
        :used-conflicts 0})))
 
 (defn- solver-conflicts ^long [^ISolver solver]
-  (if (instance? Solver solver)
-    (.getConflicts (.getStats ^Solver solver))
-    (long (or (get (.getStat solver) "conflicts") 0))))
+  (let [c (get (.getStat solver) "conflicts")]
+    (if (number? c) (long c) 0)))
 
 (defn- set-timeout-atom! [timeout-atom]
   (when timeout-atom

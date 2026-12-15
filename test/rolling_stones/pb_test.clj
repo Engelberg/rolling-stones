@@ -422,4 +422,30 @@
         ;; Direct solve-ir also returns full signed model
         (is (= [-1 -2] (:model (pb/solve-ir ir)))))
       ;; Sparse integer PB list is still preserved (variable 2 omitted unless requested)
-      (is (= #{[-1 3] [1 -3] [1 3]} (set (pb/solutions-pb [[1 3]])))))))
+      (is (= #{[-1 3] [1 -3] [1 3]} (set (pb/solutions-pb [[1 3]]))))))
+
+  (testing "ISolver.getStat works uniformly across Solver and ISolver decorators for stats and conflict budgets"
+    (let [mk-dec #(proxy [org.sat4j.tools.SolverDecorator]
+                    [(org.sat4j.minisat.SolverFactory/newDefault)])
+          sol-std (pb/solve-pb [[1 2] [-1 2]])
+          sol-dec (pb/solve-pb [[1 2] [-1 2]] {:solver-fn mk-dec})]
+      (doseq [m [(meta sol-std) (meta sol-dec)]]
+        (doseq [k [:starts :decisions :propagations :conflicts :learned-clauses
+                   :learned-literals :root-simplifications :imported-units]]
+          (is (number? (get m k)) (str "Missing or non-numeric stat " k))))
+      ;; Conflict budget works with non-Solver ISolver decorator
+      (let [pigeons 9
+            holes 8
+            at-least-one (for [p (range pigeons)]
+                           (vec (for [h (range holes)] [:p p h])))
+            at-most-one (for [h (range holes)
+                              p1 (range pigeons)
+                              p2 (range (inc p1) pigeons)]
+                          [(! [:p p1 h]) (! [:p p2 h])])
+            ta (atom false)
+            res (pb/solve-symbolic-pb (concat at-least-one at-most-one)
+                                      {:solver-fn mk-dec
+                                       :timeout-on-conflicts 5
+                                       :timeout-atom ta})]
+        (is (nil? res))
+        (is (true? @ta))))))

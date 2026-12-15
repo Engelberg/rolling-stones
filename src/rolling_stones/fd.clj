@@ -3100,6 +3100,7 @@
 
 (def ^:private order-threshold 128)
 (def ^:private lazy-graph-threshold 128)
+(def ^:private lazy-acyclic-edge-bit-threshold 8192)
 
 (defn- expand-undirected-connectivity
   "Emit undirected connectivity constraints on `n` vertices using aux ranks.
@@ -3244,6 +3245,22 @@
                          "; expected :auto, :eager, or :lazy")
                     {:graph-encoding graph-encoding}))))
 
+(defn- use-lazy-acyclic?
+  "Acyclicity lazy cuts block individual cycles rather than cutsets, while eager binary
+   ranks take only O(|E| log n) clauses. Stay eager on sparse graphs until |E| * log2(n)
+   exceeds lazy-acyclic-edge-bit-threshold (e.g., grids up to ~400 nodes)."
+  [graph-encoding n edge-count]
+  (case (or graph-encoding :auto)
+    :lazy  true
+    :eager false
+    :auto  (and (clojure.core/> (long n) lazy-graph-threshold)
+                (clojure.core/> (clojure.core/* (long edge-count)
+                                                (max 1 (pb/bit-length (dec (long n)))))
+                                lazy-acyclic-edge-bit-threshold))
+    (throw (ex-info (str "Unknown :graph-encoding " (pr-str graph-encoding)
+                         "; expected :auto, :eager, or :lazy")
+                    {:graph-encoding graph-encoding}))))
+
 (defn- expand-graph-constraint
   "Expand an FDGraphConstraint into auxiliary FD vars + SAT/PB/cardinality constraints,
    plus an optional lazy connectivity/subtour cut specification for large graphs.
@@ -3330,7 +3347,7 @@
         (clojure.core/<= n 1)
         [dm cs-collapsed nil]
 
-        (use-lazy-graph? graph-encoding n)
+        (use-lazy-acyclic? graph-encoding n (clojure.core/count simple-edges))
         [dm cs-collapsed {:kind (if directed? :acyclic-dir :acyclic-undir)
                           :n n
                           :node-lits nvars
@@ -7297,7 +7314,8 @@
      :strategy             Sat4j phase selection strategy (:positive, :negative, :random, :rsat,
                            :rsat-learned, :last-learned, :auto-erase, or IPhaseSelectionStrategy)
      :graph-encoding       connectivity/cycle encoding for :hcp/:connected/:path/:tree/:acyclic/:circuit/:subcircuit
-                           (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 and incremental lazy cuts for n > 128)
+                           (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 — and for sparse :acyclic
+                            graphs with |E| * ceil(log2 n) <= 8192 — and incremental lazy cuts for larger/denser graphs)
      :opt-strategy         optimization strategy (:auto, :binary, or :linear; :auto uses pure-SAT binary search
                            for single-var objectives on PB-free problems and binary PB search for large spans)
    Returns a unified map {var-key value ...} with Sat4j + encoding stats in metadata,

@@ -58,7 +58,7 @@ Subgraph and cycle constraints (`fd/hcp`, `fd/connected`, `fd/path`, `fd/tree`, 
 (fd/solve [(fd/hcp big-graph {:spanning true})] {:graph-encoding :lazy})
 ```
 
-- **`:auto`** *(default)* — Uses `:eager` rank/distance variables for graphs with `<= 128` nodes, and switches to `:lazy` incremental subtour/cutset elimination for larger graphs (`> 128` nodes).
+- **`:auto`** *(default)* — Uses `:eager` rank/distance variables for graphs with `<= 128` nodes, and switches to `:lazy` incremental subtour/cutset elimination for larger graphs (`> 128` nodes). For `fd/acyclic` specifically (where lazy cuts block individual cycles rather than cutsets, and eager binary ranks take only `O(|E| log n)` clauses), `:auto` stays `:eager` on larger sparse graphs while `|E| * ceil(log2 n) <= 8192` (e.g., grids up to ~400 nodes) before switching to `:lazy`.
 - **`:eager`** — Encodes connectivity/single-cycle upfront using order- or binary-encoded rank/distance variables. Often faster on small-to-medium graphs (or dense graphs with tight side constraints) because Sat4j learns from connectivity conflicts immediately.
 - **`:lazy`** — Uses a CEGAR (Counterexample-Guided Abstraction Refinement) loop: solves the degree/structural relaxation first, checks if the resulting subgraph is connected / a single cycle, and if not, adds targeted cutset clauses incrementally and re-solves (retaining all learned clauses). Dramatically smaller initial encodings on large sparse graphs (e.g., large grid Hamiltonian cycles or TSP instances).
 
