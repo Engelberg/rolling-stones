@@ -764,12 +764,13 @@
   (as-norm-ge [this ctx polarity]
     (pb->norm-ge ctx this polarity)))
 
-(defn- flatten-or-disjuncts [exprs]
-  (mapcat (fn [e]
+(defn- flatten-or-disjuncts-into! [acc exprs]
+  (reduce (fn [a e]
             (cond
-              (sat/or? e) (flatten-or-disjuncts (:literals e))
-              (sat/imp? e) (flatten-or-disjuncts [(sat/NOT (:literal1 e)) (:literal2 e)])
-              :else [e]))
+              (sat/or? e)  (flatten-or-disjuncts-into! a (:literals e))
+              (sat/imp? e) (flatten-or-disjuncts-into! (conj! a (sat/NOT (:literal1 e))) [(:literal2 e)])
+              :else (conj! a e)))
+          acc
           exprs))
 
 (defprotocol IUserBoolCollector
@@ -835,24 +836,38 @@
       (record-formula-user-bools! e ctx))))
 
 (defn- post-or-pos! [ctx exprs]
-  (b/cond
-    :let [flat (vec (flatten-or-disjuncts exprs))
-          ineq-idxs (keep-indexed (fn [idx e] (when (single-pb-ineq? e) idx)) flat)]
-    ;; Standard disjunction when not a single PB inequality
-    (not= (count ineq-idxs) 1)
-    (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat))
-    ;; Zero-Tseitin guarded PB constraint!
-    :let [ineq-idx (first ineq-idxs)
-          node (flat ineq-idx)
-          other-exprs (keep-indexed (fn [i e] (when (not= i ineq-idx) e)) flat)
-          guard-lits (mapv #(reify-formula % ctx :pos) other-exprs)]
-    (some true? guard-lits) (do (record-formula-user-bools! node ctx) nil)
-    :let [clean-guards (filterv #(not (false? %)) guard-lits)]
-    (try-post-guarded! node ctx clean-guards :pos) nil
-    :let [norm (as-norm-ge node ctx :pos)]
-    (nil? norm) (emit-clause! ctx (conj clean-guards (reify-formula node ctx :pos)))
-    (empty? clean-guards) (emit-pb-ge! ctx norm)
-    (emit-guarded-pb-ge! ctx clean-guards norm)))
+  (let [flat (persistent! (flatten-or-disjuncts-into! (transient []) exprs))
+        n    (count flat)]
+    ;; Single-pass scan for single-pb-ineq? without allocating intermediate lazy seqs
+    (loop [i 0, ineq-idx -1, ineq-cnt 0]
+      (if (< i n)
+        (if (single-pb-ineq? (nth flat i))
+          (if (zero? ineq-cnt)
+            (recur (inc i) i 1)
+            ;; > 1 PB inequalities: standard disjunction
+            (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat)))
+          (recur (inc i) ineq-idx ineq-cnt))
+        (if (not= ineq-cnt 1)
+          (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat))
+          ;; Zero-Tseitin guarded direct or PB constraint!
+          (let [node (nth flat ineq-idx)
+                guard-lits (loop [j 0, acc (transient [])]
+                             (if (< j n)
+                               (if (clojure.core/= j ineq-idx)
+                                 (recur (inc j) acc)
+                                 (let [gl (reify-formula (nth flat j) ctx :pos)]
+                                   (if (true? gl)
+                                     ::tautology
+                                     (recur (inc j) (if (false? gl) acc (conj! acc gl))))))
+                               (persistent! acc)))]
+            (if (identical? guard-lits ::tautology)
+              (do (record-formula-user-bools! node ctx) nil)
+              (when-not (try-post-guarded! node ctx guard-lits :pos)
+                (let [norm (as-norm-ge node ctx :pos)]
+                  (cond
+                    (nil? norm) (emit-clause! ctx (conj guard-lits (reify-formula node ctx :pos)))
+                    (empty? guard-lits) (emit-pb-ge! ctx norm)
+                    :else (emit-guarded-pb-ge! ctx guard-lits norm)))))))))))
 
 (defn- post-eq-neg!
   "Assert (sum c_i l_i != rhs) via 1 aux var and 2 guarded PB constraints."

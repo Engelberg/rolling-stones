@@ -2614,40 +2614,134 @@
    Returns [rewritten-node updated-domains extra-constraints defs]."
   ([node doms fresh-aux-fd] (desugar-expr-node node doms fresh-aux-fd false false))
   ([node doms fresh-aux-fd guarded?] (desugar-expr-node node doms fresh-aux-fd guarded? false))
-  ([node doms fresh-aux-fd guarded? arith?]
-   (if (and arith? (boolean-formula-like? node) (not (boolean? node)))
-     (desugar-expr-node (->FDBoolToInt node) doms fresh-aux-fd guarded? false)
-     (let [desugar-arith (fn [x dm g?]
-                           (desugar-expr-node x dm fresh-aux-fd g? true))
-           desugar-form  (fn [x dm g?]
-                           (desugar-expr-node x dm fresh-aux-fd g? false))
-           desugar-arith-seq (fn [xs dm g?]
-                               (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
-                                         (let [[x' dm' cs' ds'] (desugar-arith x acc-dm g?)]
-                                           [(conj acc-xs x') dm' (into acc-cs cs') (into acc-defs ds')]))
-                                       [[] dm [] []]
-                                       xs))
-           desugar-form-seq  (fn [xs dm g?]
-                               (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
-                                         (let [[x' dm' cs' ds'] (desugar-form x acc-dm g?)]
-                                           [(conj acc-xs x') dm' (into acc-cs cs') (into acc-defs ds')]))
-                                       [[] dm [] []]
-                                       xs))
-           attach-defs (fn [rel-node dm cs defs]
-                         (cond
-                           (empty? defs) [rel-node dm cs []]
-                           guarded? [(apply sat/AND (conj defs rel-node)) dm cs []]
-                           :else [rel-node dm (into cs defs) []]))]
-       (cond
-         (or (nil? node) (boolean? node) (integer? node) (domain-decl? node)
-             (instance? DirectLit node) (instance? OrderLit node) (instance? BitLit node)
-             (pb/aux-var? node) (instance? AuxFDVar node))
-         [node doms [] []]
+  ([root-node root-doms fresh-aux-fd root-guarded? root-arith?]
+   (letfn [(desugar-arith [x dm g?] (go x dm g? true))
+           (desugar-form  [x dm g?] (go x dm g? false))
+           (attach-defs [rel-node dm cs defs guarded?]
+             (cond
+               (empty? defs) [rel-node dm cs []]
+               guarded? [(apply sat/AND (conj defs rel-node)) dm cs []]
+               :else [rel-node dm (into cs defs) []]))
+           (desugar-arith-seq [xs dm g?]
+             (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
+                       (let [[x' dm' cs' ds'] (go x acc-dm g? true)]
+                         [(conj acc-xs x') dm'
+                          (if (empty? cs') acc-cs (into acc-cs cs'))
+                          (if (empty? ds') acc-defs (into acc-defs ds'))]))
+                     [[] dm [] []]
+                     xs))
+           (desugar-form-seq [xs dm g?]
+             (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
+                       (let [[x' dm' cs' ds'] (go x acc-dm g? false)]
+                         [(conj acc-xs x') dm'
+                          (if (empty? cs') acc-cs (into acc-cs cs'))
+                          (if (empty? ds') acc-defs (into acc-defs ds'))]))
+                     [[] dm [] []]
+                     xs))
+           (go [node doms guarded? arith?]
+             (cond
+               ;; Ultra-fast leaf path: integers, FD vars in doms, bools, nil, internal lits
+               (or (integer? node)
+                   (contains? doms node)
+                   (boolean? node)
+                   (nil? node)
+                   (domain-decl? node)
+                   (instance? DirectLit node)
+                   (instance? OrderLit node)
+                   (instance? BitLit node)
+                   (pb/aux-var? node)
+                   (instance? AuxFDVar node))
+               [node doms [] []]
 
-         ;; Non-linear expression nodes to hoist (with Stage 1 CSE memoization)
-         (instance? FDMin node)
-         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
-           (if (clojure.core/= (clojure.core/count es') 1)
+               (and arith? (boolean-formula-like? node))
+               (go (->FDBoolToInt node) doms guarded? false)
+
+               ;; Ultra-fast path for simple leaf FDRel: (var <op> int), (int <op> var), (var <op> var)
+               (instance? FDRel node)
+               (let [lhs (:lhs node)
+                     rhs (:rhs node)
+                     op  (:op node)]
+                 (cond
+                   (and (or (integer? lhs) (contains? doms lhs))
+                        (or (integer? rhs) (contains? doms rhs)))
+                   [node doms [] []]
+
+                   (and (instance? FDAbs lhs) (not (instance? FDAbs rhs)))
+                   (let [[r' dm1 cs1 ds1] (go rhs doms guarded? true)
+                         k (const-linear-val (flatten-linear-expr r' dm1))]
+                     (if (some? k)
+                       (let [[e' dm2 cs2 ds2] (go (:expr lhs) dm1 guarded? true)
+                             [form extra] (rewrite-abs-const-rel e' op k guarded?)]
+                         (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2) guarded?))
+                       (let [[l' dm2 cs2 ds2] (go lhs dm1 guarded? true)]
+                         (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2) guarded?))))
+
+                   (and (instance? FDAbs rhs) (not (instance? FDAbs lhs)))
+                   (let [[l' dm1 cs1 ds1] (go lhs doms guarded? true)
+                         k (const-linear-val (flatten-linear-expr l' dm1))]
+                     (if (some? k)
+                       (let [[e' dm2 cs2 ds2] (go (:expr rhs) dm1 guarded? true)
+                             [form extra] (rewrite-abs-const-rel e' (swap-rel-op op) k guarded?)]
+                         (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2) guarded?))
+                       (let [[r' dm2 cs2 ds2] (go rhs dm1 guarded? true)]
+                         (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2) guarded?))))
+
+                   :else
+                   (let [[l' dm1 cs1 ds1] (go lhs doms guarded? true)
+                         [r' dm2 cs2 ds2] (go rhs dm1 guarded? true)]
+                     (if (and (identical? l' lhs) (identical? r' rhs)
+                              (empty? cs1) (empty? cs2) (empty? ds1) (empty? ds2))
+                       [node dm2 [] []]
+                       (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2) guarded?)))))
+
+               ;; Fast path for common Boolean connectives (avoids scanning 15 nonlinear record types first!)
+               (sat/not? node)
+               (let [lit (:literal node)
+                     [e' dm1 cs1 ds1] (go lit doms true false)]
+                 [(if (identical? e' lit) node (sat/NOT e')) dm1 cs1 ds1])
+
+               (sat/or? node)
+               (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
+                 [(sat/->Or ls') dm1 cs1 ds1])
+
+               (sat/and? node)
+               (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms guarded?)]
+                 [(sat/->And ls') dm1 cs1 ds1])
+
+               (sat/imp? node)
+               (let [l1 (:literal1 node)
+                     l2 (:literal2 node)
+                     [a' dm1 cs1 ds1] (go l1 doms true false)
+                     [b' dm2 cs2 ds2] (go l2 dm1 true false)]
+                 [(if (and (identical? a' l1) (identical? b' l2)) node (sat/IMP a' b'))
+                  dm2
+                  (if (empty? cs2) cs1 (into cs1 cs2))
+                  (if (empty? ds2) ds1 (into ds1 ds2))])
+
+               (sat/iff? node)
+               (let [l1 (:literal1 node)
+                     l2 (:literal2 node)
+                     [a' dm1 cs1 ds1] (go l1 doms true false)
+                     [b' dm2 cs2 ds2] (go l2 dm1 true false)]
+                 [(if (and (identical? a' l1) (identical? b' l2)) node (sat/IFF a' b'))
+                  dm2
+                  (if (empty? cs2) cs1 (into cs1 cs2))
+                  (if (empty? ds2) ds1 (into ds1 ds2))])
+
+               (sat/xor? node)
+               (let [l1 (:literal1 node)
+                     l2 (:literal2 node)
+                     [a' dm1 cs1 ds1] (go l1 doms true false)
+                     [b' dm2 cs2 ds2] (go l2 dm1 true false)]
+                 [(if (and (identical? a' l1) (identical? b' l2)) node (sat/XOR a' b'))
+                  dm2
+                  (if (empty? cs2) cs1 (into cs1 cs2))
+                  (if (empty? ds2) ds1 (into ds1 ds2))])
+
+               ;; Non-linear expression nodes to hoist (with Stage 1 CSE memoization)
+               (instance? FDMin node)
+               (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+                 (if (clojure.core/= (clojure.core/count es') 1)
              [(first es') dm1 cs1 ds1]
              (let [ck [:min (set (map #(flatten-linear-expr % dm1) es'))]]
                (if-let [cached (cse-get ck)]
@@ -2841,34 +2935,6 @@
          (let [[e' dm1 cs1 ds1] (desugar-form (:expr node) doms true)]
            [(->FDBoolToInt e') dm1 cs1 ds1])
 
-         ;; Boolean connectives & cardinality/PB (guarded context!)
-         (sat/not? node)
-         (let [[e' dm1 cs1 ds1] (desugar-form (:literal node) doms true)]
-           [(sat/NOT e') dm1 cs1 ds1])
-
-         (sat/and? node)
-         (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms guarded?)]
-           [(apply sat/AND ls') dm1 cs1 ds1])
-
-         (sat/or? node)
-         (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
-           [(apply sat/OR ls') dm1 cs1 ds1])
-
-         (sat/imp? node)
-         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
-               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
-           [(sat/IMP a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
-
-         (sat/iff? node)
-         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
-               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
-           [(sat/IFF a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
-
-         (sat/xor? node)
-         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
-               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
-           [(sat/XOR a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
-
          (pb/pb-constraint? node)
          (let [[terms' dm1 cs1 ds1]
                (reduce (fn [[ts dm cs ds] [c e]]
@@ -2882,48 +2948,15 @@
          (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
            [(assoc node :literals ls') dm1 cs1 ds1])
 
-         ;; Reifiable FD relations (relational boundary for definedness conditions!)
-         ;; Fast path: algebraically rewrite `|e| <op> k` or `k <op> |e|` for constant `k`
-         ;; to avoid introducing an auxiliary FDAbs variable + PB constraints.
-         (instance? FDRel node)
-         (let [lhs (:lhs node)
-               rhs (:rhs node)
-               op  (:op node)]
-           (cond
-             (and (instance? FDAbs lhs) (not (instance? FDAbs rhs)))
-             (let [[r' dm1 cs1 ds1] (desugar-arith rhs doms guarded?)
-                   k (const-linear-val (flatten-linear-expr r' dm1))]
-               (if (some? k)
-                 (let [[e' dm2 cs2 ds2] (desugar-arith (:expr lhs) dm1 guarded?)
-                       [form extra] (rewrite-abs-const-rel e' op k guarded?)]
-                   (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2)))
-                 (let [[l' dm2 cs2 ds2] (desugar-arith lhs dm1 guarded?)]
-                   (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
-
-             (and (instance? FDAbs rhs) (not (instance? FDAbs lhs)))
-             (let [[l' dm1 cs1 ds1] (desugar-arith lhs doms guarded?)
-                   k (const-linear-val (flatten-linear-expr l' dm1))]
-               (if (some? k)
-                 (let [[e' dm2 cs2 ds2] (desugar-arith (:expr rhs) dm1 guarded?)
-                       [form extra] (rewrite-abs-const-rel e' (swap-rel-op op) k guarded?)]
-                   (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2)))
-                 (let [[r' dm2 cs2 ds2] (desugar-arith rhs dm1 guarded?)]
-                   (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
-
-             :else
-             (let [[l' dm1 cs1 ds1] (desugar-arith lhs doms guarded?)
-                   [r' dm2 cs2 ds2] (desugar-arith rhs dm1 guarded?)]
-               (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
-
          (instance? FDMember node)
          (let [[e' dm1 cs1 ds1] (desugar-arith (:expr node) doms guarded?)]
-           (attach-defs (assoc node :expr e') dm1 cs1 ds1))
+           (attach-defs (assoc node :expr e') dm1 cs1 ds1 guarded?))
 
          (instance? FDCount node)
          (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
                [v' dm2 cs2 ds2] (desugar-arith (:val node) dm1 guarded?)
                [c' dm3 cs3 ds3] (desugar-arith (:cnt node) dm2 guarded?)]
-           (attach-defs (->FDCount es' v' c') dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)))
+           (attach-defs (->FDCount es' v' c') dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3) guarded?))
 
          ;; Non-reifiable FD globals (always top-level unguarded; operands are arithmetic)
          (instance? FDAllDifferent node)
@@ -3020,7 +3053,8 @@
                          (:dests node))]
              [(assoc node :sources srcs' :dests dsts') dm2 (into cs2 ds2) []]))
 
-         :else [node doms [] []])))))
+         :else [node doms [] []]))]
+     (go root-node root-doms root-guarded? root-arith?))))
 
 (defn- preprocess-pass
   "Run unary relation, member, element, and positive table domain-tightening pass."
@@ -4627,29 +4661,43 @@
 (defn- analyze-var-usage
   "Inspect constraints to determine which FD variables benefit from :direct and/or :order."
   [constraints domains]
-  (let [mark (fn [m vs tag]
-               (reduce (fn [acc v] (update acc v (fnil conj #{}) tag)) m vs))
-        mark-exprs (fn [m es tag]
-                     (let [vs (reduce #(collect-fd-vars-in-expr %2 domains %1) #{} es)]
-                       (mark m vs tag)))]
-    (letfn [(walk [m x]
-              (cond
-                (or (nil? x) (boolean? x) (integer? x)) m
-                (sat/not? x) (walk m (:literal x))
-                (sat/and? x) (reduce walk m (:literals x))
-                (sat/or? x)  (reduce walk m (:literals x))
-                (sat/imp? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-                (sat/iff? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-                (sat/xor? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-                (pb/pb-constraint? x) (reduce (fn [acc [_ e]] (walk acc e)) m (:terms x))
-                (sat/constraint? x) (reduce walk m (:literals x))
-                (instance? FDBoolToInt x) (walk m (:expr x))
-
-                (instance? FDRel x)
-                (let [op (:op x)
-                      es [(:lhs x) (:rhs x)]
-                      tag (if (contains? #{:< :<= :> :>=} op) :order :direct)]
-                  (mark-exprs m es tag))
+  (letfn [(mark-one [m v tag]
+            (let [cur (get m v)]
+              (if (and cur (contains? cur tag))
+                m
+                (assoc m v (if cur (conj cur tag) #{tag})))))
+          (mark [m vs tag]
+            (reduce (fn [acc v] (mark-one acc v tag)) m vs))
+          (mark-expr [m expr tag]
+            (cond
+              (integer? expr) m
+              (contains? domains expr) (mark-one m expr tag)
+              (instance? FDAdd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+              (instance? FDNeg expr) (mark-expr m (:expr expr) tag)
+              (instance? FDSub expr) (reduce #(mark-expr %1 %2 tag)
+                                             (mark-expr m (:lhs expr) tag)
+                                             (:rhs-exprs expr))
+              (instance? FDMul expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+              (instance? FDScalarProd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+              :else m))
+          (mark-exprs [m es tag]
+            (reduce #(mark-expr %1 %2 tag) m es))
+          (walk [m x]
+            (cond
+              (or (nil? x) (boolean? x) (integer? x)) m
+              (instance? FDRel x)
+              (let [op (:op x)
+                    tag (if (or (clojure.core/= op :=) (clojure.core/= op :!=)) :direct :order)]
+                (-> m (mark-expr (:lhs x) tag) (mark-expr (:rhs x) tag)))
+              (sat/not? x) (walk m (:literal x))
+              (sat/and? x) (reduce walk m (:literals x))
+              (sat/or? x)  (reduce walk m (:literals x))
+              (sat/imp? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+              (sat/iff? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+              (sat/xor? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+              (pb/pb-constraint? x) (reduce (fn [acc [_ e]] (walk acc e)) m (:terms x))
+              (sat/constraint? x) (reduce walk m (:literals x))
+              (instance? FDBoolToInt x) (walk m (:expr x))
 
                 (instance? FDMember x) (mark-exprs m [(:expr x)] :direct)
                 (instance? FDAllDifferent x) (mark-exprs m (:exprs x) :direct)
@@ -4683,7 +4731,7 @@
                 (instance? FDDiffn x) (mark-exprs m (concat (:xs x) (:ys x) (:dxs x) (:dys x)) :order)
                 (instance? FDCumulative x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
                 :else m))]
-      (reduce walk {} constraints))))
+      (reduce walk {} constraints)))
 
 (defn- plan-var-encoding [v {:keys [dom encoding-hint]} usage-tags]
   (b/cond
@@ -5802,13 +5850,49 @@
     :let [{:keys [terms offset]} (linear->pb-terms ctx lin op :pos)]
     (pb/post-formula (rel->pb-constraint terms offset op) ctx :pos)))
 
+(defn- try-fast-unary-rel-lit
+  "Zero-allocation fast path for simple (var <op> int) or (int <op> var) relations
+   when `var` is :const, :direct (for = / !=), or :order (for < / <= / > / >=).
+   Returns a symbolic literal / boolean, or ::miss if not handled."
+  [plans op lhs rhs]
+  (let [[plan k eff-op]
+        (cond
+          (integer? rhs) (when-let [p (get plans lhs)] [p rhs op])
+          (integer? lhs) (when-let [p (get plans rhs)] [p lhs (swap-rel-op op)])
+          :else nil)]
+    (if (nil? plan)
+      ::miss
+      (let [encs (:encodings plan)]
+        (cond
+          (clojure.core/= (:primary plan) :const)
+          (rel-eval-const (-' (dom-min (:dom plan)) k) eff-op)
+
+          (and (or (clojure.core/= eff-op :=) (clojure.core/= eff-op :!=))
+               (contains? encs :direct))
+          (let [l (direct-eq-lit plan k)]
+            (if (clojure.core/= eff-op :=) l (lit-not l)))
+
+          (and (contains? encs :order)
+               (or (clojure.core/= eff-op :<=) (clojure.core/= eff-op :<)
+                   (clojure.core/= eff-op :>=) (clojure.core/= eff-op :>)))
+          (case eff-op
+            :<= (order-le-lit plan k)
+            :<  (order-lt-lit plan k)
+            :>= (order-ge-lit plan k)
+            :>  (order-gt-lit plan k))
+
+          :else ::miss)))))
+
 (defn- reify-fd-rel! [rel ctx polarity]
-  (b/cond
-    :let [{:keys [domains plans]} (fd-ctx ctx)
-          op (:op rel)
-          lin (flatten-linear-expr (->FDSub (:lhs rel) [(:rhs rel)]) domains)
-          vc (:var-coeffs lin)
-          bt (:bool-terms lin)]
+  (let [{:keys [domains plans]} (fd-ctx ctx)
+        op (:op rel)
+        fast (try-fast-unary-rel-lit plans op (:lhs rel) (:rhs rel))]
+    (if-not (identical? fast ::miss)
+      fast
+      (b/cond
+        :let [lin (flatten-linear-expr (->FDSub (:lhs rel) [(:rhs rel)]) domains)
+              vc (:var-coeffs lin)
+              bt (:bool-terms lin)]
     ;; Pure constant
     (and (empty? vc) (empty? bt))
     (rel-eval-const (:offset lin) op)
@@ -5858,7 +5942,7 @@
 
     ;; General linear PB constraint
     :let [{:keys [terms offset]} (linear->pb-terms ctx lin op polarity)]
-    (pb/reify-formula (rel->pb-constraint terms offset op) ctx polarity)))
+    (pb/reify-formula (rel->pb-constraint terms offset op) ctx polarity)))))
 
 ;; Lowering helpers for Phase 1 Global Constraints
 
