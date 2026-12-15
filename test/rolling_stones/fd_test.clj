@@ -2948,3 +2948,43 @@
           rel    (fd/!= (fd/abs (fd/quot 2 :x)) -1)]
       (is (= #{{:x 1} {:x 2}} (set (fd/solutions [domain rel]))))
       (is (= #{{:x 0}} (set (fd/solutions [domain (NOT rel)])))))))
+
+(deftest two-direct-vars-reify-test
+  (testing "Reified = and != on two direct-encoded vars emit 0 PB constraints across :pos, :neg, and :both polarities"
+    ;; :pos polarity (OR of != and OR of shifted =)
+    (let [m-or-ne [(fd/in-all [:x :y] 0 1)
+                   (fd/bool :b)
+                   (OR :b (fd/!= :x :y))]
+          st (fd/stats m-or-ne)]
+      (is (= :sat (:solver st)))
+      (is (zero? (:pb-constraints st)))
+      (is (= (set (for [x [0 1] y [0 1] b [true false]
+                        :when (or b (not= x y))]
+                    {:x x :y y :b b}))
+             (set (fd/solutions m-or-ne)))))
+    ;; :both polarity (IFF with shifted equality and shifted disequality)
+    (doseq [[fd-op clj-op] [[fd/= =] [fd/!= not=]]
+            shift [-2 -1 0 1 2]]
+      (let [m [(fd/in :x 1 4)
+               (fd/in :y 1 4)
+               (fd/bool :flag)
+               (IFF :flag (fd-op (fd/+ :x shift) :y))]
+            st (fd/stats m)
+            expected (set (for [x (range 1 5) y (range 1 5)]
+                            {:x x :y y :flag (clj-op (+ x shift) y)}))]
+        (is (= :sat (:solver st)))
+        (is (zero? (:pb-constraints st)))
+        (is (= expected (set (fd/solutions m))))))
+    ;; Disjoint shifted domains (always false for =, always true for !=)
+    (let [m-disj [(fd/in :x 1 3)
+                  (fd/in :y 10 12)
+                  (fd/bool :eq)
+                  (fd/bool :ne)
+                  (IFF :eq (fd/= :x :y))
+                  (IFF :ne (fd/!= :x :y))]
+          st (fd/stats m-disj)]
+      (is (= :sat (:solver st)))
+      (is (zero? (:pb-constraints st)))
+      (is (= (set (for [x (range 1 4) y (range 10 13)]
+                    {:x x :y y :eq false :ne true}))
+             (set (fd/solutions m-disj)))))))

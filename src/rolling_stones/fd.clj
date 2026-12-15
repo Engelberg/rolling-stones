@@ -5061,6 +5061,70 @@
                                       (sat/negate (direct-eq-lit py vy))])))))
     true))
 
+(defn- try-two-direct-vars-reify!
+  "Fast path for reifying (x - y + off = 0) or (x - y + off != 0) on two direct-encoded vars
+   under polarity (:pos, :neg, :both). Uses pure ternary clauses (0 PB constraints).
+   Returns a literal/boolean or nil if not applicable."
+  [ctx lin op polarity]
+  (b/cond
+    :let [{:keys [plans]} (fd-ctx ctx)
+          vc (:var-coeffs lin)]
+    (not (and (or (clojure.core/= op :=) (clojure.core/= op :!=))
+              (empty? (:bool-terms lin))
+              (clojure.core/= (clojure.core/count vc) 2)))
+    nil
+    :let [[[v1 c1] [v2 c2]] (seq vc)
+          p1 (get plans v1)
+          p2 (get plans v2)]
+    (not (and (contains? (:encodings p1) :direct)
+              (contains? (:encodings p2) :direct)
+              (or (and (clojure.core/= c1 1) (clojure.core/= c2 -1))
+                  (and (clojure.core/= c1 -1) (clojure.core/= c2 1)))))
+    nil
+    ;; Normalize to equality (y = x + shift), then negate result (and flip polarity) for :!=
+    :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])
+          shift (:offset lin)
+          eq? (clojure.core/= op :=)
+          eq-pol (if eq?
+                   polarity
+                   (case polarity :pos :neg, :neg :pos, :both :both))
+          matched (into []
+                        (keep (fn [vx]
+                                (let [vxl (long vx)
+                                      vy (pb/->num (+' vxl shift))]
+                                  (when (dom-contains? (:dom py) vy)
+                                    [vxl vy]))))
+                        (:vals px))]
+    ;; Disjoint shifted domains => equality is identically false, disequality identically true
+    (empty? matched)
+    (if eq? false true)
+
+    :let [eq-lit (pb/fresh-aux! ctx)]
+    ;; Forward: eq-lit => (y = x + shift)
+    :do (when (or (clojure.core/= eq-pol :pos) (clojure.core/= eq-pol :both))
+          (let [neq (sat/! eq-lit)]
+            (doseq [vx (:vals px)]
+              (let [vxl (long vx)
+                    vy (pb/->num (+' vxl shift))
+                    lx (direct-eq-lit px vxl)]
+                (if (dom-contains? (:dom py) vy)
+                  (let [ly (direct-eq-lit py vy)]
+                    (pb/emit-clause! ctx [neq (sat/negate lx) ly])
+                    (pb/emit-clause! ctx [neq (sat/negate ly) lx]))
+                  (pb/emit-clause! ctx [neq (sat/negate lx)]))))
+            (doseq [vy (:vals py)]
+              (let [vyl (long vy)
+                    vx (pb/->num (-' vyl shift))]
+                (when-not (dom-contains? (:dom px) vx)
+                  (pb/emit-clause! ctx [neq (sat/negate (direct-eq-lit py vyl))]))))))
+    ;; Reverse: (y = x + shift) => eq-lit  <=>  (!eq-lit) => (y != x + shift)
+    :do (when (or (clojure.core/= eq-pol :neg) (clojure.core/= eq-pol :both))
+          (doseq [[vxl vy] matched]
+            (pb/emit-clause! ctx [eq-lit
+                                  (sat/negate (direct-eq-lit px vxl))
+                                  (sat/negate (direct-eq-lit py vy))])))
+    (if eq? eq-lit (sat/! eq-lit))))
+
 (defn- emit-guarded-order-le!
   "Assert (OR guard-lits (x + shift <= y)) using bounds-consistent order clauses:
    for every vy in dom(y): (OR guard-lits (! [y <= vy]) [x <= vy - shift])."
@@ -5596,6 +5660,10 @@
 
       :let [{:keys [terms offset]} (linear->pb-terms ctx lin op polarity)]
       (pb/reify-formula (rel->pb-constraint terms offset op) ctx polarity))
+
+    ;; Two direct vars equality/disequality fast path (0 PB constraints!)
+    :let [direct-reified (try-two-direct-vars-reify! ctx lin op polarity)]
+    (some? direct-reified) direct-reified
 
     ;; Two order vars inequality fast path (0 PB constraints!)
     :let [order-reified (try-two-order-vars-reify! ctx lin op polarity)]
