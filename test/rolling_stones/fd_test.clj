@@ -2863,17 +2863,88 @@
         (is (= (size vars) (size model)))))))
 
 (deftest acyclic-auto-threshold-test
-  (testing "Sparse 180-node grid auto-selects eager binary ranks for fd/acyclic; dense graph selects lazy"
-    (let [R 12 C 15 ;; 180 nodes, 333 edges (333 * 8 = 2664 <= 8192)
+  (testing "fd/acyclic :auto selects :eager for n <= 128 and :lazy for n > 128, with explicit overrides"
+    (let [small-edges (for [i (range 19)] [i (inc i)])
+          c-small (fd/acyclic small-edges)
+          R 12 C 15 ;; 180 nodes > 128
           grid-edges (concat (for [r (range R) c (range (dec C))] [[r c] [r (inc c)]])
                              (for [r (range (dec R)) c (range C)] [[r c] [(inc r) c]]))
           c-grid (fd/acyclic grid-edges)
-          st-auto (fd/stats [c-grid])
-          st-lazy (fd/stats [c-grid] {:graph-encoding :lazy})
-          ;; Dense 140-node graph with 1200 edges (1200 * 8 = 9600 > 8192)
-          dense-edges (take 1200 (for [i (range 140) j (range (inc i) 140)] [i j]))
-          st-dense (fd/stats [(fd/acyclic dense-edges)])]
-      (is (nil? (:lazy-graphs st-auto)))
-      (is (= :sat (:solver st-auto)))
-      (is (= 1 (:lazy-graphs st-lazy)))
-      (is (= 1 (:lazy-graphs st-dense))))))
+          st-small-auto (fd/stats [c-small])
+          st-grid-auto (fd/stats [c-grid])
+          st-grid-eager (fd/stats [c-grid] {:graph-encoding :eager})]
+      (is (nil? (:lazy-graphs st-small-auto)))
+      (is (= 1 (:lazy-graphs st-grid-auto)))
+      (is (= :sat (:solver st-grid-auto)))
+      (is (nil? (:lazy-graphs st-grid-eager))))))
+
+(deftest singleton-const-folding-test
+  (testing "Inequalities and arithmetic against singleton-domain (:const) FD vars stay pure :sat with 0 PB"
+    (let [model [(fd/in-all [:x :y :z] 1 5)
+                 (fd/= :y 4)
+                 (fd/< :x :y)
+                 (fd/< :z :x)]
+          st (fd/stats model)
+          sols (set (fd/solutions model))]
+      (is (= :sat (:solver st)))
+      (is (zero? (:pb-constraints st)))
+      (is (= #{{:x 2 :y 4 :z 1}
+               {:x 3 :y 4 :z 1}
+               {:x 3 :y 4 :z 2}}
+             sols))))
+  (testing "Constraint order does not matter when a variable is tightened to a singleton"
+    (let [model [(fd/in-all [:x :y] 1 5)
+                 (fd/< :x :y)
+                 (fd/= :y 3)]
+          st (fd/stats model)
+          sols (set (fd/solutions model))]
+      (is (= :sat (:solver st)))
+      (is (zero? (:pb-constraints st)))
+      (is (= #{{:x 1 :y 3} {:x 2 :y 3}} sols))))
+  (testing "Multiplying by a singleton-domain FD var stays linear (0 aux FD vars)"
+    (let [model [(fd/in :a 3 3)
+                 (fd/in :x 1 4)
+                 (fd/= (fd/* :a :x) 9)]
+          st (fd/stats model)]
+      (is (zero? (:aux-fd-vars st)))
+      (is (= [{:a 3 :x 3}] (vec (fd/solutions model)))))))
+
+(deftest abs-const-relation-rewrite-test
+  (testing "|x - y| <op> k and k <op> |x - y| rewrite cleanly with 0 aux FD vars across all operators and k signs"
+    (let [ops [[fd/= =] [fd/!= not=] [fd/< <] [fd/<= <=] [fd/> >] [fd/>= >=]]]
+      (doseq [[fd-op clj-op] ops
+              k [-1 0 1 2]]
+        (let [m-fwd [(fd/in-all [:x :y] 1 4)
+                     (fd-op (fd/abs (fd/- :x :y)) k)]
+              m-rev [(fd/in-all [:x :y] 1 4)
+                     (fd-op k (fd/abs (fd/- :x :y)))]
+              expected-fwd (set (for [x (range 1 5) y (range 1 5)
+                                      :when (clj-op (Math/abs (- x y)) k)]
+                                  {:x x :y y}))
+              expected-rev (set (for [x (range 1 5) y (range 1 5)
+                                      :when (clj-op k (Math/abs (- x y)))]
+                                  {:x x :y y}))]
+          (is (= 0 (:aux-fd-vars (fd/stats m-fwd))) (str "fwd aux-fd-vars for k=" k))
+          (is (= 0 (:aux-fd-vars (fd/stats m-rev))) (str "rev aux-fd-vars for k=" k))
+          (is (= expected-fwd (set (fd/solutions m-fwd))))
+          (is (= expected-rev (set (fd/solutions m-rev))))))))
+  (testing "Non-consecutive (fd/!= (fd/abs (fd/- :x :y)) 1) compiles to pure :sat with 0 PB constraints"
+    (let [model [(fd/in-all [:x :y] 1 9)
+                 (fd/!= (fd/abs (fd/- :x :y)) 1)]
+          st (fd/stats model)]
+      (is (= :sat (:solver st)))
+      (is (zero? (:aux-fd-vars st)))
+      (is (zero? (:pb-constraints st)))))
+  (testing "Reified/negated |x - y| <op> k preserves exact semantics including partial quot definedness"
+    (let [m-neg [(fd/in-all [:x :y] 1 4)
+                 (NOT (fd/!= (fd/abs (fd/- :x :y)) 1))]
+          expected (set (for [x (range 1 5) y (range 1 5)
+                              :when (= 1 (Math/abs (- x y)))]
+                          {:x x :y y}))]
+      (is (= 0 (:aux-fd-vars (fd/stats m-neg))))
+      (is (= expected (set (fd/solutions m-neg)))))
+    ;; Partial quot inside negated |quot| != -1: x=0 must make (quot 2 x) undefined -> atomic rel false -> NOT true!
+    (let [domain (fd/in :x 0 2)
+          rel    (fd/!= (fd/abs (fd/quot 2 :x)) -1)]
+      (is (= #{{:x 1} {:x 2}} (set (fd/solutions [domain rel]))))
+      (is (= #{{:x 0}} (set (fd/solutions [domain (NOT rel)])))))))

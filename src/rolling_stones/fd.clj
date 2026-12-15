@@ -1720,7 +1720,10 @@
     (flatten-linear-expr (->FDBoolToInt expr) domains)
 
     (contains? domains expr)
-    {:var-coeffs {expr 1} :bool-terms [] :offset 0}
+    (let [d (:dom (get domains expr))]
+      (if (and (some? d) (not (dom-empty? d)) (clojure.core/= (dom-min d) (dom-max d)))
+        {:var-coeffs {} :bool-terms [] :offset (dom-min d)}
+        {:var-coeffs {expr 1} :bool-terms [] :offset 0}))
 
     (contains? *known-bool-vars* expr)
     {:var-coeffs {} :bool-terms [[1 expr]] :offset 0}
@@ -2562,6 +2565,41 @@
                                 exp-vals)]
                     [av dm4 cs-cases defs]))))))))))
 
+(defn- swap-rel-op [op]
+  (case op
+    := :=, :!= :!=, :< :>, :<= :>=, :> :<, :>= :<=))
+
+(defn- rewrite-abs-const-rel
+  "Algebraically rewrite `|e| <op> k` (for linear `e` and constant integer `k`) into
+   equivalent linear relations without introducing an `FDAbsConstr` auxiliary variable.
+   Returns `[rewritten-form extra-top-level-rels]`."
+  [e op k guarded?]
+  (let [k (pb/->num k)
+        emit-and (fn [r1 r2]
+                   (if guarded?
+                     [(sat/AND r1 r2) []]
+                     [r1 [r2]]))]
+    (cond
+      (neg? k)
+      [(contains? #{:!= :> :>=} op) []]
+
+      (zero? k)
+      [(case op
+         (:= :<=) (->FDRel := e 0)
+         (:!= :>) (->FDRel :!= e 0)
+         :<       false
+         :>=      true)
+       []]
+
+      :else
+      (case op
+        :=  [(sat/OR (->FDRel := e k) (->FDRel := e (-' k))) []]
+        :!= (emit-and (->FDRel :!= e k) (->FDRel :!= e (-' k)))
+        :<  (emit-and (->FDRel :> e (-' k)) (->FDRel :< e k))
+        :<= (emit-and (->FDRel :>= e (-' k)) (->FDRel :<= e k))
+        :>  [(sat/OR (->FDRel :< e (-' k)) (->FDRel :> e k)) []]
+        :>= [(sat/OR (->FDRel :<= e (-' k)) (->FDRel :>= e k)) []]))))
+
 (defn- desugar-expr-node
   "Recursively hoist FDMin, FDMax, FDAbs, nonlinear FDMul, FDQuot, FDRem, FDMod, FDPow,
    FDNth, and FDArgMax/FDArgMin expressions into auxiliary FD variables with tight domains
@@ -2845,10 +2883,37 @@
            [(assoc node :literals ls') dm1 cs1 ds1])
 
          ;; Reifiable FD relations (relational boundary for definedness conditions!)
+         ;; Fast path: algebraically rewrite `|e| <op> k` or `k <op> |e|` for constant `k`
+         ;; to avoid introducing an auxiliary FDAbs variable + PB constraints.
          (instance? FDRel node)
-         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
-               [r' dm2 cs2 ds2] (desugar-arith (:rhs node) dm1 guarded?)]
-           (attach-defs (->FDRel (:op node) l' r') dm2 (into cs1 cs2) (into ds1 ds2)))
+         (let [lhs (:lhs node)
+               rhs (:rhs node)
+               op  (:op node)]
+           (cond
+             (and (instance? FDAbs lhs) (not (instance? FDAbs rhs)))
+             (let [[r' dm1 cs1 ds1] (desugar-arith rhs doms guarded?)
+                   k (const-linear-val (flatten-linear-expr r' dm1))]
+               (if (some? k)
+                 (let [[e' dm2 cs2 ds2] (desugar-arith (:expr lhs) dm1 guarded?)
+                       [form extra] (rewrite-abs-const-rel e' op k guarded?)]
+                   (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2)))
+                 (let [[l' dm2 cs2 ds2] (desugar-arith lhs dm1 guarded?)]
+                   (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
+
+             (and (instance? FDAbs rhs) (not (instance? FDAbs lhs)))
+             (let [[l' dm1 cs1 ds1] (desugar-arith lhs doms guarded?)
+                   k (const-linear-val (flatten-linear-expr l' dm1))]
+               (if (some? k)
+                 (let [[e' dm2 cs2 ds2] (desugar-arith (:expr rhs) dm1 guarded?)
+                       [form extra] (rewrite-abs-const-rel e' (swap-rel-op op) k guarded?)]
+                   (attach-defs form dm2 (into (into cs1 cs2) extra) (into ds1 ds2)))
+                 (let [[r' dm2 cs2 ds2] (desugar-arith rhs dm1 guarded?)]
+                   (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
+
+             :else
+             (let [[l' dm1 cs1 ds1] (desugar-arith lhs doms guarded?)
+                   [r' dm2 cs2 ds2] (desugar-arith rhs dm1 guarded?)]
+               (attach-defs (->FDRel op l' r') dm2 (into cs1 cs2) (into ds1 ds2)))))
 
          (instance? FDMember node)
          (let [[e' dm1 cs1 ds1] (desugar-arith (:expr node) doms guarded?)]
@@ -3100,7 +3165,6 @@
 
 (def ^:private order-threshold 128)
 (def ^:private lazy-graph-threshold 128)
-(def ^:private lazy-acyclic-edge-bit-threshold 8192)
 
 (defn- expand-undirected-connectivity
   "Emit undirected connectivity constraints on `n` vertices using aux ranks.
@@ -3245,22 +3309,6 @@
                          "; expected :auto, :eager, or :lazy")
                     {:graph-encoding graph-encoding}))))
 
-(defn- use-lazy-acyclic?
-  "Acyclicity lazy cuts block individual cycles rather than cutsets, while eager binary
-   ranks take only O(|E| log n) clauses. Stay eager on sparse graphs until |E| * log2(n)
-   exceeds lazy-acyclic-edge-bit-threshold (e.g., grids up to ~400 nodes)."
-  [graph-encoding n edge-count]
-  (case (or graph-encoding :auto)
-    :lazy  true
-    :eager false
-    :auto  (and (clojure.core/> (long n) lazy-graph-threshold)
-                (clojure.core/> (clojure.core/* (long edge-count)
-                                                (max 1 (pb/bit-length (dec (long n)))))
-                                lazy-acyclic-edge-bit-threshold))
-    (throw (ex-info (str "Unknown :graph-encoding " (pr-str graph-encoding)
-                         "; expected :auto, :eager, or :lazy")
-                    {:graph-encoding graph-encoding}))))
-
 (defn- expand-graph-constraint
   "Expand an FDGraphConstraint into auxiliary FD vars + SAT/PB/cardinality constraints,
    plus an optional lazy connectivity/subtour cut specification for large graphs.
@@ -3347,7 +3395,7 @@
         (clojure.core/<= n 1)
         [dm cs-collapsed nil]
 
-        (use-lazy-acyclic? graph-encoding n (clojure.core/count simple-edges))
+        (use-lazy-graph? graph-encoding n)
         [dm cs-collapsed {:kind (if directed? :acyclic-dir :acyclic-undir)
                           :n n
                           :node-lits nvars
@@ -7314,8 +7362,7 @@
      :strategy             Sat4j phase selection strategy (:positive, :negative, :random, :rsat,
                            :rsat-learned, :last-learned, :auto-erase, or IPhaseSelectionStrategy)
      :graph-encoding       connectivity/cycle encoding for :hcp/:connected/:path/:tree/:acyclic/:circuit/:subcircuit
-                           (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 — and for sparse :acyclic
-                            graphs with |E| * ceil(log2 n) <= 8192 — and incremental lazy cuts for larger/denser graphs)
+                           (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 and incremental lazy cuts for n > 128)
      :opt-strategy         optimization strategy (:auto, :binary, or :linear; :auto uses pure-SAT binary search
                            for single-var objectives on PB-free problems and binary PB search for large spans)
    Returns a unified map {var-key value ...} with Sat4j + encoding stats in metadata,
