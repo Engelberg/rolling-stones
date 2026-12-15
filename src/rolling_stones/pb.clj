@@ -111,7 +111,13 @@
   (quot (+' a (dec' b)) b))
 
 (defn- ^VecInt vec-int [coll]
-  (VecInt. (int-array coll)))
+  (if (vector? coll)
+    (let [n (count coll)
+          arr (int-array n)]
+      (dotimes [i n]
+        (aset arr i (int (nth coll i))))
+      (VecInt. arr))
+    (VecInt. (int-array coll))))
 
 (defn- ^Vec vec-bigint [coll]
   (let [^"[Ljava.math.BigInteger;" arr (into-array BigInteger (map ->bigint coll))]
@@ -496,25 +502,64 @@
   (when-not (sat/internal-lit? v)
     (vswap! (:user-bools ctx) conj! v)))
 
+(defn- complementary-lits? [a b]
+  (let [na (sat/not? a)
+        nb (sat/not? b)]
+    (and (not= na nb)
+         (clojure.core/= (if na (:literal a) a)
+                         (if nb (:literal b) b)))))
+
+(defn- emit-clause-general! [ctx lits]
+  (loop [ls (seq lits)
+         acc (transient [])
+         seen (transient #{})]
+    (if ls
+      (let [l (first ls)]
+        (cond
+          (true? l) nil ; clause is satisfied
+          (false? l) (recur (next ls) acc seen)
+          (contains? seen (sat/negate l)) nil ; tautology (x or !x)
+          (contains? seen l) (recur (next ls) acc seen)
+          :else (recur (next ls) (conj! acc l) (conj! seen l))))
+      (let [cl (persistent! acc)]
+        (if (empty? cl)
+          (ctx-unsat! ctx)
+          (vswap! (:clauses ctx) conj! cl))))))
+
 (defn emit-clause!
   "Experimental. Emit a symbolic CNF clause, performing boolean constant folding."
   [ctx lits]
   (when-not @(:unsat? ctx)
-    (loop [ls (seq lits)
-           acc (transient [])
-           seen (transient #{})]
-      (if ls
-        (let [l (first ls)]
-          (cond
-            (true? l) nil ; clause is satisfied
-            (false? l) (recur (next ls) acc seen)
-            (contains? seen (sat/negate l)) nil ; tautology (x or !x)
-            (contains? seen l) (recur (next ls) acc seen)
-            :else (recur (next ls) (conj! acc l) (conj! seen l))))
-        (let [cl (persistent! acc)]
-          (if (empty? cl)
-            (ctx-unsat! ctx)
-            (vswap! (:clauses ctx) conj! cl)))))))
+    (if (vector? lits)
+      (case (count lits)
+        0 (ctx-unsat! ctx)
+        1 (let [a (nth lits 0)]
+            (cond
+              (true? a) nil
+              (false? a) (ctx-unsat! ctx)
+              :else (vswap! (:clauses ctx) conj! lits)))
+        2 (let [a (nth lits 0)
+                b (nth lits 1)]
+            (if (or (boolean? a) (boolean? b))
+              (emit-clause-general! ctx lits)
+              (cond
+                (clojure.core/= a b) (vswap! (:clauses ctx) conj! [a])
+                (complementary-lits? a b) nil
+                :else (vswap! (:clauses ctx) conj! lits))))
+        3 (let [a (nth lits 0)
+                b (nth lits 1)
+                c (nth lits 2)]
+            (if (or (boolean? a) (boolean? b) (boolean? c))
+              (emit-clause-general! ctx lits)
+              (cond
+                (or (complementary-lits? a b)
+                    (complementary-lits? a c)
+                    (complementary-lits? b c)) nil
+                (and (not= a b) (not= a c) (not= b c))
+                (vswap! (:clauses ctx) conj! lits)
+                :else (emit-clause-general! ctx lits))))
+        (emit-clause-general! ctx lits))
+      (emit-clause-general! ctx lits))))
 
 (defn emit-card!
   "Experimental. Emit a native rolling-stones.core/Constraint over plain symbolic literals."
@@ -2294,20 +2339,28 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- collect-symbolic-vars [compiled obj-terms]
-  (let [add-lit (fn [acc l]
-                  (let [v (sym-var-fn l)]
-                    (if (contains? (:seen acc) v)
-                      acc
-                      {:seen (conj (:seen acc) v)
-                       :order (conj! (:order acc) v)})))
-        init {:seen #{} :order (transient [])}
-        acc (reduce (fn [a cl] (reduce add-lit a cl)) init (:clauses compiled))
-        acc (reduce (fn [a c] (reduce add-lit a (:literals c))) acc (:cards compiled))
-        acc (reduce (fn [a pb] (reduce (fn [a2 [_ l]] (add-lit a2 l)) a (:terms pb))) acc (:pbs compiled))
-        acc (reduce (fn [a [_ l]] (add-lit a l)) acc obj-terms)
-        acc (reduce (fn [a v] (add-lit a v)) acc (:extra-vars compiled))
-        acc (reduce (fn [a v] (add-lit a v)) acc (:user-bools compiled))]
-    (persistent! (:order acc))))
+  (let [seen (volatile! (transient #{}))
+        order (volatile! (transient []))
+        add-var! (fn [v]
+                   (let [s @seen]
+                     (when-not (contains? s v)
+                       (vreset! seen (conj! s v))
+                       (vreset! order (conj! @order v)))))
+        add-lit! (fn [l]
+                   (add-var! (if (sat/not? l) (:literal l) l)))]
+    (doseq [cl (:clauses compiled)]
+      (if (vector? cl)
+        (let [n (count cl)]
+          (dotimes [i n] (add-lit! (nth cl i))))
+        (doseq [l cl] (add-lit! l))))
+    (doseq [c (:cards compiled)]
+      (doseq [l (:literals c)] (add-lit! l)))
+    (doseq [pb (:pbs compiled)]
+      (doseq [[_ l] (:terms pb)] (add-lit! l)))
+    (doseq [[_ l] obj-terms] (add-lit! l))
+    (doseq [v (:extra-vars compiled)] (add-lit! v))
+    (doseq [v (:user-bools compiled)] (add-lit! v))
+    (persistent! @order)))
 
 (defn compiled->int-ir
   "Experimental. Map a finalized symbolic compilation result (plus optional symbolic objective terms)
@@ -2317,7 +2370,10 @@
    (b/cond
      (:unsat? compiled) {:ir {:unsat? true}}
      :let [vars (collect-symbolic-vars compiled (:terms obj-spec))
-           sym->int-map (into {} (map-indexed (fn [i v] [v (inc i)]) vars))
+           sym->int-map (persistent!
+                          (reduce-kv (fn [m i v] (assoc! m v (inc i)))
+                                     (transient {})
+                                     vars))
            lit->int (fn [l]
                       (if (sat/not? l)
                         (- (int (sym->int-map (:literal l))))
@@ -2327,7 +2383,15 @@
                         (if (neg? i)
                           (sat/! (vars (dec (- i))))
                           (vars (dec i)))))
-           int-clauses (mapv (fn [cl] (mapv lit->int cl)) (:clauses compiled))
+           int-clauses (mapv (fn [cl]
+                               (if (vector? cl)
+                                 (let [n (count cl)]
+                                   (loop [i 0 acc (transient [])]
+                                     (if (clojure.core/< i n)
+                                       (recur (inc i) (conj! acc (lit->int (nth cl i))))
+                                       (persistent! acc))))
+                                 (mapv lit->int cl)))
+                             (:clauses compiled))
            int-cards (mapv (fn [c] (update c :literals #(mapv lit->int %))) (:cards compiled))
            int-pbs (mapv (fn [pb]
                            (assoc pb :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms pb))))
@@ -2350,52 +2414,87 @@
 (defn- symbolic-pb-item?
   "Is this item a structured formula/constraint rather than a raw CNF clause vector?"
   [x]
-  (or (pb-constraint? x)
-      (sat/constraint? x)
-      (sat/formula? x)
-      (boolean? x)))
+  (if (instance? clojure.lang.IRecord x)
+    (or (instance? PBConstraint x)
+        (sat/constraint? x)
+        (sat/formula? x))
+    (boolean? x)))
 
 (defn- plain-var?
   "True if v is a valid plain symbolic variable (not nil, boolean, formula, or library node)."
   [v]
-  (and (some? v)
-       (not (symbolic-pb-item? v))
-       (or (sat/internal-lit? v)
-           (not (sat/library-node? v)))))
+  (if (instance? clojure.lang.IRecord v)
+    (or (sat/internal-lit? v)
+        (not (sat/library-node? v)))
+    (and (some? v) (not (boolean? v)))))
 
 (defn- plain-literal?
   "True if x is a plain symbolic variable or (! plain-symbolic-variable)."
   [x]
-  (or (plain-var? x)
-      (and (sat/not? x) (plain-var? (:literal x)))))
+  (if (sat/not? x)
+    (plain-var? (:literal x))
+    (plain-var? x)))
 
 (defn- post-symbolic-items! [ctx items formula-mode?]
-  (loop [xs (seq items)
-         idx 0]
-    (when (seq xs)
-      (let [item (first xs)]
-        (when (nil? item)
-          (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
-        (cond
-          (symbolic-pb-item? item)
-          (post-formula item ctx :pos)
+  (let [ub-vol (:user-bools ctx)]
+    (loop [xs (seq items)
+           idx 0]
+      (when (seq xs)
+        (let [item (first xs)]
+          (when (nil? item)
+            (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
+          (cond
+            (symbolic-pb-item? item)
+            (post-formula item ctx :pos)
 
-          (and (not formula-mode?) (or (sequential? item) (set? item)))
-          (do
-            (doseq [l item]
-              (when (or (nil? l) (and (sat/not? l) (nil? (:literal l))))
-                (throw (ex-info (str "Invalid nil literal in clause at index " idx)
-                                {:index idx :clause item :literal l}))))
-            (if (every? plain-literal? item)
-              (do
-                (doseq [l item]
-                  (record-user-bool! ctx (sym-var-fn l)))
-                (emit-clause! ctx item))
-              (post-formula (apply sat/OR item) ctx :pos)))
+            (and (not formula-mode?) (or (sequential? item) (set? item)))
+            (let [check-nil! (fn [l]
+                               (when (or (nil? l) (and (sat/not? l) (nil? (:literal l))))
+                                 (throw (ex-info (str "Invalid nil literal in clause at index " idx)
+                                                 {:index idx :clause item :literal l}))))
+                  all-plain?
+                  (if (vector? item)
+                    (let [n (count item)]
+                      (loop [i 0]
+                        (if (clojure.core/< i n)
+                          (let [l (nth item i)]
+                            (check-nil! l)
+                            (if (plain-literal? l)
+                              (recur (inc i))
+                              (do (loop [j (inc i)]
+                                    (when (clojure.core/< j n)
+                                      (check-nil! (nth item j))
+                                      (recur (inc j))))
+                                  false)))
+                          true)))
+                    (loop [ls (seq item)]
+                      (if ls
+                        (let [l (first ls)]
+                          (check-nil! l)
+                          (if (plain-literal? l)
+                            (recur (next ls))
+                            (do (doseq [rem-l (next ls)] (check-nil! rem-l))
+                                false)))
+                        true)))]
+              (if all-plain?
+                (do
+                  (if (vector? item)
+                    (let [n (count item)]
+                      (dotimes [i n]
+                        (let [l (nth item i)
+                              v (if (sat/not? l) (:literal l) l)]
+                          (when-not (and (instance? clojure.lang.IRecord v) (sat/internal-lit? v))
+                            (vswap! ub-vol conj! v)))))
+                    (doseq [l item]
+                      (let [v (if (sat/not? l) (:literal l) l)]
+                        (when-not (and (instance? clojure.lang.IRecord v) (sat/internal-lit? v))
+                          (vswap! ub-vol conj! v)))))
+                  (emit-clause! ctx item))
+                (post-formula (apply sat/OR item) ctx :pos)))
 
-          :else
-          (post-formula item ctx :pos)))
-      (recur (next xs) (inc idx)))))
+            :else
+            (post-formula item ctx :pos)))
+        (recur (next xs) (inc idx))))))
 
 (defn compile-symbolic-pb
   "Experimental. Compile a collection of symbolic CNF clauses, cardinality constraints,
