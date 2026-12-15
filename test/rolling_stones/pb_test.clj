@@ -284,3 +284,142 @@
   (testing "Unknown :strategy throws ex-info"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :strategy"
                           (core/solve [[1 2]] {:strategy :nonexistent})))))
+
+(deftest audit-regression-pb-test
+  (testing "#18: PB entry points reject conflicting objectives and unknown option values"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :minimize and :maximize"
+                          (pb/solve-pb [[1 2]] {:minimize [[1 1]] :maximize [[1 2]]})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :minimize and :maximize"
+                          (pb/solve-symbolic-pb [(OR :a :b)] {:minimize [[1 :a]] :maximize [[1 :b]]})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :opt-strategy"
+                          (pb/solve-pb [[1 2]] {:minimize [[1 1]] :opt-strategy :wrong})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :opt-strategy"
+                          (pb/ir-stats {:unsat? false :num-vars 1 :clauses [[1]] :cards [] :pbs []}
+                                       {:opt-strategy :wrong}))))
+
+  (testing "#17: Repeated optimization probes honor single monotonic wall-clock deadline"
+    (let [ta (atom false)
+          ;; Hard PHP(9,8) clause set + objective to ensure solver hits wall-clock timeout cleanly
+          pigeons 9
+          holes 8
+          at-least-one (for [p (range pigeons)]
+                         (vec (for [h (range holes)] [:p p h])))
+          at-most-one (for [h (range holes)
+                            p1 (range pigeons)
+                            p2 (range (inc p1) pigeons)]
+                        [(! [:p p1 h]) (! [:p p2 h])])
+          t0 (System/nanoTime)
+          res (pb/solve-symbolic-pb (concat at-least-one at-most-one)
+                                    {:minimize [[1 [:p 0 0]]]
+                                     :opt-strategy :binary
+                                     :timeout 60
+                                     :timeout-atom ta})
+          elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+      (is (nil? res))
+      (is (true? @ta))
+      (is (< elapsed-ms 2000))))
+
+  (testing "#17: :allow-suboptimal? returns feasible incumbent on wall-clock and conflict timeouts"
+    ;; Guard PHP(9,8) with :escape so :escape=true is immediately feasible (0 conflicts with :positive),
+    ;; while proving :escape=false UNSAT requires solving PHP(9,8).
+    (let [pigeons 9
+          holes 8
+          at-least-one (for [p (range pigeons)]
+                         (into [:escape] (for [h (range holes)] [:p p h])))
+          at-most-one (for [h (range holes)
+                            p1 (range pigeons)
+                            p2 (range (inc p1) pigeons)]
+                        [:escape (! [:p p1 h]) (! [:p p2 h])])
+          formula (vec (concat at-least-one at-most-one))]
+      (doseq [opt-strat [:binary :linear]
+              timeout-opts [{:timeout 40} {:timeout-on-conflicts 20}]]
+        ;; Without :allow-suboptimal? -> nil and timeout-atom true
+        (let [ta (atom false)
+              t0 (System/nanoTime)
+              res (pb/solve-symbolic-pb formula
+                                        (merge {:minimize [[1 :escape]]
+                                                :opt-strategy opt-strat
+                                                :strategy :positive
+                                                :timeout-atom ta}
+                                               timeout-opts))
+              elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+          (is (nil? res) (str "Expected nil without :allow-suboptimal? for " opt-strat " " timeout-opts))
+          (is (true? @ta))
+          (is (< elapsed-ms 2000)))
+        ;; With :allow-suboptimal? true -> feasible incumbent with :optimal? false and timeout-atom true
+        (let [ta (atom false)
+              t0 (System/nanoTime)
+              res (pb/solve-symbolic-pb formula
+                                        (merge {:minimize [[1 :escape]]
+                                                :opt-strategy opt-strat
+                                                :strategy :positive
+                                                :allow-suboptimal? true
+                                                :timeout-atom ta}
+                                               timeout-opts))
+              elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+          (is (some? res) (str "Expected incumbent with :allow-suboptimal? for " opt-strat " " timeout-opts))
+          (is (contains? (set res) :escape))
+          (is (= 1 (:objective (meta res))))
+          (is (false? (:optimal? (meta res))))
+          (is (true? @ta))
+          (is (< elapsed-ms 2000))))))
+
+  (testing "#17: Lazy enumeration after optimization respects monotonic wall-clock timeout"
+    (let [ta (atom false)
+          ;; 2^8 - 1 = 255 optimal models with :z = false
+          sols (pb/solutions-symbolic-pb
+                 [(vec (for [i (range 8)] [:x i]))]
+                 {:minimize [[1 :z]] :timeout 50 :timeout-atom ta})
+          m1 (first sols)]
+      (is (some? m1))
+      (is (true? (:optimal? (meta m1))))
+      (Thread/sleep 90)
+      (is (empty? (doall (rest sols))))
+      (is (true? @ta))))
+
+  (testing "#28: Integer PB enumeration with explicit :block-vars terminates and retains projected vars"
+    (let [s1 (doall (take 10 (pb/solutions-pb [[1 3]] {:block-vars [2]})))]
+      (is (= 2 (count s1)))
+      (is (= 2 (count (set s1))))
+      (is (= #{-2 2} (set (map second s1))))
+      (is (every? #(= [1 2 3] (mapv (fn [l] (Math/abs (int l))) %)) s1)))
+    (let [s2 (doall (take 10 (pb/solutions-pb [[1 3]] {:block-vars [2] :minimize [[1 1]]})))]
+      (is (= 2 (count s2)))
+      (is (= #{[-1 -2 3] [-1 2 3]} (set s2))))
+    (let [s3 (doall (take 10 (pb/solutions-pb [[1 3]] {:block-vars [2] :maximize [[1 1]]})))]
+      (is (= 2 (count s3)))
+      (is (= #{-2 2} (set (map second s3))))
+      (is (every? #(some #{1} %) s3)))
+    ;; Projection variable beyond max clause variable
+    (let [s4 (doall (take 10 (pb/solutions-pb [[1 3]] {:block-vars [5]})))]
+      (is (= 2 (count s4)))
+      (is (= #{-5 5} (set (map #(nth % 2) s4)))))
+    ;; Invalid :block-vars rejected
+    (doseq [bad [[0] [-1] [:x] false :not-a-coll]]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (pb/solutions-pb [[1 3]] {:block-vars bad})))))
+
+  (testing "#36: pb/solutions-ir enumerates all signed assignments for free variables with and without optimization"
+    (let [cs [[:a (! :a)] [:b (! :b)]]
+          compiled-ir (:ir (pb/compiled->int-ir (pb/compile-symbolic-pb cs)))
+          hand-ir {:unsat? false :num-vars 2 :clauses [] :cards [] :pbs []}
+          expected-all #{[-1 -2] [-1 2] [1 -2] [1 2]}
+          expected-min1 #{[-1 -2] [-1 2]}]
+      (doseq [ir [compiled-ir hand-ir]]
+        (let [m-default (mapv :model (take 10 (pb/solutions-ir ir nil)))
+              m-block   (mapv :model (take 10 (pb/solutions-ir ir {:block-vars [1 2]})))
+              m-opt     (mapv :model (take 10 (pb/solutions-ir ir {:objective {:sense :min :terms [[1 1]] :offset 0}})))
+              m-opt-blk (mapv :model (take 10 (pb/solutions-ir ir {:objective {:sense :min :terms [[1 1]] :offset 0}
+                                                                   :block-vars [1 2]})))]
+          (is (= 4 (count m-default)))
+          (is (= expected-all (set m-default)))
+          (is (= 4 (count m-block)))
+          (is (= expected-all (set m-block)))
+          (is (= 2 (count m-opt)))
+          (is (= expected-min1 (set m-opt)))
+          (is (= 2 (count m-opt-blk)))
+          (is (= expected-min1 (set m-opt-blk))))
+        ;; Direct solve-ir also returns full signed model
+        (is (= [-1 -2] (:model (pb/solve-ir ir)))))
+      ;; Sparse integer PB list is still preserved (variable 2 omitted unless requested)
+      (is (= #{[-1 3] [1 -3] [1 3]} (set (pb/solutions-pb [[1 3]])))))))

@@ -252,6 +252,33 @@
 ;; Internal SAT literal marker for bitvector variables
 (defrecord BVBitLit [var bit])
 
+(extend-protocol sat/ILibraryNode
+  BVDecl   (-library-node? [_] true)
+  BVConst  (-library-node? [_] true)
+  BVAnd    (-library-node? [_] true)
+  BVOr     (-library-node? [_] true)
+  BVXor    (-library-node? [_] true)
+  BVNot    (-library-node? [_] true)
+  BVAdd    (-library-node? [_] true)
+  BVSub    (-library-node? [_] true)
+  BVNeg    (-library-node? [_] true)
+  BVMul    (-library-node? [_] true)
+  BVShift  (-library-node? [_] true)
+  BVRotate (-library-node? [_] true)
+  BVConcat (-library-node? [_] true)
+  BVSlice  (-library-node? [_] true)
+  BVEq     (-library-node? [_] true)
+  BVNe     (-library-node? [_] true)
+  BVUlt    (-library-node? [_] true)
+  BVUle    (-library-node? [_] true)
+  BVUgt    (-library-node? [_] true)
+  BVUge    (-library-node? [_] true)
+  BVBit    (-library-node? [_] true)
+  BVBitLit (-library-node? [_] true))
+
+(extend-protocol sat/IInternalLit
+  BVBitLit (-internal-lit? [_] true))
+
 (defn- reject-bv-expr-in-bool-pos! [x]
   (throw (ex-info (str "Bitvector expression or declaration cannot be used directly as a Boolean constraint: "
                        (pr-str x)
@@ -297,24 +324,48 @@
                    (instance? BVConcat x)
                    (instance? BVSlice x)))
 
+(defn- validate-width! [width context-map]
+  (when-not (clojure.core/and (integer? width)
+                              (clojure.core/pos? width)
+                              (clojure.core/<= width Integer/MAX_VALUE))
+    (throw (ex-info (str "Bitvector width must be a positive 32-bit integer, got " (pr-str width))
+                    (assoc context-map :width width))))
+  (int width))
+
+(defn- reserved-bv-var-key? [k]
+  (clojure.core/or (nil? k)
+                   (boolean? k)
+                   (number? k)
+                   (sat/library-node? k)))
+
+(defn- validate-bv-var-key! [k]
+  (when (reserved-bv-var-key? k)
+    (throw (ex-info (str "Invalid bitvector variable key " (pr-str k)
+                         ": numbers, booleans, nil, and formula/expression/constraint records cannot be used "
+                         "as bitvector variable keys (use a keyword or tagged vector such as [:x 1])")
+                    {:var k})))
+  k)
+
 (defn in
   "Declare a bitvector variable of `width` bits (unsigned 0 .. 2^width - 1)."
   [var-key width]
-  (when-not (clojure.core/and (integer? width) (pos? (long width)))
-    (throw (ex-info "Bitvector width must be a positive integer" {:var var-key :width width})))
-  (->BVDecl [var-key] (int width)))
+  (validate-bv-var-key! var-key)
+  (->BVDecl [var-key] (validate-width! width {:var var-key})))
 
 (defn in-all
   "Bulk-declare bitvector variables of `width` bits."
   [var-keys width]
-  (when-not (clojure.core/and (integer? width) (pos? (long width)))
-    (throw (ex-info "Bitvector width must be a positive integer" {:width width})))
-  (->BVDecl (vec var-keys) (int width)))
+  (let [vs (vec var-keys)]
+    (doseq [v vs] (validate-bv-var-key! v))
+    (->BVDecl vs (validate-width! width {:vars vs}))))
 
 (defn const
   "Construct a constant bitvector of `width` bits with unsigned value `val`."
   [val width]
-  (->BVConst (pb/->num val) (int width)))
+  (when-not (integer? val)
+    (throw (ex-info (str "bv/const value must be an integer, got " (pr-str val))
+                    {:val val :width width})))
+  (->BVConst (pb/->num val) (validate-width! width {:val val})))
 
 (defn and
   "Bitwise AND of one or more bitvector expressions."
@@ -387,8 +438,9 @@
   "Extract bit slice [lo, hi) (0 = LSB) of width (- hi lo)."
   [expr lo hi]
   (when-not (clojure.core/and (integer? lo) (integer? hi)
-                              (clojure.core/<= 0 (long lo))
-                              (clojure.core/< (long lo) (long hi)))
+                              (clojure.core/<= 0 lo)
+                              (clojure.core/< lo hi)
+                              (clojure.core/<= hi Integer/MAX_VALUE))
     (throw (ex-info "Invalid bv/slice bounds [lo, hi)" {:lo lo :hi hi})))
   (->BVSlice expr (int lo) (int hi)))
 
@@ -425,6 +477,10 @@
 (defn bit
   "Boolean formula representing bit `idx` (0 = LSB) of bitvector `expr`."
   [expr idx]
+  (when-not (clojure.core/and (integer? idx)
+                              (clojure.core/<= 0 idx)
+                              (clojure.core/<= idx Integer/MAX_VALUE))
+    (throw (ex-info (str "Invalid bv/bit index: " (pr-str idx)) {:idx idx})))
   (->BVBit expr (int idx)))
 
 ;; ---------------------------------------------------------------------------
@@ -432,8 +488,10 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- bv-ctx [ctx]
-  (clojure.core/or (:ext ctx)
-                   (throw (ex-info "Bitvector constraints must be solved with rolling-stones.bv/solve or rolling-stones.bv/solutions" {}))))
+  (let [ext (:ext ctx)]
+    (if (clojure.core/and (map? ext) (contains? ext :widths))
+      ext
+      (throw (ex-info "Bitvector constraints must be solved with rolling-stones.bv/solve or rolling-stones.bv/solutions" {})))))
 
 (defn int->bits
   "Convert integer `val` to an LSB-first vector of `width` booleans."
@@ -661,15 +719,129 @@
         (throw (ex-info "bv/bit index out of bounds" {:idx idx :width (count bs)})))
       (pb/reify-formula (nth bs idx) ctx polarity))))
 
+(defn- validate-bv-expr!
+  "Structurally validate bitvector expression widths, declarations, and slice bounds
+   without emitting any clauses."
+  [widths expr target-width]
+  (let [w (clojure.core/or target-width (infer-width expr widths))]
+    (when-not w
+      (throw (ex-info "Cannot infer bitvector width for expression" {:expr expr})))
+    (let [w (int w)]
+      (cond
+        (integer? expr) w
+
+        (instance? BVConst expr)
+        (do
+          (when (not= (:width expr) w)
+            (throw (ex-info "Bitvector width mismatch" {:expected w :actual (:width expr)})))
+          w)
+
+        (contains? widths expr)
+        (let [vw (int (get widths expr))]
+          (when (not= vw w)
+            (throw (ex-info "Bitvector width mismatch" {:var expr :expected w :actual vw})))
+          w)
+
+        (clojure.core/or (instance? BVNot expr) (instance? BVNeg expr)
+                         (instance? BVShift expr) (instance? BVRotate expr))
+        (validate-bv-expr! widths (:expr expr) w)
+
+        (clojure.core/or (instance? BVAnd expr) (instance? BVOr expr)
+                         (instance? BVXor expr) (instance? BVAdd expr))
+        (do (doseq [e (:exprs expr)]
+              (validate-bv-expr! widths e w))
+            w)
+
+        (clojure.core/or (instance? BVSub expr) (instance? BVMul expr))
+        (do (validate-bv-expr! widths (:lhs expr) w)
+            (validate-bv-expr! widths (:rhs expr) w)
+            w)
+
+        (instance? BVConcat expr)
+        (let [lo-w (infer-width (:lo expr) widths)
+              hi-w (infer-width (:hi expr) widths)]
+          (when-not (clojure.core/and lo-w hi-w (clojure.core/= (clojure.core/+ (int lo-w) (int hi-w)) w))
+            (throw (ex-info "bv/concat requires explicit/declared widths summing to target width"
+                            {:hi-w hi-w :lo-w lo-w :expected w})))
+          (validate-bv-expr! widths (:lo expr) lo-w)
+          (validate-bv-expr! widths (:hi expr) hi-w)
+          w)
+
+        (instance? BVSlice expr)
+        (let [src-w (infer-width (:expr expr) widths)
+              lo (int (:lo expr))
+              hi (int (:hi expr))]
+          (when-not (clojure.core/and src-w (clojure.core/<= hi (int src-w))
+                                      (clojure.core/= (clojure.core/- hi lo) w))
+            (throw (ex-info "bv/slice out of bounds or width mismatch"
+                            {:src-w src-w :lo lo :hi hi :expected w})))
+          (validate-bv-expr! widths (:expr expr) src-w)
+          w)
+
+        :else
+        (throw (ex-info (str "Unsupported bitvector expression: " (pr-str expr)) {:expr expr}))))))
+
+(defn- check-bv-collector-ctx! [node ctx]
+  (let [ext (:ext ctx)]
+    (when-not (clojure.core/and (map? ext) (contains? ext :widths))
+      (throw (ex-info "Bitvector predicates can only be solved with rolling-stones.bv/solve or rolling-stones.bv/solutions"
+                      {:predicate node})))
+    (:widths ext)))
+
+(defn- validate-bv-pair-collector! [node ctx]
+  (let [widths (check-bv-collector-ctx! node ctx)
+        lhs (:lhs node)
+        rhs (:rhs node)
+        w (clojure.core/or (infer-width lhs widths) (infer-width rhs widths))]
+    (when-not w
+      (throw (ex-info "Cannot infer bitvector width for comparison" {:lhs lhs :rhs rhs})))
+    (validate-bv-expr! widths lhs w)
+    (validate-bv-expr! widths rhs w)
+    nil))
+
+(defn- validate-bv-bit-collector! [node ctx]
+  (let [widths (check-bv-collector-ctx! node ctx)
+        w (validate-bv-expr! widths (:expr node) nil)
+        idx (int (:idx node))]
+    (when (clojure.core/or (neg? idx) (clojure.core/>= idx (int w)))
+      (throw (ex-info "bv/bit index out of bounds" {:idx idx :width (int w)})))
+    nil))
+
+(extend-protocol pb/IUserBoolCollector
+  BVBitLit (record-formula-user-bools! [_ _ctx] nil)
+  BVEq     (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVNe     (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVUlt    (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVUle    (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVUgt    (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVUge    (record-formula-user-bools! [this ctx] (validate-bv-pair-collector! this ctx))
+  BVBit    (record-formula-user-bools! [this ctx] (validate-bv-bit-collector! this ctx)))
+
 ;; ---------------------------------------------------------------------------
 ;; Solving, Enumeration & Decoding for rolling-stones.bv
 ;; ---------------------------------------------------------------------------
 
 (defn- compile-bv-problem [raw-items opts]
   (let [items (if (sequential? raw-items) raw-items [raw-items])
+        _ (loop [xs (seq items) idx 0]
+            (when (seq xs)
+              (when (nil? (first xs))
+                (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
+              (recur (next xs) (inc idx))))
         widths (reduce (fn [m x]
                          (if (decl? x)
-                           (reduce (fn [acc v] (assoc acc v (:width x))) m (:vars x))
+                           (let [w (validate-width! (:width x) {:decl x})]
+                             (reduce (fn [acc v]
+                                       (validate-bv-var-key! v)
+                                       (if-let [prev (get acc v)]
+                                         (if (clojure.core/= prev w)
+                                           acc
+                                           (throw (ex-info (str "Conflicting bitvector width declarations for "
+                                                                (pr-str v) ": " prev " vs " w)
+                                                           {:var v :widths [prev w]})))
+                                         (assoc acc v w)))
+                                     m
+                                     (:vars x)))
                            m))
                        {}
                        items)
@@ -677,10 +849,12 @@
         ctx (pb/make-compile-ctx {:widths widths})
         _ (doseq [c constraints]
             (pb/post-formula c ctx :pos))
-        obj-sense (cond (:minimize opts) :min
-                        (:maximize opts) :max
+        obj-sense (cond (some? (:minimize opts)) :min
+                        (some? (:maximize opts)) :max
                         :else nil)
-        obj-expr (clojure.core/or (:minimize opts) (:maximize opts))
+        obj-expr (cond (some? (:minimize opts)) (:minimize opts)
+                       (some? (:maximize opts)) (:maximize opts)
+                       :else nil)
         obj-spec (when obj-sense
                    (let [bs (lower-bv-expr ctx obj-expr nil)
                          [terms offset]
@@ -694,10 +868,11 @@
                      {:sense obj-sense :terms terms :offset offset}))
         all-bv-bits (for [[v w] widths, j (range (int w))] (->BVBitLit v j))
         compiled (assoc (pb/finalize-ctx ctx) :extra-vars all-bv-bits)
-        _ (when-let [col (first (filter #(contains? widths %) (:user-bools compiled)))]
-            (throw (ex-info (str "Variable key cannot be used as both a bitvector and a Boolean variable: "
-                                 (pr-str col))
-                            {:var col})))
+        _ (when-let [cols (seq (filter #(contains? widths %) (:user-bools compiled)))]
+            (let [col (first cols)]
+              (throw (ex-info (str "Variable key cannot be used as both a bitvector and a Boolean variable: "
+                                   (pr-str col))
+                              {:var col}))))
         mapped (pb/compiled->int-ir compiled obj-spec)]
     (assoc mapped
            :unsat? (:unsat? (:ir mapped))
@@ -729,7 +904,7 @@
   ([constraints] (stats constraints nil))
   ([constraints opts]
    (let [t0 (System/nanoTime)
-         opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+         opts (pb/validate-solver-opts! opts)
          compiled (compile-bv-problem constraints opts)
          compile-ms (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
      (if (:unsat? compiled)
@@ -751,13 +926,12 @@
 (defn solve
   "Solve a collection of bitvector and Boolean constraints.
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
-   :minimize, :maximize, :allow-suboptimal?, :solver-fn, :strategy.
+   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
    Returns map {var-key unsigned-int-or-bool ...} with stats metadata, or nil."
   ([constraints] (solve constraints nil))
   ([constraints opts]
    (b/cond
-     :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
-           _ (pb/resolve-timeout-spec opts)
+     :let [opts (pb/validate-solver-opts! opts)
            compiled (compile-bv-problem constraints opts)]
      (:unsat? compiled) nil
      :when-let [res (pb/solve-ir (:ir compiled) (assoc opts :objective (:int-obj compiled)))]
@@ -771,8 +945,7 @@
   ([constraints] (solutions constraints nil))
   ([constraints opts]
    (b/cond
-     :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
-           _ (pb/resolve-timeout-spec opts)
+     :let [opts (pb/validate-solver-opts! opts)
            compiled (compile-bv-problem constraints opts)]
      (:unsat? compiled) ()
      :let [{:keys [ir widths user-bools sym->int int-obj]} compiled

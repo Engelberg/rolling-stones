@@ -302,3 +302,91 @@
 
     ;; UNSAT returns empty seq
     (is (empty? (core/solutions-symbolic-formula [:a (! :a)] {:minimize [:a]})))))
+
+(deftest audit-regression-core-test
+  (testing "#7: Repeated and complementary literals in native integer cardinality constraints"
+    ;; [1 1 2] -> 2*x1 + x2 = 1 => x1=false, x2=true (must match symbolic & with objective!)
+    (is (= [[-1 2]] (vec (core/solutions [(exactly 1 [1 1 2])]))))
+    (is (= [[-1 2]] (vec (core/solutions [(exactly 1 [1 1 2])] {:maximize [2]}))))
+    (is (= [[-1 2]] (vec (core/solutions [(exactly 1 [1 1 2])] {:minimize [2]}))))
+    (is (= #{[(! :a) :b]} (set (core/solutions-symbolic-cnf [(exactly 1 [:a :a :b])]))))
+    ;; Complementary literals: 1 + (-1) + 2 = 1 => x2 = false, x1 free
+    (is (= #{[-1 -2] [1 -2]} (set (core/solutions [(exactly 1 [1 -1 2])]))))
+    ;; at-most / at-least with duplicates match brute-force
+    (is (= #{[-1 -2] [-1 2]} (set (core/solutions [(at-most 1 [1 1 2])]))))
+    (is (= #{[1 -2] [1 2]} (set (core/solutions [(at-least 2 [1 1 2])])))))
+
+  (testing "#8: Falsey and invalid items are rejected with position instead of truncating input"
+    (doseq [bad [[[1] nil [-1]]
+                 [[1] false [-1]]
+                 [[1] true [-1]]
+                 [[1] [0] [-1]]]]
+      (let [ex (try (core/solve bad) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex))
+        (is (= 1 (:index (ex-data ex))))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 1"
+                          (core/solve-symbolic-cnf [[:a] nil [(! :a)]])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 1"
+                          (core/solve-symbolic-formula [:a nil (! :a)]))))
+
+  (testing "#9: Set-valued symbolic CNF clauses work while formula mode keeps set variable keys"
+    (is (nil? (core/solve-symbolic-cnf [#{:x :y} [(! :x)] [(! :y)]])))
+    (is (nil? (core/solve-symbolic-cnf [#{}])))
+    (is (= #{#{(! :x) :y} #{:x (! :y)} #{:x :y}}
+           (set (map set (core/solutions-symbolic-cnf [#{:x :y}])))))
+    ;; Formula mode treats a set as a single symbolic variable key
+    (is (= [#{:x :y}] (core/solve-symbolic-formula [#{:x :y}])))
+    (is (= [#{:x :y}] (core/solve-symbolic-formula #{:x :y}))))
+
+  (testing "#10: Integer models retain variables from tautologies and objectives"
+    (is (= #{[-1 -2] [-1 2] [1 -2] [1 2]}
+           (set (core/solutions [(at-most 2 {1 1, 2 1})]))))
+    (is (= [-1 2 -3] (core/solve [[1 2]] {:minimize {3 100}})))
+    (is (= #{[-1 2 -3] [1 -2 -3] [1 2 -3]}
+           (set (core/solutions [[1 2]] {:minimize {3 100}}))))
+    (is (= #{[-1 2 3] [1 -2 3] [1 2 3]}
+           (set (core/solutions [[1 2]] {:maximize {3 100}}))))
+    (is (= 6 (count (core/solutions [[1 2]] {:minimize {3 0}})))))
+
+  (testing "#11: User symbols starting with 'temp' are preserved in models"
+    (is (= ['temperature] (core/solve-symbolic-cnf [['temperature]])))
+    (is (= ['temperature] (core/solve-symbolic-formula 'temperature)))
+    (is (= ['temp1] (core/solve-symbolic-formula ['temp1])))
+    (is (false? (core/temporary? 'temperature)))
+    (is (false? (core/temporary? (! 'temp1))))
+    (is (true? (core/temporary? (pb/->AuxVar 1))))
+    (is (true? (core/temporary? (! (pb/->AuxVar 1))))))
+
+  (testing "#12: Trivially true implication retains variables in guarded inequality"
+    (is (= 4 (count (core/solutions-symbolic-formula (IMP false (at-least 1 [:x :y]))))))
+    (is (= 4 (count (core/solutions-symbolic-formula (OR true (at-most 1 [:x :y])))))))
+
+  (testing "#17: Monotonic wall-clock timeout stops lazy enumeration after pause"
+    (let [ta (atom false)
+          sols (core/solutions [(vec (range 1 10))] {:timeout 50 :timeout-atom ta})
+          m1 (first sols)]
+      (is (some? m1))
+      (Thread/sleep 90)
+      (is (empty? (doall (rest sols))))
+      (is (true? @ta))))
+
+  (testing "#18: Consistent option validation in core entry points"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :minimize and :maximize"
+                          (core/solve [[1 2]] {:minimize [1] :maximize [2]})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :opt-strategy"
+                          (core/solve [[1 2]] {:minimize [1] :opt-strategy :bogus})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":timeout-atom"
+                          (core/solve [[1 2]] {:timeout 100 :timeout-atom :not-an-atom}))))
+
+  (testing "#33: Symbolic CNF rejects both positive and negated nil literals with clause index"
+    (doseq [[idx clauses] [[0 [[(! nil)]]]
+                           [0 [[(! nil) :x]]]
+                           [1 [[:a] [(! nil) :x]]]
+                           [1 [[:a] #{(! nil) :x}]]
+                           [1 [[:a] #{nil :x}]]
+                           [1 [[:a] [nil :x]]]]]
+      (let [ex (try (core/solve-symbolic-cnf clauses) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex) (str "Expected exception for " clauses))
+        (is (= idx (:index (ex-data ex))) (str "Expected index " idx " for " clauses))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 0"
+                          (doall (core/solutions-symbolic-cnf [[(! nil) :x]]))))))

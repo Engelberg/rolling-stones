@@ -9,6 +9,14 @@
 ;; Domain representation & operations
 ;; ---------------------------------------------------------------------------
 
+(defn- validate-long-value! [v context]
+  (when-not (and (integer? v)
+                 (clojure.core/>= v Long/MIN_VALUE)
+                 (clojure.core/<= v Long/MAX_VALUE))
+    (throw (ex-info (str context " expects 64-bit signed integers, got " (pr-str v))
+                    {:value v :context context})))
+  (long v))
+
 (defn- dom-from-range [^long lo ^long hi]
   (if (clojure.core/> lo hi)
     :empty
@@ -16,11 +24,11 @@
 
 (defn- dom-from-coll [vals]
   (b/cond
-    :let [s (into (sorted-set) (map long) vals)]
+    :let [s (into (sorted-set) (map #(validate-long-value! % "FD domain")) vals)]
     (empty? s) :empty
     :let [lo (long (first s))
           hi (long (last s))]
-    (clojure.core/= (long (clojure.core/count s)) (inc (clojure.core/- hi lo)))
+    (clojure.core/= (clojure.core/count s) (inc' (-' hi lo)))
     {:kind :range :lo lo :hi hi}
     {:kind :set :vals s}))
 
@@ -37,23 +45,30 @@
     (long (:hi d))
     (long (last (:vals d)))))
 
-(defn- dom-size ^long [d]
+(defn- dom-size [d]
   (cond
     (dom-empty? d) 0
-    (clojure.core/= (:kind d) :range) (inc (clojure.core/- (long (:hi d)) (long (:lo d))))
+    (clojure.core/= (:kind d) :range) (inc' (-' (long (:hi d)) (long (:lo d))))
     :else (long (clojure.core/count (:vals d)))))
 
-(defn- dom-contains? [d ^long v]
+(defn- dom-contains? [d v]
   (cond
     (dom-empty? d) false
     (clojure.core/= (:kind d) :range) (and (clojure.core/<= (long (:lo d)) v)
                                            (clojure.core/<= v (long (:hi d))))
-    :else (contains? (:vals d) v)))
+    :else (and (clojure.core/>= v Long/MIN_VALUE)
+               (clojure.core/<= v Long/MAX_VALUE)
+               (contains? (:vals d) (long v)))))
 
 (defn- dom-values [d]
   (cond
     (dom-empty? d) ()
-    (clojure.core/= (:kind d) :range) (range (long (:lo d)) (inc (long (:hi d))))
+    (clojure.core/= (:kind d) :range)
+    (let [lo (long (:lo d))
+          hi (long (:hi d))]
+      (if (clojure.core/= hi Long/MAX_VALUE)
+        (concat (range lo Long/MAX_VALUE) [Long/MAX_VALUE])
+        (range lo (inc hi))))
     :else (seq (:vals d))))
 
 (defn- dom-intersect [d1 d2]
@@ -73,31 +88,44 @@
     :else
     (dom-from-coll (filter (:vals d2) (:vals d1)))))
 
-(defn- dom-tighten-le [d ^long hi']
+(defn- dom-tighten-le [d hi']
   (cond
     (dom-empty? d) :empty
-    (clojure.core/= (:kind d) :range) (dom-from-range (long (:lo d)) (min (long (:hi d)) hi'))
-    :else (dom-from-coll (filter #(clojure.core/<= (long %) hi') (:vals d)))))
+    (clojure.core/>= hi' (dom-max d)) d
+    (clojure.core/< hi' (dom-min d)) :empty
+    :else
+    (let [hi-l (long hi')]
+      (if (clojure.core/= (:kind d) :range)
+        (dom-from-range (long (:lo d)) (min (long (:hi d)) hi-l))
+        (dom-from-coll (filter #(clojure.core/<= (long %) hi-l) (:vals d)))))))
 
-(defn- dom-tighten-ge [d ^long lo']
+(defn- dom-tighten-ge [d lo']
   (cond
     (dom-empty? d) :empty
-    (clojure.core/= (:kind d) :range) (dom-from-range (max (long (:lo d)) lo') (long (:hi d)))
-    :else (dom-from-coll (filter #(clojure.core/>= (long %) lo') (:vals d)))))
+    (clojure.core/<= lo' (dom-min d)) d
+    (clojure.core/> lo' (dom-max d)) :empty
+    :else
+    (let [lo-l (long lo')]
+      (if (clojure.core/= (:kind d) :range)
+        (dom-from-range (max (long (:lo d)) lo-l) (long (:hi d)))
+        (dom-from-coll (filter #(clojure.core/>= (long %) lo-l) (:vals d)))))))
 
 (defn- dom-remove-if-compact
   "Remove v from domain d if it stays compact (endpoint removal or size <= 256).
    Returns [new-dom removed?]."
-  [d ^long v]
-  (cond
-    (not (dom-contains? d v)) [d true]
-    (clojure.core/= (:kind d) :set) [(dom-from-coll (disj (:vals d) v)) true]
-    ;; :range
-    (clojure.core/= v (long (:lo d))) [(dom-from-range (inc (long (:lo d))) (long (:hi d))) true]
-    (clojure.core/= v (long (:hi d))) [(dom-from-range (long (:lo d)) (dec (long (:hi d)))) true]
-    (clojure.core/<= (dom-size d) 256)
-    [(dom-from-coll (remove #(clojure.core/= (long %) v) (dom-values d))) true]
-    :else [d false]))
+  [d v]
+  (if (not (dom-contains? d v))
+    [d true]
+    (let [vl (long v)]
+      (cond
+        (clojure.core/= (:kind d) :set) [(dom-from-coll (disj (:vals d) vl)) true]
+        ;; :range
+        (clojure.core/= (long (:lo d)) (long (:hi d))) [:empty true]
+        (clojure.core/= vl (long (:lo d))) [(dom-from-range (inc (long (:lo d))) (long (:hi d))) true]
+        (clojure.core/= vl (long (:hi d))) [(dom-from-range (long (:lo d)) (dec (long (:hi d)))) true]
+        (clojure.core/<= (dom-size d) 256)
+        [(dom-from-coll (remove #(clojure.core/= (long %) vl) (dom-values d))) true]
+        :else [d false]))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Data Constructors (Domains, Expressions, Relations, Globals)
@@ -109,18 +137,54 @@
 (defrecord BoolDecl [vars])
 (defn bool-decl? [x] (instance? BoolDecl x))
 
+(def ^:private valid-fd-encodings #{:direct :order :binary})
+
+(defn- validate-fd-decl-opts! [opts]
+  (when (some? opts)
+    (when-not (map? opts)
+      (throw (ex-info (str "fd/in options must be a map or nil, got " (pr-str opts))
+                      {:opts opts})))
+    (doseq [[k _] opts]
+      (when (not= k :encoding)
+        (throw (ex-info (str "Unknown fd/in option " (pr-str k) "; supported options: #{:encoding}")
+                        {:option k :value (get opts k) :supported #{:encoding}}))))
+    (when (some? (:encoding opts))
+      (let [enc (:encoding opts)]
+        (when-not (contains? valid-fd-encodings enc)
+          (throw (ex-info (str "Unknown :encoding " (pr-str enc)
+                               "; expected one of :direct, :order, or :binary")
+                          {:option :encoding :value enc :supported valid-fd-encodings}))))))
+  opts)
+
+(defn- reserved-fd-var-key? [k]
+  (or (nil? k)
+      (boolean? k)
+      (number? k)
+      (sat/library-node? k)))
+
+(defn- validate-fd-var-key! [k]
+  (when (reserved-fd-var-key? k)
+    (throw (ex-info (str "Invalid FD variable key " (pr-str k)
+                         ": numbers, booleans, nil, and formula/expression/constraint records cannot be used "
+                         "as FD variable keys (use a keyword or tagged vector such as [:x 1])")
+                    {:var k})))
+  k)
+
 (defn bool
   "Declare a Boolean variable in an FD model.
    Once declared, the variable may be used directly in Boolean formulas
    (AND, OR, IMP, at-most, ...) and FD arithmetic (auto-coercing to 0/1)
    without wrapping it in `fd/bool->int`."
   [var-key]
+  (validate-fd-var-key! var-key)
   (->BoolDecl [var-key]))
 
 (defn bool-all
   "Bulk-declare Boolean variables in an FD model (mirrors `fd/in-all`)."
   [var-keys]
-  (->BoolDecl (vec var-keys)))
+  (let [vs (vec var-keys)]
+    (doseq [v vs] (validate-fd-var-key! v))
+    (->BoolDecl vs)))
 
 (defn in
   "Declare a finite-domain integer variable.
@@ -130,25 +194,46 @@
      (fd/in var-key lo hi)           ; contiguous inclusive integer range [lo, hi]
      (fd/in var-key lo hi opts)      ; contiguous range with options"
   ([var-key vals]
+   (validate-fd-var-key! var-key)
    (->DomainDecl [var-key] (dom-from-coll vals) nil))
   ([var-key a b]
+   (validate-fd-var-key! var-key)
    (if (and (integer? a) (integer? b))
-     (->DomainDecl [var-key] (dom-from-range (long a) (long b)) nil)
-     (->DomainDecl [var-key] (dom-from-coll a) b)))
+     (->DomainDecl [var-key]
+                   (dom-from-range (validate-long-value! a "fd/in")
+                                   (validate-long-value! b "fd/in"))
+                   nil)
+     (->DomainDecl [var-key] (dom-from-coll a) (validate-fd-decl-opts! b))))
   ([var-key lo hi opts]
-   (->DomainDecl [var-key] (dom-from-range (long lo) (long hi)) opts)))
+   (validate-fd-var-key! var-key)
+   (->DomainDecl [var-key]
+                 (dom-from-range (validate-long-value! lo "fd/in")
+                                 (validate-long-value! hi "fd/in"))
+                 (validate-fd-decl-opts! opts))))
 
 (defn in-all
   "Bulk-declare finite-domain integer variables sharing the same domain.
    Arities mirror `fd/in`."
   ([var-keys vals]
-   (->DomainDecl (vec var-keys) (dom-from-coll vals) nil))
+   (let [vs (vec var-keys)]
+     (doseq [v vs] (validate-fd-var-key! v))
+     (->DomainDecl vs (dom-from-coll vals) nil)))
   ([var-keys a b]
-   (if (and (integer? a) (integer? b))
-     (->DomainDecl (vec var-keys) (dom-from-range (long a) (long b)) nil)
-     (->DomainDecl (vec var-keys) (dom-from-coll a) b)))
+   (let [vs (vec var-keys)]
+     (doseq [v vs] (validate-fd-var-key! v))
+     (if (and (integer? a) (integer? b))
+       (->DomainDecl vs
+                     (dom-from-range (validate-long-value! a "fd/in-all")
+                                     (validate-long-value! b "fd/in-all"))
+                     nil)
+       (->DomainDecl vs (dom-from-coll a) (validate-fd-decl-opts! b)))))
   ([var-keys lo hi opts]
-   (->DomainDecl (vec var-keys) (dom-from-range (long lo) (long hi)) opts)))
+   (let [vs (vec var-keys)]
+     (doseq [v vs] (validate-fd-var-key! v))
+     (->DomainDecl vs
+                   (dom-from-range (validate-long-value! lo "fd/in-all")
+                                   (validate-long-value! hi "fd/in-all"))
+                   (validate-fd-decl-opts! opts)))))
 
 ;; Arithmetic expression AST records
 (defrecord FDAdd [exprs])
@@ -336,6 +421,16 @@
       (if (neg? n) (-' n) n))
     (->FDAbs expr)))
 
+(defn- validate-index-base!
+  "Validate optional {:base b} indexing option as a 64-bit signed integer."
+  [opts context]
+  (let [b (if (some? (:base opts)) (:base opts) 0)]
+    (when-not (and (integer? b)
+                   (clojure.core/<= Long/MIN_VALUE b Long/MAX_VALUE))
+      (throw (ex-info (str ":base in " context " must be a 64-bit signed integer, got " (pr-str b))
+                      {:option :base :value b :context context})))
+    (long b)))
+
 (defn nth
   "Expression-valued element lookup: evaluates to `coll[idx]`.
    Usable directly inside relations, arithmetic, and optimization objectives.
@@ -343,7 +438,7 @@
    `coll` may contain integer constants and/or FD variables/expressions."
   ([coll idx] (nth coll idx nil))
   ([coll idx opts]
-   (->FDNth (vec coll) idx (long (or (:base opts) 0)))))
+   (->FDNth (vec coll) idx (validate-index-base! opts "fd/nth"))))
 
 (defn argmax
   "Expression-valued index of the first maximum element in `exprs`.
@@ -351,7 +446,7 @@
   ([exprs] (argmax exprs nil))
   ([exprs opts]
    (let [v (vec exprs)
-         base (long (or (:base opts) 0))]
+         base (validate-index-base! opts "fd/argmax")]
      (when (empty? v)
        (throw (ex-info "argmax requires a non-empty collection of expressions" {})))
      (if (clojure.core/= (clojure.core/count v) 1)
@@ -364,7 +459,7 @@
   ([exprs] (argmin exprs nil))
   ([exprs opts]
    (let [v (vec exprs)
-         base (long (or (:base opts) 0))]
+         base (validate-index-base! opts "fd/argmin")]
      (when (empty? v)
        (throw (ex-info "argmin requires a non-empty collection of expressions" {})))
      (if (clojure.core/= (clojure.core/count v) 1)
@@ -456,7 +551,7 @@
   ([idx coll val]
    (element idx coll val nil))
   ([idx coll val opts]
-   (->FDElement idx (vec coll) val (long (or (:base opts) 0)))))
+   (->FDElement idx (vec coll) val (validate-index-base! opts "fd/element"))))
 
 (defn table-in
   "Extensional positive table constraint: the tuple of values assigned to exprs
@@ -609,6 +704,18 @@
         desc))
     desc))
 
+(defn- validate-graph-var-key! [role var-key label]
+  (when (or (nil? var-key) (boolean? var-key) (sat/library-node? var-key))
+    (let [opt-name (if (clojure.core/= role :node) ":node-var-fn" ":edge-var-fn")
+          example  (if (clojure.core/= role :node) "#(vector :node %)" "#(vector :edge %)")]
+      (throw (ex-info (str "Invalid graph " (name role) " decision variable " (pr-str var-key)
+                           " (for " (name role) " " (pr-str label) "): "
+                           "nil, booleans, and formula/expression/constraint records cannot be used as "
+                           "graph decision variables; pass " opt-name " (e.g. " example
+                           ") to wrap labels as safe keys")
+                      {:role role :var var-key :label label}))))
+  var-key)
+
 (defn- parse-graph-inits
   "Parse Ubergraph-style graph inits into normalized {:nodes [...] :edges [...] :required-nodes #{...}}.
    Supports adjacency maps (unweighted/weighted/attributed), vectors/lists/sets of edge/node inits
@@ -676,16 +783,16 @@
         :else
         (add-node! item)))
 
-    ;; 2. Map node vars and check uniqueness
+    ;; 2. Map node vars and check uniqueness & validity
     (let [node-ids (persistent! @nodes-acc)
           node-set (set node-ids)
-          nodes-vec (mapv (fn [n] {:node n :var (node-var-fn n)}) node-ids)
+          nodes-vec (mapv (fn [n] {:node n :var (validate-graph-var-key! :node (node-var-fn n) n)}) node-ids)
           node-var-set (into #{} (map :var) nodes-vec)]
       (when (not= (clojure.core/count node-var-set) (clojure.core/count nodes-vec))
         (throw (ex-info "Duplicate node decision variables produced by :node-var-fn"
                         {:nodes nodes-vec})))
 
-      ;; 3. Map edge vars, deduplicate, and check collisions
+      ;; 3. Map edge vars, deduplicate, and check collisions & validity
       (let [ep-key (fn [u v]
                      (if directed?
                        [u v]
@@ -696,7 +803,7 @@
                 (let [u (:src e)
                       v (:dest e)
                       ek (ep-key u v)
-                      ev (edge-var-fn (:desc e))]
+                      ev (validate-graph-var-key! :edge (edge-var-fn (:desc e)) (:desc e))]
                   (when (contains? node-var-set ev)
                     (throw (ex-info (str "Edge decision variable collides with a node decision variable: "
                                          (pr-str ev))
@@ -858,7 +965,7 @@
    Uses 0-based indexing by default (pass {:base 1} for 1-based indexing)."
   ([succs] (circuit succs nil))
   ([succs opts]
-   (->FDCircuit (vec succs) (long (or (:base opts) 0)) false)))
+   (->FDCircuit (vec succs) (validate-index-base! opts "fd/circuit") false)))
 
 (defn subcircuit
   "Single subcircuit constraint over FD integer successor variables `succs`.
@@ -866,7 +973,7 @@
    one single directed cycle. Uses 0-based indexing by default (pass {:base 1} for 1-based)."
   ([succs] (subcircuit succs nil))
   ([succs opts]
-   (->FDCircuit (vec succs) (long (or (:base opts) 0)) true)))
+   (->FDCircuit (vec succs) (validate-index-base! opts "fd/subcircuit") true)))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Clojure Regex-to-Automaton Compiler & Combinators (for fd/regular)
@@ -885,21 +992,28 @@
       [n (inc close)])))
 
 (defn- parse-regex-class [^String s ^long start-pos ^long len]
-  ;; Parse [...] starting after '['
-  (let [read-bound
-        (fn [^long p]
-          (when (clojure.core/>= p len)
-            (throw (ex-info "Unclosed '[' character class in regex" {:pattern s})))
-          (let [ch (.charAt s (int p))]
-            (cond
-              (clojure.core/= ch \<) (parse-regex-int-token s p len)
-              (and (clojure.core/>= (int ch) (int \0))
-                   (clojure.core/<= (int ch) (int \9)))
-              [(long (clojure.core/- (int ch) (int \0))) (inc p)]
-              :else
-              (throw (ex-info (str "Unexpected character '" ch "' in regex character class")
-                              {:pattern s :pos p})))))]
-    (loop [p start-pos
+  ;; Parse [...] starting after '['; whitespace outside <...> is ignored.
+  (let [skip-ws (fn [^long p]
+                  (loop [i p]
+                    (if (and (clojure.core/< i len)
+                             (Character/isWhitespace (.charAt s (int i))))
+                      (recur (inc i))
+                      i)))
+        read-bound
+        (fn [^long p0]
+          (let [p (skip-ws p0)]
+            (when (clojure.core/>= p len)
+              (throw (ex-info "Unclosed '[' character class in regex" {:pattern s})))
+            (let [ch (.charAt s (int p))]
+              (cond
+                (clojure.core/= ch \<) (parse-regex-int-token s p len)
+                (and (clojure.core/>= (int ch) (int \0))
+                     (clojure.core/<= (int ch) (int \9)))
+                [(long (clojure.core/- (int ch) (int \0))) (inc p)]
+                :else
+                (throw (ex-info (str "Unexpected character '" ch "' in regex character class")
+                                {:pattern s :pos p}))))))]
+    (loop [p (skip-ws start-pos)
            syms #{}]
       (when (clojure.core/>= p len)
         (throw (ex-info "Unclosed '[' character class in regex" {:pattern s})))
@@ -909,14 +1023,21 @@
             (when (empty? syms)
               (throw (ex-info "Empty character class '[]' in regex" {:pattern s :pos p})))
             [[:class syms] (inc p)])
-          (let [[v1 p1] (read-bound p)]
-            (if (and (clojure.core/< p1 len) (clojure.core/= (.charAt s (int p1)) \-))
-              (let [[v2 p2] (read-bound (inc p1))]
+          (let [[v1 p1] (read-bound p)
+                p1' (skip-ws p1)]
+            (if (and (clojure.core/< p1' len) (clojure.core/= (.charAt s (int p1')) \-))
+              (let [[v2 p2] (read-bound (inc p1'))]
                 (when (clojure.core/> (long v1) (long v2))
                   (throw (ex-info "Invalid descending range in regex character class"
                                   {:pattern s :lo v1 :hi v2})))
-                (recur (long p2) (into syms (range (long v1) (inc (long v2))))))
-              (recur (long p1) (conj syms (long v1))))))))))
+                (let [hi-v (long v2)
+                      syms' (loop [acc syms, v (long v1)]
+                              (let [acc' (conj acc v)]
+                                (if (clojure.core/< v hi-v)
+                                  (recur acc' (clojure.core/inc v))
+                                  acc')))]
+                  (recur (skip-ws (long p2)) syms')))
+              (recur p1' (conj syms (long v1))))))))))
 
 (defn- parse-regex-brace [^String s ^long start-pos ^long len]
   ;; Parse {n}, {n,}, {n,m} starting after '{'
@@ -1010,17 +1131,17 @@
 
             (parse-quantifiers [ast ^long p0]
               (loop [cur ast
-                     p p0]
+                     p (skip-ws p0)]
                 (if (clojure.core/>= p len)
                   [cur p]
                   (let [ch (.charAt s (int p))]
                     (cond
-                      (clojure.core/= ch \*) (recur [:star cur] (inc p))
-                      (clojure.core/= ch \+) (recur [:plus cur] (inc p))
-                      (clojure.core/= ch \?) (recur [:opt cur] (inc p))
+                      (clojure.core/= ch \*) (recur [:star cur] (skip-ws (inc p)))
+                      (clojure.core/= ch \+) (recur [:plus cur] (skip-ws (inc p)))
+                      (clojure.core/= ch \?) (recur [:opt cur] (skip-ws (inc p)))
                       (clojure.core/= ch \{)
                       (let [[[lo hi] p1] (parse-regex-brace s (inc p) len)]
-                        (recur [:repeat cur lo hi] (long p1)))
+                        (recur [:repeat cur lo hi] (skip-ws (long p1))))
                       :else [cur p])))))]
       (let [[ast p-end] (parse-alt 0)
             p-end (skip-ws p-end)]
@@ -1336,7 +1457,7 @@
      (when (not= (clojure.core/count xv) (clojure.core/count yv))
        (throw (ex-info "assignment requires equal-length sequences"
                        {:xs-count (clojure.core/count xv) :ys-count (clojure.core/count yv)})))
-     (->FDAssignment xv yv (long (or (:base opts) 0))))))
+     (->FDAssignment xv yv (validate-index-base! opts "fd/assignment")))))
 
 (defn value-precede
   "Value symmetry-breaking constraint: if integer `t` appears in `exprs`, then integer `s`
@@ -1408,6 +1529,56 @@
 (defrecord OrderLit [var val])
 (defrecord BitLit [var bit])
 (defrecord AuxFDVar [id])
+
+(extend-protocol sat/ILibraryNode
+  DomainDecl        (-library-node? [_] true)
+  BoolDecl          (-library-node? [_] true)
+  FDAdd             (-library-node? [_] true)
+  FDNeg             (-library-node? [_] true)
+  FDSub             (-library-node? [_] true)
+  FDMul             (-library-node? [_] true)
+  FDQuot            (-library-node? [_] true)
+  FDRem             (-library-node? [_] true)
+  FDMod             (-library-node? [_] true)
+  FDPow             (-library-node? [_] true)
+  FDScalarProd      (-library-node? [_] true)
+  FDBoolToInt       (-library-node? [_] true)
+  FDMin             (-library-node? [_] true)
+  FDMax             (-library-node? [_] true)
+  FDAbs             (-library-node? [_] true)
+  FDNth             (-library-node? [_] true)
+  FDArgMax          (-library-node? [_] true)
+  FDArgMin          (-library-node? [_] true)
+  FDRel             (-library-node? [_] true)
+  FDMember          (-library-node? [_] true)
+  FDAllDifferent    (-library-node? [_] true)
+  FDCount           (-library-node? [_] true)
+  FDGCC             (-library-node? [_] true)
+  FDElement         (-library-node? [_] true)
+  FDTable           (-library-node? [_] true)
+  FDMinConstr       (-library-node? [_] true)
+  FDMaxConstr       (-library-node? [_] true)
+  FDAbsConstr       (-library-node? [_] true)
+  FDMulConstr       (-library-node? [_] true)
+  FDLex             (-library-node? [_] true)
+  FDDisjunctive     (-library-node? [_] true)
+  FDDiffn           (-library-node? [_] true)
+  FDCumulative      (-library-node? [_] true)
+  FDGraphConstraint (-library-node? [_] true)
+  FDCircuit         (-library-node? [_] true)
+  FDRegular         (-library-node? [_] true)
+  FDNValue          (-library-node? [_] true)
+  FDAssignment      (-library-node? [_] true)
+  FDValuePrecede    (-library-node? [_] true)
+  DirectLit         (-library-node? [_] true)
+  OrderLit          (-library-node? [_] true)
+  BitLit            (-library-node? [_] true)
+  AuxFDVar          (-library-node? [_] true))
+
+(extend-protocol sat/IInternalLit
+  DirectLit (-internal-lit? [_] true)
+  OrderLit  (-internal-lit? [_] true)
+  BitLit    (-internal-lit? [_] true))
 
 (defn- reject-fd-expr-in-bool-pos! [expr]
   (if (instance? FDBoolToInt expr)
@@ -1583,7 +1754,7 @@
               [(+' lo c) hi]))
           [lo hi]
           (:bool-terms lin))]
-    [(long lo) (long hi)]))
+    [(pb/->num lo) (pb/->num hi)]))
 
 ;; ---------------------------------------------------------------------------
 ;; Stage 1: Collect Domains, Validate Disjointness, Preprocess Unary Bounds
@@ -1594,6 +1765,8 @@
   [items]
   (letfn [(step [x]
             (cond
+              (nil? x)
+              (throw (ex-info "Invalid nil constraint in FD model" {:item nil}))
               (sat/and? x) (mapcat step (:literals x))
               (and (sat/not? x) (sat/or? (:literal x)))
               (mapcat #(step (sat/NOT %)) (:literals (:literal x)))
@@ -1603,6 +1776,13 @@
               (and (sat/not? x) (sat/not? (:literal x)))
               (step (:literal (:literal x)))
               :else [x]))]
+    (loop [xs (seq items)
+           idx 0]
+      (when (seq xs)
+        (when (nil? (first xs))
+          (throw (ex-info (str "Invalid nil item in FD model at index " idx)
+                          {:index idx :item nil})))
+        (recur (next xs) (inc idx))))
     (vec (mapcat step items))))
 
 (defn- flip-rel-op [op]
@@ -1614,13 +1794,39 @@
     :>  :<=
     :>= :<))
 
+(defn- contains-partial-expr? [x]
+  (cond
+    (or (instance? FDQuot x) (instance? FDRem x) (instance? FDMod x)
+        (instance? FDPow x) (instance? FDNth x))
+    true
+
+    (instance? FDAdd x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDNeg x) (contains-partial-expr? (:expr x))
+    (instance? FDSub x) (or (contains-partial-expr? (:lhs x))
+                            (boolean (some contains-partial-expr? (:rhs-exprs x))))
+    (instance? FDMul x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDScalarProd x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDBoolToInt x) (contains-partial-expr? (:expr x))
+    (instance? FDMin x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDMax x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDAbs x) (contains-partial-expr? (:expr x))
+    (instance? FDArgMax x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDArgMin x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDRel x) (or (contains-partial-expr? (:lhs x))
+                            (contains-partial-expr? (:rhs x)))
+    (instance? FDMember x) (contains-partial-expr? (:expr x))
+    (instance? FDCount x) (or (boolean (some contains-partial-expr? (:exprs x)))
+                              (contains-partial-expr? (:val x))
+                              (contains-partial-expr? (:cnt x)))
+    :else false))
+
 (defn- normalize-top-level-neg
-  "Push top-level NOT into FDRel, FDTable, or FDLex."
+  "Push top-level NOT into total FDRel, FDTable, or FDLex."
   [x]
   (if (sat/not? x)
     (let [inner (:literal x)]
       (cond
-        (instance? FDRel inner)
+        (and (instance? FDRel inner) (not (contains-partial-expr? inner)))
         (->FDRel (flip-rel-op (:op inner)) (:lhs inner) (:rhs inner))
         (instance? FDTable inner)
         (assoc inner :positive? (not (:positive? inner)))
@@ -1635,7 +1841,7 @@
   "Walk a formula/constraint/expr and collect all keys used as Boolean variables."
   [x acc]
   (cond
-    (or (nil? x) (boolean? x) (integer? x) (domain-decl? x) (bool-decl? x)
+    (or (nil? x) (boolean? x) (domain-decl? x) (bool-decl? x)
         (instance? DirectLit x) (instance? OrderLit x) (instance? BitLit x)
         (pb/aux-var? x) (instance? AuxFDVar x))
     acc
@@ -1735,6 +1941,11 @@
                                        (:ys x))
     (instance? FDValuePrecede x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
 
+    (sat/library-node? x)
+    (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in FD model: "
+                         (pr-str x))
+                    {:item x}))
+
     ;; Plain symbolic Boolean variable
     :else (conj acc x)))
 
@@ -1747,17 +1958,24 @@
     (collect-bool-vars-in-expr x acc)
     :else acc))
 
+(defn- exact-quot
+  "Exact truncated integer quotient a / b without 64-bit Long/MIN_VALUE / -1 overflow."
+  [a b]
+  (if (and (clojure.core/= a Long/MIN_VALUE) (clojure.core/= b -1))
+    (-' a)
+    (clojure.core/quot a b)))
+
 (defn- floor-div
   "Exact floor(a / b) for positive b."
   [a b]
-  (let [q (clojure.core/quot a b)
+  (let [q (exact-quot a b)
         r (clojure.core/rem a b)]
     (if (neg? r) (dec' q) q)))
 
 (defn- floor-div-any
   "Exact floor(a / b) for any non-zero integer b."
   [a b]
-  (let [q (clojure.core/quot a b)
+  (let [q (exact-quot a b)
         r (clojure.core/rem a b)]
     (if (and (not (zero? r)) (not= (neg? a) (neg? b)))
       (dec' q)
@@ -1766,7 +1984,7 @@
 (defn- ceil-div
   "Exact ceil(a / b) for positive b."
   [a b]
-  (let [q (clojure.core/quot a b)
+  (let [q (exact-quot a b)
         r (clojure.core/rem a b)]
     (if (pos? r) (inc' q) q)))
 
@@ -1806,15 +2024,17 @@
       :=
       (b/cond
         (not (zero? (clojure.core/rem rhs c))) {:status :unsat}
-        :let [val (long (clojure.core/quot rhs c))
-              nd (dom-intersect dom (dom-from-range val val))]
+        :let [val (clojure.core/quot rhs c)]
+        (or (clojure.core/< val Long/MIN_VALUE) (clojure.core/> val Long/MAX_VALUE)) {:status :unsat}
+        :let [vl (long val)
+              nd (dom-intersect dom (dom-from-range vl vl))]
         (dom-empty? nd) {:status :unsat}
         {:status :absorbed :domains (assoc-in domains [v :dom] nd)})
 
       :!=
       (b/cond
         (not (zero? (clojure.core/rem rhs c))) {:status :absorbed :domains domains}
-        :let [val (long (clojure.core/quot rhs c))
+        :let [val (clojure.core/quot rhs c)
               [nd removed?] (dom-remove-if-compact dom val)]
         (dom-empty? nd) {:status :unsat}
         removed? {:status :absorbed :domains (assoc-in domains [v :dom] nd)}
@@ -1822,14 +2042,14 @@
 
       (:<= :<)
       (b/cond
-        :let [hi (long (floor-div (if (clojure.core/= op :<) (dec' rhs) rhs) c))
+        :let [hi (floor-div (if (clojure.core/= op :<) (dec' rhs) rhs) c)
               nd (dom-tighten-le dom hi)]
         (dom-empty? nd) {:status :unsat}
         {:status :absorbed :domains (assoc-in domains [v :dom] nd)})
 
       (:>= :>)
       (b/cond
-        :let [lo (long (ceil-div (if (clojure.core/= op :>) (inc' rhs) rhs) c))
+        :let [lo (ceil-div (if (clojure.core/= op :>) (inc' rhs) rhs) c)
               nd (dom-tighten-ge dom lo)]
         (dom-empty? nd) {:status :unsat}
         {:status :absorbed :domains (assoc-in domains [v :dom] nd)}))))
@@ -1844,11 +2064,12 @@
     (zero? m) {:status :unsat}
     :let [idx (:idx c)
           val (:val c)
-          idx-range (dom-from-range base (clojure.core/+ base (dec m)))
+          hi-idx (+' base (dec m))
+          idx-range (dom-from-range base (long (min hi-idx Long/MAX_VALUE)))
           doms1 (if (contains? doms idx)
                   (assoc-in doms [idx :dom] (dom-intersect (:dom (get doms idx)) idx-range))
                   doms)]
-    (and (integer? idx) (not (dom-contains? idx-range (long idx)))) {:status :unsat}
+    (and (integer? idx) (not (dom-contains? idx-range idx))) {:status :unsat}
     (and (contains? doms1 idx) (dom-empty? (:dom (get doms1 idx)))) {:status :unsat}
     ;; If coll is all integer constants, tighten both idx and val domains!
     (not (and (every? integer? (:coll c)) (contains? doms1 idx))) {:status :ok :domains doms1}
@@ -1860,13 +2081,13 @@
                            (contains? doms1 val) (dom-contains? (:dom (get doms1 val)) v)
                            :else true))
           valid-idxs (filterv (fn [^long i]
-                                (val-allowed? (long (clojure.core/nth (:coll c) (clojure.core/- i base)))))
+                                (val-allowed? (long (clojure.core/nth (:coll c) (int (-' i base))))))
                               (dom-values idx-dom))]
     (empty? valid-idxs) {:status :unsat}
     :let [doms2 (assoc-in doms1 [idx :dom] (dom-from-coll valid-idxs))
           doms3 (if (contains? doms2 val)
                   (let [vals-from-coll (map (fn [^long i]
-                                              (long (clojure.core/nth (:coll c) (clojure.core/- i base))))
+                                              (long (clojure.core/nth (:coll c) (int (-' i base)))))
                                             valid-idxs)]
                     (assoc-in doms2 [val :dom]
                               (dom-intersect (:dom (get doms2 val))
@@ -1954,6 +2175,7 @@
       (if-let [cached (cse-get ck)]
         [cached dm []]
         (let [[lo hi] (linear-bounds lin dm)
+              [lo hi] (check-long-bounds lo hi "FD auxiliary expression")
               [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm)]
           [(cse-put! ck av) dm2 [(->FDRel := av e)]])))))
 
@@ -2006,7 +2228,7 @@
                 [av dm3] (fresh-aux-fd prod-dom dm2)]
             [(cse-put! ck av) dm3 (conj (into cs1 cs2) (->FDMulConstr av va vb))]))))))
 
-(defn- nonzero-divisor-cands [^long y-lo ^long y-hi]
+(defn- nonzero-divisor-cands [y-lo y-hi]
   (cond
     (clojure.core/> y-lo 0) [y-lo y-hi]
     (clojure.core/< y-hi 0) [y-lo y-hi]
@@ -2015,11 +2237,55 @@
     (zero? y-hi) [y-lo -1]
     :else [y-lo -1 1 y-hi]))
 
+(defn- divisor-domain-info
+  "Analyze divisor linear expression `y-lin` given `dm`, using exact discrete values when
+   `y-lin` is an affine function of a single variable with a `:set` or small (<= 16) domain.
+   Returns {:y-lo :y-hi :y-cands :may-be-zero? :straddles-zero? :discrete-nonzeros}."
+  [y-lin dm]
+  (let [vc (:var-coeffs y-lin)
+        bt (:bool-terms y-lin)
+        off (:offset y-lin)
+        single-dom (when (and (clojure.core/= (clojure.core/count vc) 1) (empty? bt))
+                     (let [[[v c]] (seq vc)
+                           d (:dom (get dm v))]
+                       (when (or (clojure.core/= (:kind d) :set)
+                                 (clojure.core/<= (dom-size d) 16))
+                         [c d])))]
+    (if single-dom
+      (let [[c d] single-dom
+            actual-vals (mapv #(+' (*' c %) off) (dom-values d))
+            may-be-zero? (boolean (some zero? actual-vals))
+            nonzeros (filterv #(not (zero? %)) actual-vals)
+            negs (sort (filter neg? nonzeros))
+            poss (sort (filter pos? nonzeros))
+            y-cands (vec (distinct (keep identity [(first negs) (last negs)
+                                                   (first poss) (last poss)])))
+            y-lo (apply min actual-vals)
+            y-hi (apply max actual-vals)]
+        {:y-lo y-lo
+         :y-hi y-hi
+         :y-cands y-cands
+         :may-be-zero? may-be-zero?
+         :straddles-zero? (boolean (and (seq negs) (seq poss)))
+         :discrete-nonzeros (when (clojure.core/<= (clojure.core/count nonzeros) 16)
+                              (vec (sort nonzeros)))})
+      (let [[y-lo y-hi] (linear-bounds y-lin dm)
+            y-cands (nonzero-divisor-cands y-lo y-hi)
+            may-be-zero? (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))]
+        {:y-lo y-lo
+         :y-hi y-hi
+         :y-cands y-cands
+         :may-be-zero? may-be-zero?
+         :straddles-zero? (and (clojure.core/< y-lo 0) (clojure.core/< 0 y-hi))
+         :discrete-nonzeros nil}))))
+
 (defn- hoist-quot-rem
   "Hoist truncating (quot x' y') or (rem x' y') into auxiliary FD vars + defining constraints.
-   Matches clojure.core/quot and clojure.core/rem across all sign quadrants; forbids y' = 0.
-   Shares the same (q, r) decomposition via CSE when both quot and rem of (x', y') are used."
-  [x' y' want-rem? dm fresh-aux-fd]
+   Matches clojure.core/quot and clojure.core/rem across all sign quadrants; forbids y' = 0
+   via returned definedness conditions (guarded when inside a Boolean formula).
+   Shares the same (q, r) decomposition via CSE when both quot and rem of (x', y') are used.
+   Returns [result-expr dm' extra-cs defs]."
+  [x' y' want-rem? dm fresh-aux-fd guarded?]
   (let [x-lin (flatten-linear-expr x' dm)
         y-lin (flatten-linear-expr y' dm)
         xc (const-linear-val x-lin)
@@ -2027,24 +2293,35 @@
         ck [(if want-rem? :rem :quot) x-lin y-lin]]
     (cond
       (and yc (zero? yc))
-      [0 dm [(->FDRel :!= 0 0)]]
+      [0 dm [] [false]]
+
+      (and want-rem? yc (or (clojure.core/= yc 1) (clojure.core/= yc -1)))
+      [0 dm [] []]
+
+      (and (not want-rem?) (clojure.core/= yc 1))
+      [x' dm [] []]
+
+      (and (not want-rem?) (clojure.core/= yc -1))
+      [(->FDNeg x') dm [] []]
 
       (and xc yc)
-      [(if want-rem? (clojure.core/rem xc yc) (clojure.core/quot xc yc)) dm []]
+      [(if want-rem? (clojure.core/rem xc yc) (exact-quot xc yc)) dm [] []]
 
       (some? (cse-get ck))
-      [(cse-get ck) dm []]
+      (let [[cached defs] (cse-get ck)]
+        [cached dm [] defs])
 
       :else
       (let [[x-lo x-hi] (linear-bounds x-lin dm)
-            [y-lo y-hi] (linear-bounds y-lin dm)
-            y-cands (nonzero-divisor-cands y-lo y-hi)]
+            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero? discrete-nonzeros]}
+            (divisor-domain-info y-lin dm)]
         (if (empty? y-cands)
-          [0 dm [(->FDRel :!= 0 0)]]
-          (let [q-vals (for [xv [x-lo x-hi] yv y-cands] (clojure.core/quot xv yv))
-                [q-lo q-hi] (check-long-bounds (apply min q-vals) (apply max q-vals) "fd/quot")
-                max-abs-y (max (if (neg? y-lo) (-' y-lo) y-lo)
-                               (if (neg? y-hi) (-' y-hi) y-hi))
+          [0 dm [] [false]]
+          (let [defs (if may-be-zero? [(->FDRel :!= y' 0)] [])
+                q-vals (for [xv [x-lo x-hi] yv y-cands] (exact-quot xv yv))
+                [q-lo q-hi] (check-long-bounds (apply min q-vals) (apply max q-vals)
+                                               (if want-rem? "fd/rem" "fd/quot"))
+                max-abs-y (apply max (map #(if (neg? %) (-' %) %) y-cands))
                 r-max-mag (dec' max-abs-y)
                 [r-lo r-hi] (cond
                               (clojure.core/>= x-lo 0) [0 (min x-hi r-max-mag)]
@@ -2053,18 +2330,35 @@
                 [r-lo r-hi] (check-long-bounds r-lo r-hi "fd/rem")
                 [q dm1] (fresh-aux-fd (dom-from-range q-lo q-hi) dm)
                 [r dm2] (fresh-aux-fd (dom-from-range r-lo r-hi) dm1)
-                _ (do (cse-put! [:quot x-lin y-lin] q)
-                      (cse-put! [:rem x-lin y-lin] r))
-                ;; Equation: q * y' + r = x' (linear if y' constant!)
-                [prod dm3 cs-mul] (if yc
-                                    [(->FDMul [yc q]) dm2 []]
-                                    (hoist-mul q y' dm2 fresh-aux-fd))
-                cs (cond-> (conj cs-mul (->FDRel := (+ prod r) x'))
-                     ;; Forbid y = 0
-                     (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))
-                     (conj (->FDRel :!= y' 0))
+                _ (do (cse-put! [:quot x-lin y-lin] [q defs])
+                      (cse-put! [:rem x-lin y-lin] [r defs]))
+                ;; Equation: q * y' + r = x' (linear if y' constant or small discrete set!)
+                [dm3 base-cs]
+                (cond
+                  yc
+                  (let [eq-rel (->FDRel := (+ (->FDMul [yc q]) r) x')]
+                    [dm2 [eq-rel]])
+
+                  discrete-nonzeros
+                  [dm2 (mapv (fn [yv]
+                               (sat/IMP (->FDRel := y' yv)
+                                        (->FDRel := (+ (->FDMul [yv q]) r) x')))
+                             discrete-nonzeros)]
+
+                  :else
+                  (let [[prod dm3 cs-mul] (hoist-mul q y' dm2 fresh-aux-fd)
+                        eq-rel (->FDRel := (+ prod r) x')
+                        eq-cs (if (and guarded? may-be-zero?)
+                                (sat/IMP (->FDRel :!= y' 0) eq-rel)
+                                eq-rel)]
+                    [dm3 (conj cs-mul eq-cs)]))
+                mixed-sign? (or may-be-zero? straddles-zero?)
+                cs (cond-> base-cs
                      ;; Remainder sign matches x when x straddles 0
-                     (and (clojure.core/< x-lo 0) (clojure.core/< 0 x-hi))
+                     (and (clojure.core/< x-lo 0) (clojure.core/< 0 x-hi) guarded? may-be-zero?)
+                     (-> (conj (sat/IMP (sat/AND (->FDRel :!= y' 0) (->FDRel :>= x' 0)) (->FDRel :>= r 0)))
+                         (conj (sat/IMP (sat/AND (->FDRel :!= y' 0) (->FDRel :<= x' 0)) (->FDRel :<= r 0))))
+                     (and (clojure.core/< x-lo 0) (clojure.core/< 0 x-hi) (not (and guarded? may-be-zero?)))
                      (-> (conj (sat/IMP (->FDRel :>= x' 0) (->FDRel :>= r 0)))
                          (conj (sat/IMP (->FDRel :<= x' 0) (->FDRel :<= r 0))))
                      ;; Magnitude |r| < |y|
@@ -2076,19 +2370,21 @@
                      (cond->
                        (clojure.core/> x-hi 0) (conj (->FDRel :< r (->FDNeg y')))
                        (clojure.core/< x-lo 0) (conj (->FDRel :> r y')))
-                     (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))
+                     mixed-sign?
                      (-> (conj (sat/IMP (->FDRel :> y' 0)
                                         (sat/AND (->FDRel :< r y')
                                                  (->FDRel :> r (->FDNeg y')))))
                          (conj (sat/IMP (->FDRel :< y' 0)
                                         (sat/AND (->FDRel :< r (->FDNeg y'))
                                                  (->FDRel :> r y'))))))]
-            [(if want-rem? r q) dm3 cs]))))))
+            [(if want-rem? r q) dm3 cs defs]))))))
 
 (defn- hoist-mod
   "Hoist floored (mod x' y') into auxiliary FD vars + defining constraints.
-   Matches clojure.core/mod across all sign quadrants; forbids y' = 0."
-  [x' y' dm fresh-aux-fd]
+   Matches clojure.core/mod across all sign quadrants; forbids y' = 0
+   via returned definedness conditions (guarded when inside a Boolean formula).
+   Returns [result-expr dm' extra-cs defs]."
+  [x' y' dm fresh-aux-fd guarded?]
   (let [x-lin (flatten-linear-expr x' dm)
         y-lin (flatten-linear-expr y' dm)
         xc (const-linear-val x-lin)
@@ -2096,21 +2392,26 @@
         ck [:mod x-lin y-lin]]
     (cond
       (and yc (zero? yc))
-      [0 dm [(->FDRel :!= 0 0)]]
+      [0 dm [] [false]]
+
+      (and yc (or (clojure.core/= yc 1) (clojure.core/= yc -1)))
+      [0 dm [] []]
 
       (and xc yc)
-      [(clojure.core/mod xc yc) dm []]
+      [(clojure.core/mod xc yc) dm [] []]
 
       (some? (cse-get ck))
-      [(cse-get ck) dm []]
+      (let [[cached defs] (cse-get ck)]
+        [cached dm [] defs])
 
       :else
       (let [[x-lo x-hi] (linear-bounds x-lin dm)
-            [y-lo y-hi] (linear-bounds y-lin dm)
-            y-cands (nonzero-divisor-cands y-lo y-hi)]
+            {:keys [y-lo y-hi y-cands may-be-zero? straddles-zero? discrete-nonzeros]}
+            (divisor-domain-info y-lin dm)]
         (if (empty? y-cands)
-          [0 dm [(->FDRel :!= 0 0)]]
-          (let [q-vals (for [xv [x-lo x-hi] yv y-cands] (floor-div-any xv yv))
+          [0 dm [] [false]]
+          (let [defs (if may-be-zero? [(->FDRel :!= y' 0)] [])
+                q-vals (for [xv [x-lo x-hi] yv y-cands] (floor-div-any xv yv))
                 [q-lo q-hi] (check-long-bounds (apply min q-vals) (apply max q-vals) "fd/mod")
                 [m-lo m-hi] (cond
                               (clojure.core/> y-lo 0) [0 (dec' y-hi)]
@@ -2119,36 +2420,53 @@
                 [m-lo m-hi] (check-long-bounds m-lo m-hi "fd/mod")
                 [q dm1] (fresh-aux-fd (dom-from-range q-lo q-hi) dm)
                 [m dm2] (fresh-aux-fd (dom-from-range m-lo m-hi) dm1)
-                _ (cse-put! ck m)
-                [prod dm3 cs-mul] (if yc
-                                    [(->FDMul [yc q]) dm2 []]
-                                    (hoist-mul q y' dm2 fresh-aux-fd))
-                cs (cond-> (conj cs-mul (->FDRel := (+ prod m) x'))
-                     (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))
-                     (conj (->FDRel :!= y' 0))
+                _ (cse-put! ck [m defs])
+                [dm3 base-cs]
+                (cond
+                  yc
+                  (let [eq-rel (->FDRel := (+ (->FDMul [yc q]) m) x')]
+                    [dm2 [eq-rel]])
+
+                  discrete-nonzeros
+                  [dm2 (mapv (fn [yv]
+                               (sat/IMP (->FDRel := y' yv)
+                                        (->FDRel := (+ (->FDMul [yv q]) m) x')))
+                             discrete-nonzeros)]
+
+                  :else
+                  (let [[prod dm3 cs-mul] (hoist-mul q y' dm2 fresh-aux-fd)
+                        eq-rel (->FDRel := (+ prod m) x')
+                        eq-cs (if (and guarded? may-be-zero?)
+                                (sat/IMP (->FDRel :!= y' 0) eq-rel)
+                                eq-rel)]
+                    [dm3 (conj cs-mul eq-cs)]))
+                mixed-sign? (or may-be-zero? straddles-zero?)
+                cs (cond-> base-cs
                      (clojure.core/> y-lo 0)
                      (conj (->FDRel :< m y'))
                      (clojure.core/< y-hi 0)
                      (conj (->FDRel :> m y'))
-                     (and (clojure.core/<= y-lo 0) (clojure.core/<= 0 y-hi))
+                     mixed-sign?
                      (-> (conj (sat/IMP (->FDRel :> y' 0)
                                         (sat/AND (->FDRel :>= m 0) (->FDRel :< m y'))))
                          (conj (sat/IMP (->FDRel :< y' 0)
                                         (sat/AND (->FDRel :<= m 0) (->FDRel :> m y'))))))]
-            [m dm3 cs]))))))
+            [m dm3 cs defs]))))))
 
 (defn- hoist-pow-const
-  "Hoist b' ^ k for constant integer k into aux FD vars + constraints."
+  "Hoist b' ^ k for constant integer k into aux FD vars + constraints.
+   Returns [result-expr dm' extra-cs defs]."
   [b' k dm fresh-aux-fd]
   (let [k (long k)
         b-lin (flatten-linear-expr b' dm)
         bc (const-linear-val b-lin)]
     (cond
-      (neg? k) [0 dm [(->FDRel :>= k 0)]]
-      (zero? k) [1 dm []]
-      (clojure.core/= k 1) [b' dm []]
-      bc [(exact-pow bc k) dm []]
-      (clojure.core/= k 2) (hoist-mul b' b' dm fresh-aux-fd)
+      (neg? k) [0 dm [] [false]]
+      (zero? k) [1 dm [] []]
+      (clojure.core/= k 1) [b' dm [] []]
+      bc [(exact-pow bc k) dm [] []]
+      (clojure.core/= k 2) (let [[res dm1 cs1] (hoist-mul b' b' dm fresh-aux-fd)]
+                             [res dm1 cs1 []])
       :else
       (let [[vb dm1 cs1] (ensure-fd-var b' dm fresh-aux-fd)
             db (:dom (get dm1 vb))]
@@ -2158,47 +2476,50 @@
                 pvals (mapv second pairs)
                 _ (check-long-bounds (apply min pvals) (apply max pvals) "fd/pow")
                 [av dm2] (fresh-aux-fd (dom-from-coll pvals) dm1)]
-            [av dm2 (conj cs1 (->FDTable [vb av] pairs true))])
+            [av dm2 (conj cs1 (->FDTable [vb av] pairs true)) []])
           ;; Larger domain: binary exponentiation via hoist-mul
           (let [half (clojure.core/quot k 2)
-                [h dm2 cs2] (hoist-pow-const vb half dm1 fresh-aux-fd)
+                [h dm2 cs2 _] (hoist-pow-const vb half dm1 fresh-aux-fd)
                 [sq dm3 cs3] (hoist-mul h h dm2 fresh-aux-fd)]
             (if (even? k)
-              [sq dm3 (into (into cs1 cs2) cs3)]
+              [sq dm3 (into (into cs1 cs2) cs3) []]
               (let [[res dm4 cs4] (hoist-mul sq vb dm3 fresh-aux-fd)]
-                [res dm4 (into (into (into cs1 cs2) cs3) cs4)]))))))))
+                [res dm4 (into (into (into cs1 cs2) cs3) cs4) []]))))))))
 
 (defn- hoist-pow
-  "Hoist (pow b' e') into aux FD vars + constraints; enforces e' >= 0."
-  [b' e' dm fresh-aux-fd]
+  "Hoist (pow b' e') into aux FD vars + constraints; enforces e' >= 0 via definedness conditions.
+   Returns [result-expr dm' extra-cs defs]."
+  [b' e' dm fresh-aux-fd guarded?]
   (let [e-lin (flatten-linear-expr e' dm)
         ec (const-linear-val e-lin)]
     (if ec
       (hoist-pow-const b' ec dm fresh-aux-fd)
       (let [[ve dm1 cs1] (ensure-fd-var e' dm fresh-aux-fd)
             de (:dom (get dm1 ve))
+            may-be-neg? (neg? (dom-min de))
             exp-vals (filterv #(clojure.core/>= (long %) 0) (dom-values de))]
         (if (empty? exp-vals)
-          [0 dm1 (conj cs1 (->FDRel :>= ve 0))]
-          (let [b-lin (flatten-linear-expr b' dm1)
+          [0 dm1 cs1 [false]]
+          (let [defs (if may-be-neg? [(->FDRel :>= ve 0)] [])
+                allow-table? (not (and guarded? may-be-neg?))
+                b-lin (flatten-linear-expr b' dm1)
                 bc (const-linear-val b-lin)]
             (cond
               ;; Constant base, variable exponent
-              (and bc (clojure.core/<= (clojure.core/count exp-vals) 64))
+              (and allow-table? bc (clojure.core/<= (clojure.core/count exp-vals) 64))
               (let [pairs (mapv (fn [k] [k (exact-pow bc k)]) exp-vals)
                     pvals (mapv second pairs)
                     _ (check-long-bounds (apply min pvals) (apply max pvals) "fd/pow")
                     [av dm2] (fresh-aux-fd (dom-from-coll pvals) dm1)]
-                [av dm2 (-> cs1
-                            (conj (->FDRel :>= ve 0))
-                            (conj (->FDTable [ve av] pairs true)))])
+                [av dm2 (conj cs1 (->FDTable [ve av] pairs true)) defs])
 
               :else
               (let [[vb dm2 cs2] (ensure-fd-var b' dm1 fresh-aux-fd)
                     db (:dom (get dm2 vb))
                     b-sz (dom-size db)
                     e-sz (clojure.core/count exp-vals)]
-                (if (and (clojure.core/<= b-sz 64)
+                (if (and allow-table?
+                         (clojure.core/<= b-sz 64)
                          (clojure.core/<= e-sz 64)
                          (clojure.core/<= (clojure.core/* b-sz e-sz) 256))
                   ;; Small 2D table: exact sparse GAC across (base, exp, result)
@@ -2208,10 +2529,8 @@
                         pvals (mapv #(clojure.core/nth % 2) tuples)
                         _ (check-long-bounds (apply min pvals) (apply max pvals) "fd/pow")
                         [av dm3] (fresh-aux-fd (dom-from-coll pvals) dm2)]
-                    [av dm3 (-> (into cs1 cs2)
-                                (conj (->FDRel :>= ve 0))
-                                (conj (->FDTable [vb ve av] tuples true)))])
-                  ;; General case: dispatch per valid exponent k
+                    [av dm3 (conj (into cs1 cs2) (->FDTable [vb ve av] tuples true)) defs])
+                  ;; General case: dispatch per valid exponent k (naturally guarded on ve = k!)
                   (let [b-lo (dom-min db) b-hi (dom-max db)
                         [all-lo all-hi]
                         (reduce (fn [[alo ahi] k]
@@ -2234,339 +2553,401 @@
                         [av dm3] (fresh-aux-fd (dom-from-range t-lo t-hi) dm2)
                         [dm4 cs-cases]
                         (reduce (fn [[acc-dm acc-cs] k]
-                                  (let [[pk dm' pcs] (hoist-pow-const vb k acc-dm fresh-aux-fd)]
+                                  (let [[pk dm' pcs _] (hoist-pow-const vb k acc-dm fresh-aux-fd)]
                                     [dm' (conj (into acc-cs pcs)
                                                (sat/IMP (->FDRel := ve k)
                                                         (->FDRel := av pk)))]))
-                                [dm3 (conj (into cs1 cs2) (->FDRel :>= ve 0))]
+                                [dm3 (into cs1 cs2)]
                                 exp-vals)]
-                    [av dm4 cs-cases]))))))))))
+                    [av dm4 cs-cases defs]))))))))))
 
 (defn- desugar-expr-node
-  "Recursively hoist FDMin, FDMax, FDAbs, nonlinear FDMul, FDQuot, FDRem, FDMod, and FDPow
-   expressions into auxiliary FD variables with tight domains and auxiliary defining constraints.
-   Returns [rewritten-node updated-domains extra-constraints]."
-  [node doms fresh-aux-fd]
-  (let [desugar-seq (fn [xs dm]
-                      (reduce (fn [[acc-xs acc-dm acc-cs] x]
-                                (let [[x' dm' cs'] (desugar-expr-node x acc-dm fresh-aux-fd)]
-                                  [(conj acc-xs x') dm' (into acc-cs cs')]))
-                              [[] dm []]
-                              xs))]
-    (cond
-      (or (nil? node) (boolean? node) (integer? node) (domain-decl? node)
-          (instance? DirectLit node) (instance? OrderLit node) (instance? BitLit node)
-          (pb/aux-var? node) (instance? AuxFDVar node))
-      [node doms []]
+  "Recursively hoist FDMin, FDMax, FDAbs, nonlinear FDMul, FDQuot, FDRem, FDMod, FDPow,
+   FDNth, and FDArgMax/FDArgMin expressions into auxiliary FD variables with tight domains
+   and auxiliary defining constraints.
+   Under `guarded?` (inside Boolean connectives/reification), partial-operation definedness
+   conditions (nonzero divisor, non-negative exponent, in-bounds index) are attached to the
+   enclosing atomic FD relation (relational semantics) rather than hoisted globally.
+   Under `arith?` (arithmetic expression positions such as relation operands, arithmetic
+   operators, and optimization objectives), any Boolean formula is implicitly wrapped in
+   `FDBoolToInt` before desugaring so implicit and explicit 0/1 conversions obey the exact
+   same guarded definedness semantics.
+   Returns [rewritten-node updated-domains extra-constraints defs]."
+  ([node doms fresh-aux-fd] (desugar-expr-node node doms fresh-aux-fd false false))
+  ([node doms fresh-aux-fd guarded?] (desugar-expr-node node doms fresh-aux-fd guarded? false))
+  ([node doms fresh-aux-fd guarded? arith?]
+   (if (and arith? (boolean-formula-like? node) (not (boolean? node)))
+     (desugar-expr-node (->FDBoolToInt node) doms fresh-aux-fd guarded? false)
+     (let [desugar-arith (fn [x dm g?]
+                           (desugar-expr-node x dm fresh-aux-fd g? true))
+           desugar-form  (fn [x dm g?]
+                           (desugar-expr-node x dm fresh-aux-fd g? false))
+           desugar-arith-seq (fn [xs dm g?]
+                               (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
+                                         (let [[x' dm' cs' ds'] (desugar-arith x acc-dm g?)]
+                                           [(conj acc-xs x') dm' (into acc-cs cs') (into acc-defs ds')]))
+                                       [[] dm [] []]
+                                       xs))
+           desugar-form-seq  (fn [xs dm g?]
+                               (reduce (fn [[acc-xs acc-dm acc-cs acc-defs] x]
+                                         (let [[x' dm' cs' ds'] (desugar-form x acc-dm g?)]
+                                           [(conj acc-xs x') dm' (into acc-cs cs') (into acc-defs ds')]))
+                                       [[] dm [] []]
+                                       xs))
+           attach-defs (fn [rel-node dm cs defs]
+                         (cond
+                           (empty? defs) [rel-node dm cs []]
+                           guarded? [(apply sat/AND (conj defs rel-node)) dm cs []]
+                           :else [rel-node dm (into cs defs) []]))]
+       (cond
+         (or (nil? node) (boolean? node) (integer? node) (domain-decl? node)
+             (instance? DirectLit node) (instance? OrderLit node) (instance? BitLit node)
+             (pb/aux-var? node) (instance? AuxFDVar node))
+         [node doms [] []]
 
-      ;; Non-linear expression nodes to hoist (with Stage 1 CSE memoization)
-      (instance? FDMin node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        (if (clojure.core/= (clojure.core/count es') 1)
-          [(first es') dm1 cs1]
-          (let [ck [:min (set (map #(flatten-linear-expr % dm1) es'))]]
-            (if-let [cached (cse-get ck)]
-              [cached dm1 cs1]
-              (let [bounds (mapv #(linear-bounds (flatten-linear-expr % dm1) dm1) es')
-                    lo (apply min (map first bounds))
-                    hi (apply min (map second bounds))
-                    [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm1)]
-                [(cse-put! ck av) dm2 (conj cs1 (->FDMinConstr av es'))])))))
+         ;; Non-linear expression nodes to hoist (with Stage 1 CSE memoization)
+         (instance? FDMin node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+           (if (clojure.core/= (clojure.core/count es') 1)
+             [(first es') dm1 cs1 ds1]
+             (let [ck [:min (set (map #(flatten-linear-expr % dm1) es'))]]
+               (if-let [cached (cse-get ck)]
+                 [cached dm1 cs1 ds1]
+                 (let [bounds (mapv #(linear-bounds (flatten-linear-expr % dm1) dm1) es')
+                       [lo hi] (check-long-bounds (apply min (map first bounds))
+                                                  (apply min (map second bounds))
+                                                  "fd/min-of")
+                       [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm1)]
+                   [(cse-put! ck av) dm2 (conj cs1 (->FDMinConstr av es')) ds1])))))
 
-      (instance? FDMax node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        (if (clojure.core/= (clojure.core/count es') 1)
-          [(first es') dm1 cs1]
-          (let [ck [:max (set (map #(flatten-linear-expr % dm1) es'))]]
-            (if-let [cached (cse-get ck)]
-              [cached dm1 cs1]
-              (let [bounds (mapv #(linear-bounds (flatten-linear-expr % dm1) dm1) es')
-                    lo (apply max (map first bounds))
-                    hi (apply max (map second bounds))
-                    [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm1)]
-                [(cse-put! ck av) dm2 (conj cs1 (->FDMaxConstr av es'))])))))
+         (instance? FDMax node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+           (if (clojure.core/= (clojure.core/count es') 1)
+             [(first es') dm1 cs1 ds1]
+             (let [ck [:max (set (map #(flatten-linear-expr % dm1) es'))]]
+               (if-let [cached (cse-get ck)]
+                 [cached dm1 cs1 ds1]
+                 (let [bounds (mapv #(linear-bounds (flatten-linear-expr % dm1) dm1) es')
+                       [lo hi] (check-long-bounds (apply max (map first bounds))
+                                                  (apply max (map second bounds))
+                                                  "fd/max-of")
+                       [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm1)]
+                   [(cse-put! ck av) dm2 (conj cs1 (->FDMaxConstr av es')) ds1])))))
 
-      (instance? FDAbs node)
-      (let [[e' dm1 cs1] (desugar-expr-node (:expr node) doms fresh-aux-fd)
-            lin (flatten-linear-expr e' dm1)
-            [lo hi] (linear-bounds lin dm1)]
-        (cond
-          (clojure.core/>= lo 0) [e' dm1 cs1]
-          (clojure.core/<= hi 0) [(->FDNeg e') dm1 cs1]
-          :else
-          (let [ck [:abs lin]]
-            (if-let [cached (cse-get ck)]
-              [cached dm1 cs1]
-              (let [hi-abs (max (clojure.core/- lo) hi)
-                    abs-hint (when (and (contains? dm1 e')
-                                        (clojure.core/= (:encoding-hint (get dm1 e')) :binary))
-                               :binary)
-                    [av dm2] (fresh-aux-fd (dom-from-range 0 hi-abs) dm1 abs-hint)]
-                [(cse-put! ck av) dm2 (conj cs1 (->FDAbsConstr av e'))])))))
+         (instance? FDAbs node)
+         (let [[e' dm1 cs1 ds1] (desugar-arith (:expr node) doms guarded?)
+               lin (flatten-linear-expr e' dm1)
+               [lo hi] (linear-bounds lin dm1)]
+           (cond
+             (clojure.core/>= lo 0) [e' dm1 cs1 ds1]
+             (clojure.core/<= hi 0) [(->FDNeg e') dm1 cs1 ds1]
+             :else
+             (let [ck [:abs lin]]
+               (if-let [cached (cse-get ck)]
+                 [cached dm1 cs1 ds1]
+                 (let [[_ hi-abs] (check-long-bounds 0 (max (-' lo) hi) "fd/abs")
+                       abs-hint (when (and (contains? dm1 e')
+                                           (clojure.core/= (:encoding-hint (get dm1 e')) :binary))
+                                  :binary)
+                       [av dm2] (fresh-aux-fd (dom-from-range 0 hi-abs) dm1 abs-hint)]
+                   [(cse-put! ck av) dm2 (conj cs1 (->FDAbsConstr av e')) ds1])))))
 
-      (instance? FDMul node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)
-            [c-prod non-consts]
-            (reduce (fn [[cp ncs] e]
-                      (if-let [cv (const-linear-val (flatten-linear-expr e dm1))]
-                        [(*' cp cv) ncs]
-                        [cp (conj ncs e)]))
-                    [1 []]
-                    es')]
-        (cond
-          (zero? c-prod) [0 dm1 cs1]
-          (empty? non-consts) [c-prod dm1 cs1]
-          (clojure.core/= (clojure.core/count non-consts) 1)
-          [(if (clojure.core/= c-prod 1) (first non-consts) (->FDMul [c-prod (first non-consts)]))
-           dm1 cs1]
-          :else
-          (let [[acc-e dm2 cs2]
-                (reduce (fn [[cur dm cs] nxt]
-                          (let [[res dm' mcs] (hoist-mul cur nxt dm fresh-aux-fd)]
-                            [res dm' (into cs mcs)]))
-                        [(first non-consts) dm1 cs1]
-                        (rest non-consts))]
-            [(if (clojure.core/= c-prod 1) acc-e (->FDMul [c-prod acc-e]))
-             dm2 cs2])))
+         (instance? FDMul node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
+               [c-prod non-consts]
+               (reduce (fn [[cp ncs] e]
+                         (if-let [cv (const-linear-val (flatten-linear-expr e dm1))]
+                           [(*' cp cv) ncs]
+                           [cp (conj ncs e)]))
+                       [1 []]
+                       es')]
+           (cond
+             (zero? c-prod) [0 dm1 cs1 ds1]
+             (empty? non-consts) [c-prod dm1 cs1 ds1]
+             (clojure.core/= (clojure.core/count non-consts) 1)
+             [(if (clojure.core/= c-prod 1) (first non-consts) (->FDMul [c-prod (first non-consts)]))
+              dm1 cs1 ds1]
+             :else
+             (let [[acc-e dm2 cs2]
+                   (reduce (fn [[cur dm cs] nxt]
+                             (let [[res dm' mcs] (hoist-mul cur nxt dm fresh-aux-fd)]
+                               [res dm' (into cs mcs)]))
+                           [(first non-consts) dm1 cs1]
+                           (rest non-consts))]
+               [(if (clojure.core/= c-prod 1) acc-e (->FDMul [c-prod acc-e]))
+                dm2 cs2 ds1])))
 
-      (instance? FDQuot node)
-      (let [[l' dm1 cs1] (desugar-expr-node (:lhs node) doms fresh-aux-fd)
-            [r' dm2 cs2] (desugar-expr-node (:rhs node) dm1 fresh-aux-fd)
-            [res dm3 cs3] (hoist-quot-rem l' r' false dm2 fresh-aux-fd)]
-        [res dm3 (into (into cs1 cs2) cs3)])
+         (instance? FDQuot node)
+         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
+               [r' dm2 cs2 ds2] (desugar-arith (:rhs node) dm1 guarded?)
+               [res dm3 cs3 ds3] (hoist-quot-rem l' r' false dm2 fresh-aux-fd guarded?)]
+           [res dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)])
 
-      (instance? FDRem node)
-      (let [[l' dm1 cs1] (desugar-expr-node (:lhs node) doms fresh-aux-fd)
-            [r' dm2 cs2] (desugar-expr-node (:rhs node) dm1 fresh-aux-fd)
-            [res dm3 cs3] (hoist-quot-rem l' r' true dm2 fresh-aux-fd)]
-        [res dm3 (into (into cs1 cs2) cs3)])
+         (instance? FDRem node)
+         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
+               [r' dm2 cs2 ds2] (desugar-arith (:rhs node) dm1 guarded?)
+               [res dm3 cs3 ds3] (hoist-quot-rem l' r' true dm2 fresh-aux-fd guarded?)]
+           [res dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)])
 
-      (instance? FDMod node)
-      (let [[l' dm1 cs1] (desugar-expr-node (:lhs node) doms fresh-aux-fd)
-            [r' dm2 cs2] (desugar-expr-node (:rhs node) dm1 fresh-aux-fd)
-            [res dm3 cs3] (hoist-mod l' r' dm2 fresh-aux-fd)]
-        [res dm3 (into (into cs1 cs2) cs3)])
+         (instance? FDMod node)
+         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
+               [r' dm2 cs2 ds2] (desugar-arith (:rhs node) dm1 guarded?)
+               [res dm3 cs3 ds3] (hoist-mod l' r' dm2 fresh-aux-fd guarded?)]
+           [res dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)])
 
-      (instance? FDPow node)
-      (let [[b' dm1 cs1] (desugar-expr-node (:base node) doms fresh-aux-fd)
-            [e' dm2 cs2] (desugar-expr-node (:exp node) dm1 fresh-aux-fd)
-            ck [:pow (flatten-linear-expr b' dm2) (flatten-linear-expr e' dm2)]]
-        (if-let [cached (cse-get ck)]
-          [cached dm2 (into cs1 cs2)]
-          (let [[res dm3 cs3] (hoist-pow b' e' dm2 fresh-aux-fd)]
-            [(cse-put! ck res) dm3 (into (into cs1 cs2) cs3)])))
+         (instance? FDPow node)
+         (let [[b' dm1 cs1 ds1] (desugar-arith (:base node) doms guarded?)
+               [e' dm2 cs2 ds2] (desugar-arith (:exp node) dm1 guarded?)
+               ck [:pow (flatten-linear-expr b' dm2) (flatten-linear-expr e' dm2)]]
+           (if-let [cached (cse-get ck)]
+             (let [[res pds] cached]
+               [res dm2 (into cs1 cs2) (into (into ds1 ds2) pds)])
+             (let [[res dm3 cs3 ds3] (hoist-pow b' e' dm2 fresh-aux-fd guarded?)]
+               (cse-put! ck [res ds3])
+               [res dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)])))
 
-      (instance? FDNth node)
-      (let [[coll' dm1 cs1] (desugar-seq (:coll node) doms)
-            [idx' dm2 cs2] (desugar-expr-node (:idx node) dm1 fresh-aux-fd)
-            base (long (:base node))
-            m (clojure.core/count coll')]
-        (if (zero? m)
-          [0 dm2 (conj (into cs1 cs2) (->FDRel :!= 0 0))]
-          (let [ck [:nth (mapv #(flatten-linear-expr % dm2) coll')
-                    (flatten-linear-expr idx' dm2)
-                    base]]
-            (if-let [cached (cse-get ck)]
-              [cached dm2 (into cs1 cs2)]
-              (let [val-dom (if (every? integer? coll')
-                              (dom-from-coll coll')
-                              (let [bs (mapv #(linear-bounds (flatten-linear-expr % dm2) dm2) coll')]
-                                (dom-from-range (apply min (map first bs))
-                                                (apply max (map second bs)))))
-                    [av dm3] (fresh-aux-fd val-dom dm2)]
-                [(cse-put! ck av) dm3 (conj (into cs1 cs2) (->FDElement idx' coll' av base))])))))
+         (instance? FDNth node)
+         (let [[coll' dm1 cs1 ds1] (desugar-arith-seq (:coll node) doms guarded?)
+               [idx' dm2 cs2 ds2] (desugar-arith (:idx node) dm1 guarded?)
+               base (long (:base node))
+               m (clojure.core/count coll')
+               pre-cs (into cs1 cs2)
+               pre-ds (into ds1 ds2)]
+           (if (zero? m)
+             [0 dm2 pre-cs (conj pre-ds false)]
+             (let [idx-lin (flatten-linear-expr idx' dm2)
+                   [idx-lo idx-hi] (linear-bounds idx-lin dm2)
+                   hi-idx (+' base (dec m))
+                   in-bounds? (and (clojure.core/>= idx-lo base) (clojure.core/<= idx-hi hi-idx))
+                   nth-defs (if in-bounds?
+                              []
+                              [(->FDRel :>= idx' base) (->FDRel :<= idx' hi-idx)])
+                   ck [:nth (mapv #(flatten-linear-expr % dm2) coll') idx-lin base]]
+               (if-let [cached (cse-get ck)]
+                 (let [[av cdefs] cached]
+                   [av dm2 pre-cs (into pre-ds cdefs)])
+                 (let [val-dom (if (every? integer? coll')
+                                 (dom-from-coll coll')
+                                 (let [bs (mapv #(linear-bounds (flatten-linear-expr % dm2) dm2) coll')
+                                       [vlo vhi] (check-long-bounds (apply min (map first bs))
+                                                                    (apply max (map second bs))
+                                                                    "fd/nth")]
+                                   (dom-from-range vlo vhi)))
+                       [av dm3] (fresh-aux-fd val-dom dm2)]
+                   (cse-put! ck [av nth-defs])
+                   (if (and guarded? (not in-bounds?))
+                     (let [lookup-cs (into pre-cs
+                                           (for [i (range m)
+                                                 :let [iv (+' base i)]
+                                                 :when (and (clojure.core/<= idx-lo iv) (clojure.core/<= iv idx-hi))]
+                                             (sat/IMP (->FDRel := idx' iv)
+                                                      (->FDRel := (clojure.core/nth coll' i) av))))]
+                       [av dm3 lookup-cs (into pre-ds nth-defs)])
+                     [av dm3 (conj pre-cs (->FDElement idx' coll' av base)) pre-ds]))))))
 
-      (or (instance? FDArgMax node) (instance? FDArgMin node))
-      (let [is-max? (instance? FDArgMax node)
-            [es' dm1 cs1] (desugar-seq (:exprs node) doms)
-            base (long (:base node))
-            m (clojure.core/count es')]
-        (if (clojure.core/= m 1)
-          [base dm1 cs1]
-          (let [ck [(if is-max? :argmax :argmin)
-                    (mapv #(flatten-linear-expr % dm1) es')
-                    base]]
-            (if-let [cached (cse-get ck)]
-              [cached dm1 cs1]
-              (let [[ext-v dm2 cs2] (desugar-expr-node (if is-max? (->FDMax es') (->FDMin es'))
-                                                       dm1 fresh-aux-fd)
-                    [idx-v dm3] (fresh-aux-fd (dom-from-range base (clojure.core/+ base (dec m))) dm2)
-                    tie-cs (mapv (fn [j]
-                                   (sat/IMP (->FDRel :> idx-v (clojure.core/+ base j))
-                                            (->FDRel (if is-max? :< :>) (clojure.core/nth es' j) ext-v)))
-                                 (range m))
-                    all-cs (into (conj (into cs1 cs2) (->FDElement idx-v es' ext-v base))
-                                 tie-cs)]
-                [(cse-put! ck idx-v) dm3 all-cs])))))
+         (or (instance? FDArgMax node) (instance? FDArgMin node))
+         (let [is-max? (instance? FDArgMax node)
+               [es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
+               base (long (:base node))
+               m (clojure.core/count es')]
+           (if (clojure.core/= m 1)
+             [base dm1 cs1 ds1]
+             (let [ck [(if is-max? :argmax :argmin)
+                       (mapv #(flatten-linear-expr % dm1) es')
+                       base]]
+               (if-let [cached (cse-get ck)]
+                 [cached dm1 cs1 ds1]
+                 (let [hi-idx (+' base (dec m))
+                       _ (when (clojure.core/> hi-idx Long/MAX_VALUE)
+                           (throw (ex-info (str (if is-max? "fd/argmax" "fd/argmin")
+                                                " index range exceeds 64-bit signed integer range")
+                                           {:base base :length m})))
+                       [ext-v dm2 cs2 ds2] (desugar-arith (if is-max? (->FDMax es') (->FDMin es'))
+                                                          dm1 guarded?)
+                       [idx-v dm3] (fresh-aux-fd (dom-from-range base (long hi-idx)) dm2)
+                       tie-cs (mapv (fn [j]
+                                      (sat/IMP (->FDRel :> idx-v (+' base j))
+                                               (->FDRel (if is-max? :< :>) (clojure.core/nth es' j) ext-v)))
+                                    (range m))
+                       all-cs (into (conj (into cs1 cs2) (->FDElement idx-v es' ext-v base))
+                                    tie-cs)]
+                   [(cse-put! ck idx-v) dm3 all-cs (into ds1 ds2)])))))
 
-      ;; Linear arithmetic expressions
-      (instance? FDAdd node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(->FDAdd es') dm1 cs1])
+         ;; Linear arithmetic expressions
+         (instance? FDAdd node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+           [(->FDAdd es') dm1 cs1 ds1])
 
-      (instance? FDNeg node)
-      (let [[e' dm1 cs1] (desugar-expr-node (:expr node) doms fresh-aux-fd)]
-        [(->FDNeg e') dm1 cs1])
+         (instance? FDNeg node)
+         (let [[e' dm1 cs1 ds1] (desugar-arith (:expr node) doms guarded?)]
+           [(->FDNeg e') dm1 cs1 ds1])
 
-      (instance? FDSub node)
-      (let [[l' dm1 cs1] (desugar-expr-node (:lhs node) doms fresh-aux-fd)
-            [rs' dm2 cs2] (desugar-seq (:rhs-exprs node) dm1)]
-        [(->FDSub l' rs') dm2 (into cs1 cs2)])
+         (instance? FDSub node)
+         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
+               [rs' dm2 cs2 ds2] (desugar-arith-seq (:rhs-exprs node) dm1 guarded?)]
+           [(->FDSub l' rs') dm2 (into cs1 cs2) (into ds1 ds2)])
 
-      (instance? FDScalarProd node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(->FDScalarProd (:coeffs node) es') dm1 cs1])
+         (instance? FDScalarProd node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+           [(->FDScalarProd (:coeffs node) es') dm1 cs1 ds1])
 
-      (instance? FDBoolToInt node)
-      (let [[e' dm1 cs1] (desugar-expr-node (:expr node) doms fresh-aux-fd)]
-        [(->FDBoolToInt e') dm1 cs1])
+         (instance? FDBoolToInt node)
+         (let [[e' dm1 cs1 ds1] (desugar-form (:expr node) doms true)]
+           [(->FDBoolToInt e') dm1 cs1 ds1])
 
-      ;; Boolean connectives & cardinality/PB
-      (sat/not? node)
-      (let [[e' dm1 cs1] (desugar-expr-node (:literal node) doms fresh-aux-fd)]
-        [(sat/NOT e') dm1 cs1])
+         ;; Boolean connectives & cardinality/PB (guarded context!)
+         (sat/not? node)
+         (let [[e' dm1 cs1 ds1] (desugar-form (:literal node) doms true)]
+           [(sat/NOT e') dm1 cs1 ds1])
 
-      (sat/and? node)
-      (let [[ls' dm1 cs1] (desugar-seq (:literals node) doms)]
-        [(apply sat/AND ls') dm1 cs1])
+         (sat/and? node)
+         (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms guarded?)]
+           [(apply sat/AND ls') dm1 cs1 ds1])
 
-      (sat/or? node)
-      (let [[ls' dm1 cs1] (desugar-seq (:literals node) doms)]
-        [(apply sat/OR ls') dm1 cs1])
+         (sat/or? node)
+         (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
+           [(apply sat/OR ls') dm1 cs1 ds1])
 
-      (sat/imp? node)
-      (let [[a' dm1 cs1] (desugar-expr-node (:literal1 node) doms fresh-aux-fd)
-            [b' dm2 cs2] (desugar-expr-node (:literal2 node) dm1 fresh-aux-fd)]
-        [(sat/IMP a' b') dm2 (into cs1 cs2)])
+         (sat/imp? node)
+         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
+               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
+           [(sat/IMP a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
 
-      (sat/iff? node)
-      (let [[a' dm1 cs1] (desugar-expr-node (:literal1 node) doms fresh-aux-fd)
-            [b' dm2 cs2] (desugar-expr-node (:literal2 node) dm1 fresh-aux-fd)]
-        [(sat/IFF a' b') dm2 (into cs1 cs2)])
+         (sat/iff? node)
+         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
+               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
+           [(sat/IFF a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
 
-      (sat/xor? node)
-      (let [[a' dm1 cs1] (desugar-expr-node (:literal1 node) doms fresh-aux-fd)
-            [b' dm2 cs2] (desugar-expr-node (:literal2 node) dm1 fresh-aux-fd)]
-        [(sat/XOR a' b') dm2 (into cs1 cs2)])
+         (sat/xor? node)
+         (let [[a' dm1 cs1 ds1] (desugar-form (:literal1 node) doms true)
+               [b' dm2 cs2 ds2] (desugar-form (:literal2 node) dm1 true)]
+           [(sat/XOR a' b') dm2 (into cs1 cs2) (into ds1 ds2)])
 
-      (pb/pb-constraint? node)
-      (let [[terms' dm1 cs1]
-            (reduce (fn [[ts dm cs] [c e]]
-                      (let [[e' dm' cs'] (desugar-expr-node e dm fresh-aux-fd)]
-                        [(conj ts [c e']) dm' (into cs cs')]))
-                    [[] doms []]
-                    (:terms node))]
-        [(assoc node :terms terms') dm1 cs1])
+         (pb/pb-constraint? node)
+         (let [[terms' dm1 cs1 ds1]
+               (reduce (fn [[ts dm cs ds] [c e]]
+                         (let [[e' dm' cs' ds'] (desugar-form e dm true)]
+                           [(conj ts [c e']) dm' (into cs cs') (into ds ds')]))
+                       [[] doms [] []]
+                       (:terms node))]
+           [(assoc node :terms terms') dm1 cs1 ds1])
 
-      (sat/constraint? node)
-      (let [[ls' dm1 cs1] (desugar-seq (:literals node) doms)]
-        [(assoc node :literals ls') dm1 cs1])
+         (sat/constraint? node)
+         (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
+           [(assoc node :literals ls') dm1 cs1 ds1])
 
-      ;; FD relations & globals
-      (instance? FDRel node)
-      (let [[l' dm1 cs1] (desugar-expr-node (:lhs node) doms fresh-aux-fd)
-            [r' dm2 cs2] (desugar-expr-node (:rhs node) dm1 fresh-aux-fd)]
-        [(->FDRel (:op node) l' r') dm2 (into cs1 cs2)])
+         ;; Reifiable FD relations (relational boundary for definedness conditions!)
+         (instance? FDRel node)
+         (let [[l' dm1 cs1 ds1] (desugar-arith (:lhs node) doms guarded?)
+               [r' dm2 cs2 ds2] (desugar-arith (:rhs node) dm1 guarded?)]
+           (attach-defs (->FDRel (:op node) l' r') dm2 (into cs1 cs2) (into ds1 ds2)))
 
-      (instance? FDMember node)
-      (let [[e' dm1 cs1] (desugar-expr-node (:expr node) doms fresh-aux-fd)]
-        [(assoc node :expr e') dm1 cs1])
+         (instance? FDMember node)
+         (let [[e' dm1 cs1 ds1] (desugar-arith (:expr node) doms guarded?)]
+           (attach-defs (assoc node :expr e') dm1 cs1 ds1))
 
-      (instance? FDAllDifferent node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(assoc node :exprs es') dm1 cs1])
+         (instance? FDCount node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
+               [v' dm2 cs2 ds2] (desugar-arith (:val node) dm1 guarded?)
+               [c' dm3 cs3 ds3] (desugar-arith (:cnt node) dm2 guarded?)]
+           (attach-defs (->FDCount es' v' c') dm3 (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)))
 
-      (instance? FDCount node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)
-            [v' dm2 cs2] (desugar-expr-node (:val node) dm1 fresh-aux-fd)
-            [c' dm3 cs3] (desugar-expr-node (:cnt node) dm2 fresh-aux-fd)]
-        [(->FDCount es' v' c') dm3 (into (into cs1 cs2) cs3)])
+         ;; Non-reifiable FD globals (always top-level unguarded; operands are arithmetic)
+         (instance? FDAllDifferent node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)]
+           [(assoc node :exprs es') dm1 (into cs1 ds1) []])
 
-      (instance? FDGCC node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)
-            [vcs' dm2 cs2]
-            (reduce (fn [[ps dm cs] [v c]]
-                      (let [[v' dm' cs'] (desugar-expr-node v dm fresh-aux-fd)
-                            [c' dm'' cs''] (desugar-expr-node c dm' fresh-aux-fd)]
-                        [(conj ps [v' c']) dm'' (into (into cs cs') cs'')]))
-                    [[] dm1 []]
-                    (:val-counts node))]
-        [(->FDGCC es' vcs' (:closed? node)) dm2 (into cs1 cs2)])
+         (instance? FDGCC node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)
+               [vcs' dm2 cs2 ds2]
+               (reduce (fn [[ps dm cs ds] [v c]]
+                         (let [[v' dm' cs' ds'] (desugar-arith v dm false)
+                               [c' dm'' cs'' ds''] (desugar-arith c dm' false)]
+                           [(conj ps [v' c']) dm'' (into (into cs cs') cs'') (into (into ds ds') ds'')]))
+                       [[] dm1 [] []]
+                       (:val-counts node))]
+           [(->FDGCC es' vcs' (:closed? node)) dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
 
-      (instance? FDElement node)
-      (let [[idx' dm1 cs1] (desugar-expr-node (:idx node) doms fresh-aux-fd)
-            [coll' dm2 cs2] (desugar-seq (:coll node) dm1)
-            [val' dm3 cs3] (desugar-expr-node (:val node) dm2 fresh-aux-fd)]
-        [(->FDElement idx' coll' val' (:base node)) dm3 (into (into cs1 cs2) cs3)])
+         (instance? FDElement node)
+         (let [[idx' dm1 cs1 ds1] (desugar-arith (:idx node) doms false)
+               [coll' dm2 cs2 ds2] (desugar-arith-seq (:coll node) dm1 false)
+               [val' dm3 cs3 ds3] (desugar-arith (:val node) dm2 false)]
+           [(->FDElement idx' coll' val' (:base node)) dm3 (into (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)) []])
 
-      (instance? FDTable node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(assoc node :exprs es') dm1 cs1])
+         (instance? FDTable node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)]
+           [(assoc node :exprs es') dm1 (into cs1 ds1) []])
 
-      (instance? FDLex node)
-      (let [[xs' dm1 cs1] (desugar-seq (:xs node) doms)
-            [ys' dm2 cs2] (desugar-seq (:ys node) dm1)]
-        [(->FDLex xs' ys' (:strict? node)) dm2 (into cs1 cs2)])
+         (instance? FDLex node)
+         (let [[xs' dm1 cs1 ds1] (desugar-arith-seq (:xs node) doms false)
+               [ys' dm2 cs2 ds2] (desugar-arith-seq (:ys node) dm1 false)]
+           [(->FDLex xs' ys' (:strict? node)) dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
 
-      (instance? FDDisjunctive node)
-      (let [[ss' dm1 cs1] (desugar-seq (:starts node) doms)
-            [ds' dm2 cs2] (desugar-seq (:durations node) dm1)]
-        [(->FDDisjunctive ss' ds') dm2 (into cs1 cs2)])
+         (instance? FDDisjunctive node)
+         (let [[ss' dm1 cs1 ds1] (desugar-arith-seq (:starts node) doms false)
+               [ds' dm2 cs2 ds2] (desugar-arith-seq (:durations node) dm1 false)]
+           [(->FDDisjunctive ss' ds') dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
 
-      (instance? FDDiffn node)
-      (let [[xs' dm1 cs1] (desugar-seq (:xs node) doms)
-            [ys' dm2 cs2] (desugar-seq (:ys node) dm1)
-            [dxs' dm3 cs3] (desugar-seq (:dxs node) dm2)
-            [dys' dm4 cs4] (desugar-seq (:dys node) dm3)]
-        [(->FDDiffn xs' ys' dxs' dys') dm4 (into (into (into cs1 cs2) cs3) cs4)])
+         (instance? FDDiffn node)
+         (let [[xs' dm1 cs1 d1] (desugar-arith-seq (:xs node) doms false)
+               [ys' dm2 cs2 d2] (desugar-arith-seq (:ys node) dm1 false)
+               [dxs' dm3 cs3 d3] (desugar-arith-seq (:dxs node) dm2 false)
+               [dys' dm4 cs4 d4] (desugar-arith-seq (:dys node) dm3 false)]
+           [(->FDDiffn xs' ys' dxs' dys') dm4
+            (into (into (into (into cs1 cs2) cs3) cs4)
+                  (into (into (into d1 d2) d3) d4))
+            []])
 
-      (instance? FDCumulative node)
-      (let [[ss' dm1 cs1] (desugar-seq (:starts node) doms)
-            [ds' dm2 cs2] (desugar-seq (:durations node) dm1)
-            [rs' dm3 cs3] (desugar-seq (:resources node) dm2)
-            [cap' dm4 cs4] (desugar-expr-node (:capacity node) dm3 fresh-aux-fd)]
-        [(->FDCumulative ss' ds' rs' cap') dm4 (into (into (into cs1 cs2) cs3) cs4)])
+         (instance? FDCumulative node)
+         (let [[ss' dm1 cs1 d1] (desugar-arith-seq (:starts node) doms false)
+               [ds' dm2 cs2 d2] (desugar-arith-seq (:durations node) dm1 false)
+               [rs' dm3 cs3 d3] (desugar-arith-seq (:resources node) dm2 false)
+               [cap' dm4 cs4 d4] (desugar-arith (:capacity node) dm3 false)]
+           [(->FDCumulative ss' ds' rs' cap') dm4
+            (into (into (into (into cs1 cs2) cs3) cs4)
+                  (into (into (into d1 d2) d3) d4))
+            []])
 
-      (instance? FDCircuit node)
-      (let [[ss' dm1 cs1] (desugar-seq (:succs node) doms)]
-        [(assoc node :succs ss') dm1 cs1])
+         (instance? FDCircuit node)
+         (let [[ss' dm1 cs1 ds1] (desugar-arith-seq (:succs node) doms false)]
+           [(assoc node :succs ss') dm1 (into cs1 ds1) []])
 
-      (instance? FDRegular node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(assoc node :exprs es') dm1 cs1])
+         (instance? FDRegular node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)]
+           [(assoc node :exprs es') dm1 (into cs1 ds1) []])
 
-      (instance? FDNValue node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)
-            [c' dm2 cs2] (desugar-expr-node (:cnt node) dm1 fresh-aux-fd)]
-        [(->FDNValue es' c') dm2 (into cs1 cs2)])
+         (instance? FDNValue node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)
+               [c' dm2 cs2 ds2] (desugar-arith (:cnt node) dm1 false)]
+           [(->FDNValue es' c') dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
 
-      (instance? FDAssignment node)
-      (let [[xs' dm1 cs1] (desugar-seq (:xs node) doms)
-            [ys' dm2 cs2] (desugar-seq (:ys node) dm1)]
-        [(->FDAssignment xs' ys' (:base node)) dm2 (into cs1 cs2)])
+         (instance? FDAssignment node)
+         (let [[xs' dm1 cs1 ds1] (desugar-arith-seq (:xs node) doms false)
+               [ys' dm2 cs2 ds2] (desugar-arith-seq (:ys node) dm1 false)]
+           [(->FDAssignment xs' ys' (:base node)) dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
 
-      (instance? FDValuePrecede node)
-      (let [[es' dm1 cs1] (desugar-seq (:exprs node) doms)]
-        [(assoc node :exprs es') dm1 cs1])
+         (instance? FDValuePrecede node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)]
+           [(assoc node :exprs es') dm1 (into cs1 ds1) []])
 
-      (instance? FDGraphConstraint node)
-      (if (and (empty? (:sources node)) (empty? (:dests node)))
-        [node doms []]
-        (let [[srcs' dm1 cs1]
-              (reduce (fn [[acc dm cs] {:keys [cond] :as entry}]
-                        (let [[c' dm' ecs] (desugar-expr-node cond dm fresh-aux-fd)]
-                          [(conj acc (assoc entry :cond c')) dm' (into cs ecs)]))
-                      [[] doms []]
-                      (:sources node))
-              [dsts' dm2 cs2]
-              (reduce (fn [[acc dm cs] {:keys [cond] :as entry}]
-                        (let [[c' dm' ecs] (desugar-expr-node cond dm fresh-aux-fd)]
-                          [(conj acc (assoc entry :cond c')) dm' (into cs ecs)]))
-                      [[] dm1 cs1]
-                      (:dests node))]
-          [(assoc node :sources srcs' :dests dsts') dm2 cs2]))
+         (instance? FDGraphConstraint node)
+         (if (and (empty? (:sources node)) (empty? (:dests node)))
+           [node doms [] []]
+           (let [[srcs' dm1 cs1 ds1]
+                 (reduce (fn [[acc dm cs ds] {:keys [cond] :as entry}]
+                           (let [[c' dm' ecs eds] (desugar-form cond dm true)]
+                             [(conj acc (assoc entry :cond c')) dm' (into cs ecs) (into ds eds)]))
+                         [[] doms [] []]
+                         (:sources node))
+                 [dsts' dm2 cs2 ds2]
+                 (reduce (fn [[acc dm cs ds] {:keys [cond] :as entry}]
+                           (let [[c' dm' ecs eds] (desugar-form cond dm true)]
+                             [(conj acc (assoc entry :cond c')) dm' (into cs ecs) (into ds eds)]))
+                         [[] dm1 cs1 ds1]
+                         (:dests node))]
+             [(assoc node :sources srcs' :dests dsts') dm2 (into cs2 ds2) []]))
 
-      :else [node doms []])))
+         :else [node doms [] []])))))
 
 (defn- preprocess-pass
   "Run unary relation, member, element, and positive table domain-tightening pass."
@@ -2575,8 +2956,8 @@
          doms domains
          kept (transient [])]
     (b/cond
+      (empty? xs) {:unsat? false :domains doms :constraints (persistent! kept)}
       :let [c (first xs)]
-      (nil? c) {:unsat? false :domains doms :constraints (persistent! kept)}
 
       (instance? FDRel c)
       (let [res (preprocess-unary-rel c doms)]
@@ -2895,7 +3276,10 @@
                         edges)
         ;; Group parallel edges by canonical endpoint key
         groups (vals (group-by :ep-key raw-edges))
-        forbid-parallel-2cycle? (contains? #{:acyclic :tree :path} kind)
+        ;; Two parallel undirected edges form a 2-cycle, and trees/paths forbid parallel edges,
+        ;; whereas same-direction parallel edges in a directed DAG do not form a directed cycle.
+        forbid-parallel-2cycle? (or (and (not directed?) (clojure.core/= kind :acyclic))
+                                    (contains? #{:tree :path} kind))
         [simple-edges cs-collapsed]
         (reduce
           (fn [[ses acc] grp]
@@ -3411,7 +3795,12 @@
                               bwd-adj (reduce (fn [m [u v _]] (update m v (fnil conj []) u)) {} act-simple)
                               fwd-d (bfs-unit-distances fixed-r fwd-adj)
                               bwd-d (bfs-unit-distances fixed-r bwd-adj)
-                              reach? (fn [ai] (and (contains? fwd-d ai) (contains? bwd-d ai)))
+                              reach? (fn [ai]
+                                       (or (clojure.core/= ai fixed-r)
+                                           (and (contains? fwd-d ai)
+                                                (contains? bwd-d ai)
+                                                (clojure.core/<= (long (get fwd-d ai))
+                                                                 (clojure.core/- k (long (get bwd-d ai)))))))
                               use-bin? (clojure.core/> k order-threshold)
                               dist-hint (when use-bin? :binary)
                               [dists dm1 cs6]
@@ -3427,7 +3816,10 @@
                                             [(assoc ds ai av) d' acc])
 
                                           :else
-                                          [ds d (conj acc (sat/NOT (clojure.core/nth nvars (clojure.core/nth act-vec ai))))]))
+                                          (let [oi (clojure.core/nth act-vec ai)]
+                                            [ds d (conj acc (if (contains? req-idxs oi)
+                                                              false
+                                                              (sat/NOT (clojure.core/nth nvars oi))))])))
                                       [{} dm cs5]
                                       (range k))
                               cs7 (reduce (fn [acc [u v el]]
@@ -3493,7 +3885,12 @@
                     [[] dm []]
                     raw-succs)
             lo base
-            hi (clojure.core/+ base (dec n))
+            hi-big (+' base (dec n))
+            _ (when (clojure.core/> hi-big Long/MAX_VALUE)
+                (throw (ex-info (str (if sub? "fd/subcircuit" "fd/circuit")
+                                     " index range exceeds 64-bit signed integer range")
+                                {:base base :length n})))
+            hi (long hi-big)
             feasible? (fn [i j]
                         (let [si (clojure.core/nth succs i)
                               target (clojure.core/+ base j)]
@@ -3528,7 +3925,13 @@
                                   fwd-adj)
                   fwd-d (bfs-unit-distances 0 fwd-adj)
                   bwd-d (bfs-unit-distances 0 bwd-adj)]
-              (if (not (every? #(and (contains? fwd-d %) (contains? bwd-d %)) (range n)))
+              (if (not (every? (fn [i]
+                                 (or (zero? i)
+                                     (and (contains? fwd-d i)
+                                          (contains? bwd-d i)
+                                          (clojure.core/<= (long (get fwd-d i))
+                                                           (clojure.core/- n (long (get bwd-d i)))))))
+                               (range n)))
                 [dm1 [false] nil]
                 (let [use-bin? (clojure.core/> n order-threshold)
                       rank-hint (when use-bin? :binary)
@@ -3810,7 +4213,11 @@
                                  es))
             [xs dm1 cs1] (ensure-seq raw-xs dm)
             [ys dm2 cs2] (ensure-seq raw-ys dm1)
-            hi (clojure.core/+ base (dec n))
+            hi-big (+' base (dec n))
+            _ (when (clojure.core/> hi-big Long/MAX_VALUE)
+                (throw (ex-info "fd/assignment index range exceeds 64-bit signed integer range"
+                                {:base base :length n})))
+            hi (long hi-big)
             cs3 (-> (into cs1 cs2)
                     (into (mapcat (fn [e] [(->FDRel :>= e base) (->FDRel :<= e hi)]) xs))
                     (into (mapcat (fn [e] [(->FDRel :>= e base) (->FDRel :<= e hi)]) ys))
@@ -3870,19 +4277,27 @@
           (reduce
             (fn [acc item]
               (if (domain-decl? item)
-                (reduce (fn [m v]
-                          (let [new-dom (:domain item)
-                                hint (:encoding (:opts item))]
-                            (if-let [prev (get m v)]
-                              (let [inter (dom-intersect (:dom prev) new-dom)]
-                                (assoc m v {:dom inter
-                                            :encoding-hint (or hint (:encoding-hint prev))
-                                            :user? true}))
-                              (assoc m v {:dom new-dom
-                                          :encoding-hint hint
-                                          :user? true}))))
-                        acc
-                        (:vars item))
+                (do
+                  (validate-fd-decl-opts! (:opts item))
+                  (reduce (fn [m v]
+                            (validate-fd-var-key! v)
+                            (let [new-dom (:domain item)
+                                  hint (:encoding (:opts item))]
+                              (if-let [prev (get m v)]
+                                (let [prev-hint (:encoding-hint prev)]
+                                  (when (and hint prev-hint (not= hint prev-hint))
+                                    (throw (ex-info (str "Conflicting :encoding hints for " (pr-str v)
+                                                         ": " prev-hint " vs " hint)
+                                                    {:var v :encodings [prev-hint hint]})))
+                                  (let [inter (dom-intersect (:dom prev) new-dom)]
+                                    (assoc m v {:dom inter
+                                                :encoding-hint (or hint prev-hint)
+                                                :user? true})))
+                                (assoc m v {:dom new-dom
+                                            :encoding-hint hint
+                                            :user? true}))))
+                          acc
+                          (:vars item)))
                 acc))
             {}
             flat)
@@ -3890,7 +4305,9 @@
           (reduce
             (fn [acc item]
               (if (bool-decl? item)
-                (into acc (:vars item))
+                (do
+                  (doseq [v (:vars item)] (validate-fd-var-key! v))
+                  (into acc (:vars item)))
                 acc))
             #{}
             flat)
@@ -3906,15 +4323,16 @@
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
     :let [bool-vars (reduce #(collect-bool-vars-in-expr %2 %1)
-                            (if obj-expr
+                            (if (some? obj-expr)
                               (collect-bool-vars-in-fd-arg obj-expr declared-bool-vars)
                               declared-bool-vars)
                             constraints)
-          collision (first (filter #(contains? init-domains %) bool-vars))]
-    collision
-    (throw (ex-info (str "Variable key cannot be used as both an FD integer variable and a Boolean variable: "
-                         (pr-str collision))
-                    {:var collision}))
+          collisions (seq (filter #(contains? init-domains %) bool-vars))]
+    collisions
+    (let [collision (first collisions)]
+      (throw (ex-info (str "Variable key cannot be used as both an FD integer variable and a Boolean variable: "
+                           (pr-str collision))
+                      {:var collision})))
 
     ;; 3a. Hoist min-of, max-of, abs, nonlinear *, quot, rem, mod, pow, nth, argmax/argmin (with CSE!)
     (binding [*known-bool-vars* bool-vars
@@ -3933,14 +4351,14 @@
                                (pb/->AuxVar [:fd-g (vswap! aux-bool-ctr inc)]))
               [doms-nl cs-nl]
               (reduce (fn [[dm cs] c]
-                        (let [[c' dm' extra] (desugar-expr-node c dm fresh-aux-fd)]
-                          [dm' (into (conj cs c') extra)]))
+                        (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd false)]
+                          [dm' (into (into (conj cs c') extra) defs)]))
                       [init-domains []]
                       constraints)
               [obj-expr' doms-nl cs-nl]
-              (if obj-expr
-                (let [[oe' dm' extra] (desugar-expr-node obj-expr doms-nl fresh-aux-fd)]
-                  [oe' dm' (into cs-nl extra)])
+              (if (some? obj-expr)
+                (let [[oe' dm' extra defs] (desugar-expr-node obj-expr doms-nl fresh-aux-fd false true)]
+                  [oe' dm' (into (into cs-nl extra) defs)])
                 [nil doms-nl cs-nl])
 
               ;; 3b. Desugar compound expressions inside table-in / element idx into auxiliary FD vars
@@ -3956,6 +4374,7 @@
                                 [dm (conj es e) ecs]
                                 (let [lin (flatten-linear-expr e dm)
                                       [lo hi] (linear-bounds lin dm)
+                                      [lo hi] (check-long-bounds lo hi "fd/table-in")
                                       [av dm2] (fresh-aux-fd (dom-from-range lo hi) dm)]
                                   [dm2 (conj es av) (conj ecs (->FDRel := av e))])))
                             [doms [] []]
@@ -3969,6 +4388,7 @@
                             [doms idx []]
                             (let [lin (flatten-linear-expr idx doms)
                                   [lo hi] (linear-bounds lin doms)
+                                  [lo hi] (check-long-bounds lo hi "fd/element")
                                   [av dm2] (fresh-aux-fd (dom-from-range lo hi) doms)]
                               [dm2 av [(->FDRel := av idx)]]))
                           val (:val c)
@@ -3977,6 +4397,7 @@
                             [doms' val extra1]
                             (let [lin (flatten-linear-expr val doms')
                                   [lo hi] (linear-bounds lin doms')
+                                  [lo hi] (check-long-bounds lo hi "fd/element")
                                   [av dm2] (fresh-aux-fd (dom-from-range lo hi) doms')]
                               [dm2 av (conj extra1 (->FDRel := av val))]))]
                       [doms'' (into (conj cs (assoc c :idx idx' :val val')) extra2)])
@@ -3987,7 +4408,9 @@
 
               ;; 4a. First unary bound & domain preprocessing pass (tightens domains before Phase 4!)
               pass1 (preprocess-pass constraints0 domains0)]
-        (:unsat? pass1) {:unsat? true}
+        (or (:unsat? pass1)
+            (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) (:domains pass1)))
+        {:unsat? true}
 
         ;; 4b. Expand Phase 4 & high-level globals (graph, circuit, regular, nvalue, assignment, value-precede)
         :let [has-p4? (some #(or (instance? FDGraphConstraint %)
@@ -4044,8 +4467,12 @@
                 [(:domains pass1) [] [] [] #{}]
                 (:constraints pass1))
               ;; 4c. Second preprocessing pass (tightens newly emitted circuit/regular tables & bounds)
-              pass2 (preprocess-pass cs-p4 doms-p4)]
-        (:unsat? pass2) {:unsat? true}
+              pass2 (if (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) doms-p4)
+                      {:unsat? true}
+                      (preprocess-pass cs-p4 doms-p4))]
+        (or (:unsat? pass2)
+            (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) (:domains pass2)))
+        {:unsat? true}
         {:unsat? false
          :domains (:domains pass2)
          :constraints (:constraints pass2)
@@ -4148,13 +4575,23 @@
     (clojure.core/= sz 1)
     {:var v :dom dom :primary :const :encodings #{:const}}
 
-    (clojure.core/= encoding-hint :binary)
-    (let [lo (dom-min dom)
+    :let [lo (dom-min dom)
           hi (dom-max dom)
-          span (clojure.core/- hi lo)
-          nbits (max 1 (pb/bit-length span))]
-      {:var v :dom dom :primary :binary :encodings #{:binary}
-       :lo lo :hi hi :span span :nbits nbits})
+          span (-' hi lo)
+          holes (if (clojure.core/= (:kind dom) :set) (-' (inc' span) sz) 0)
+          ;; Avoid emitting O(span) hole-exclusion clauses on sparse discrete domains
+          sparse-set? (and (clojure.core/= (:kind dom) :set)
+                           (clojure.core/> holes (min sz 256)))]
+
+    (clojure.core/= encoding-hint :binary)
+    (let [nbits (max 1 (pb/bit-length span))]
+      (if sparse-set?
+        (let [vals (vec (dom-values dom))]
+          {:var v :dom dom :primary :binary :encodings #{:binary :direct}
+           :lo lo :hi hi :span span :nbits nbits
+           :vals vals :val-set (set vals)})
+        {:var v :dom dom :primary :binary :encodings #{:binary}
+         :lo lo :hi hi :span span :nbits nbits}))
 
     (clojure.core/= encoding-hint :order)
     (let [vals (vec (dom-values dom))
@@ -4172,14 +4609,16 @@
 
     ;; Automatic selection
     (and wants-binary? (not wants-direct?))
-    (let [lo (dom-min dom)
-          hi (dom-max dom)
-          span (clojure.core/- hi lo)
-          nbits (max 1 (pb/bit-length span))]
-      {:var v :dom dom :primary :binary :encodings #{:binary}
-       :lo lo :hi hi :span span :nbits nbits})
+    (let [nbits (max 1 (pb/bit-length span))]
+      (if sparse-set?
+        (let [vals (vec (dom-values dom))]
+          {:var v :dom dom :primary :binary :encodings #{:binary :direct}
+           :lo lo :hi hi :span span :nbits nbits
+           :vals vals :val-set (set vals)})
+        {:var v :dom dom :primary :binary :encodings #{:binary}
+         :lo lo :hi hi :span span :nbits nbits}))
 
-    (and wants-order? (not wants-direct?) (clojure.core/<= sz order-threshold))
+    (and wants-order? (not wants-direct?) (or sparse-set? (clojure.core/<= sz order-threshold)))
     (let [vals (vec (dom-values dom))]
       {:var v :dom dom :primary :order :encodings #{:order}
        :vals vals :val-set (set vals)})
@@ -4189,30 +4628,31 @@
       {:var v :dom dom :primary :direct :encodings #{:direct :order}
        :vals vals :val-set (set vals)})
 
-    (clojure.core/<= sz direct-threshold)
+    (or sparse-set? (clojure.core/<= sz direct-threshold))
     (let [vals (vec (dom-values dom))]
       {:var v :dom dom :primary :direct :encodings #{:direct}
        :vals vals :val-set (set vals)})
 
-    :let [lo (dom-min dom)
-          hi (dom-max dom)
-          span (clojure.core/- hi lo)
-          nbits (max 1 (pb/bit-length span))]
+    :let [nbits (max 1 (pb/bit-length span))]
     {:var v :dom dom :primary :binary :encodings #{:binary}
      :lo lo :hi hi :span span :nbits nbits}))
 
-(defn- direct-eq-lit [plan ^long val]
+(defn- direct-eq-lit [plan val]
   (b/cond
-    (not (contains? (:val-set plan) val)) false
+    (or (clojure.core/< val Long/MIN_VALUE)
+        (clojure.core/> val Long/MAX_VALUE))
+    false
+    :let [vl (long val)]
+    (not (contains? (:val-set plan) vl)) false
     :let [vals (:vals plan)]
     (clojure.core/= (clojure.core/count vals) 2)
     (let [b (->DirectLit (:var plan) (second vals))]
-      (if (clojure.core/= val (second vals)) b (sat/! b)))
-    (->DirectLit (:var plan) val)))
+      (if (clojure.core/= vl (long (second vals))) b (sat/! b)))
+    (->DirectLit (:var plan) vl)))
 
 (defn- order-le-lit
   "Return symbolic literal (or boolean true/false) representing [var <= val] on an order-encoded var."
-  [plan ^long val]
+  [plan val]
   (let [vals (:vals plan)
         lo (long (first vals))
         hi (long (peek vals))
@@ -4220,30 +4660,30 @@
     (cond
       (clojure.core/< val lo) false
       (clojure.core/>= val hi) true
-      (clojure.core/= (:kind dom) :range) (->OrderLit (:var plan) val)
+      (clojure.core/= (:kind dom) :range) (->OrderLit (:var plan) (long val))
       :else
       ;; Largest domain value <= val via rsubseq on sorted-set
-      (let [v-le (first (rsubseq (:vals dom) clojure.core/<= val))]
+      (let [v-le (first (rsubseq (:vals dom) clojure.core/<= (long val)))]
         (->OrderLit (:var plan) (long v-le))))))
 
-(defn- order-lt-lit [plan ^long val]
-  (order-le-lit plan (dec val)))
+(defn- order-lt-lit [plan val]
+  (order-le-lit plan (dec' val)))
 
-(defn- order-ge-lit [plan ^long val]
-  (lit-not (order-le-lit plan (dec val))))
+(defn- order-ge-lit [plan val]
+  (lit-not (order-le-lit plan (dec' val))))
 
-(defn- order-gt-lit [plan ^long val]
+(defn- order-gt-lit [plan val]
   (lit-not (order-le-lit plan val)))
 
 (defn- binary-bit-lits
   "Return vector of symbolic literals representing (var = val) on a binary-encoded var."
-  [plan ^long val]
-  (let [offset (clojure.core/- val (long (:lo plan)))
+  [plan val]
+  (let [^java.math.BigInteger offset-bi (pb/->bigint (-' val (long (:lo plan))))
         v (:var plan)
         nbits (long (:nbits plan))]
     (mapv (fn [j]
             (let [b (->BitLit v j)]
-              (if (bit-test offset j) b (sat/! b))))
+              (if (.testBit offset-bi (int j)) b (sat/! b))))
           (range nbits))))
 
 (defn- primary-sat-vars [plan]
@@ -4304,9 +4744,7 @@
                   (pb/emit-clause! ctx [eq-i (sat/! le-i) le-prev]))))))))
     ;; Binary axioms
     (when (contains? encs :binary)
-      (let [lo (long (:lo plan))
-            hi (long (:hi plan))
-            span (long (:span plan))
+      (let [span (:span plan)
             nbits (long (:nbits plan))
             max-repr (dec' (pb/pow2 nbits))]
         ;; Range clamp if span < 2^nbits - 1 using <= nbits pure SAT clauses (0 aux vars, 0 PB!)
@@ -4321,12 +4759,17 @@
                   (do
                     (pb/emit-clause! ctx (conj high-ones (sat/! (->BitLit v j))))
                     (recur (dec j) high-ones)))))))
-        ;; Forbid holes if sparse domain was explicitly forced to :binary
+        ;; Forbid holes on dense :set domains when not channeled with :direct
         (when (and (clojure.core/= (:kind dom) :set)
                    (not (contains? encs :direct)))
-          (doseq [h (range lo (inc hi))
-                  :when (not (dom-contains? dom h))]
-            (pb/emit-clause! ctx (mapv sat/negate (binary-bit-lits plan h)))))))
+          (let [vs (vec (seq (:vals dom)))
+                k (clojure.core/count vs)]
+            (dotimes [i (dec k)]
+              (loop [h (inc' (long (clojure.core/nth vs i)))
+                     end (long (clojure.core/nth vs (inc i)))]
+                (when (clojure.core/< h end)
+                  (pb/emit-clause! ctx (mapv sat/negate (binary-bit-lits plan h)))
+                  (recur (inc' h) end))))))))
     ;; Direct <-> Binary channeling if both exist
     (when (and (contains? encs :direct) (contains? encs :binary))
       (doseq [val (:vals plan)]
@@ -4347,7 +4790,7 @@
           lb (long (first vals))]
       {:terms (into []
                     (for [val (rest vals)]
-                      [(clojure.core/- (long val) lb)
+                      [(-' (long val) lb)
                        (direct-eq-lit plan (long val))]))
        :offset lb})
 
@@ -4358,7 +4801,7 @@
           k (clojure.core/count vals)
           lb (long (first vals))]
       {:terms (mapv (fn [i]
-                      [(clojure.core/- (long (clojure.core/nth vals (inc i))) (long (clojure.core/nth vals i)))
+                      [(-' (long (clojure.core/nth vals (inc i))) (long (clojure.core/nth vals i)))
                        (sat/! (->OrderLit v (clojure.core/nth vals i)))])
                     (range (dec k)))
        :offset lb})
@@ -4389,8 +4832,10 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- fd-ctx [ctx]
-  (or (:ext ctx)
-      (throw (ex-info "FD constraints must be solved with rolling-stones.fd/solve or rolling-stones.fd/solutions" {}))))
+  (let [ext (:ext ctx)]
+    (if (and (map? ext) (contains? ext :plans))
+      ext
+      (throw (ex-info "FD constraints must be solved with rolling-stones.fd/solve or rolling-stones.fd/solutions" {})))))
 
 (defn- linear->pb-terms
   "Lower a flattened linear expression into {:terms [[coeff sym-lit] ...] :offset n}
@@ -4463,13 +4908,13 @@
                        [c (-' off) op]
                        [(-' c) off (case op
                                      := :=, :!= :!=, :< :>, :<= :>=, :> :<, :>= :<=)])]
-    (clojure.core/= op :<=) (order-le-lit plan (long (floor-div rhs c)))
-    (clojure.core/= op :<)  (order-le-lit plan (long (floor-div (dec' rhs) c)))
-    (clojure.core/= op :>=) (order-ge-lit plan (long (ceil-div rhs c)))
-    (clojure.core/= op :>)  (order-ge-lit plan (long (ceil-div (inc' rhs) c)))
+    (clojure.core/= op :<=) (order-le-lit plan (floor-div rhs c))
+    (clojure.core/= op :<)  (order-le-lit plan (floor-div (dec' rhs) c))
+    (clojure.core/= op :>=) (order-ge-lit plan (ceil-div rhs c))
+    (clojure.core/= op :>)  (order-ge-lit plan (ceil-div (inc' rhs) c))
     ;; := or :!=
     (not (zero? (clojure.core/rem rhs c))) (clojure.core/= op :!=)
-    :let [target (long (clojure.core/quot rhs c))]
+    :let [target (exact-quot rhs c)]
     (not (dom-contains? (:dom plan) target)) (clojure.core/= op :!=)
     :let [eq-f (sat/AND (order-le-lit plan target) (order-ge-lit plan target))]
     (clojure.core/= op :=) eq-f
@@ -4481,7 +4926,7 @@
   (b/cond
     :let [neg-off (-' off)]
     (not (zero? (clojure.core/rem neg-off c))) (clojure.core/= op :!=)
-    :let [target (long (clojure.core/quot neg-off c))]
+    :let [target (exact-quot neg-off c)]
     (not (dom-contains? (:dom plan) target)) (clojure.core/= op :!=)
     :let [conj-f (apply sat/AND (binary-bit-lits plan target))]
     (clojure.core/= op :=) conj-f
@@ -4519,28 +4964,27 @@
                   (and (clojure.core/= c1 -1) (clojure.core/= c2 1)))))
     nil
     ;; Normalize to: x - y + off <op> 0  <=>  y <op> x + off
-    :let [[px py shift] (if (clojure.core/= c1 1)
-                          [p1 p2 (long (:offset lin))]
-                          [p2 p1 (long (-' (:offset lin)))])
-          shift (long shift)]
+    ;; Swapping p1/p2 when c1 = -1 already yields (+v2 - v1 + off), so offset stays unchanged.
+    :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])
+          shift (:offset lin)]
     :do (if (clojure.core/= op :=)
           (do
             (doseq [vx (:vals px)]
-              (let [vy (clojure.core/+ (long vx) shift)
+              (let [vy (pb/->num (+' (long vx) shift))
                     lx (direct-eq-lit px (long vx))]
-                (if (contains? (:val-set py) vy)
+                (if (dom-contains? (:dom py) vy)
                   (let [ly (direct-eq-lit py vy)]
                     (pb/emit-clause! ctx [(sat/negate lx) ly])
                     (pb/emit-clause! ctx [(sat/negate ly) lx]))
                   (pb/emit-clause! ctx [(sat/negate lx)]))))
             (doseq [vy (:vals py)]
-              (let [vx (clojure.core/- (long vy) shift)]
-                (when-not (contains? (:val-set px) vx)
+              (let [vx (pb/->num (-' (long vy) shift))]
+                (when-not (dom-contains? (:dom px) vx)
                   (pb/emit-clause! ctx [(sat/negate (direct-eq-lit py (long vy)))])))))
           ;; op is :!=
           (doseq [vx (:vals px)]
-            (let [vy (clojure.core/+ (long vx) shift)]
-              (when (contains? (:val-set py) vy)
+            (let [vy (pb/->num (+' (long vx) shift))]
+              (when (dom-contains? (:dom py) vy)
                 (pb/emit-clause! ctx [(sat/negate (direct-eq-lit px (long vx)))
                                       (sat/negate (direct-eq-lit py vy))])))))
     true))
@@ -4549,12 +4993,11 @@
   "Assert (OR guard-lits (x + shift <= y)) using bounds-consistent order clauses:
    for every vy in dom(y): (OR guard-lits (! [y <= vy]) [x <= vy - shift])."
   [ctx guard-lits px py shift]
-  (let [shift (long shift)]
-    (doseq [vy (:vals py)]
-      (let [vy (long vy)
-            le-y (order-le-lit py vy)
-            le-x (order-le-lit px (clojure.core/- vy shift))]
-        (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x]))))))
+  (doseq [vy (:vals py)]
+    (let [vy (long vy)
+          le-y (order-le-lit py vy)
+          le-x (order-le-lit px (-' vy shift))]
+      (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x])))))
 
 (defn- extract-two-order-diff
   "If lin (with op in #{:< :<= :> :>= :=}) represents a difference between two
@@ -4576,16 +5019,16 @@
     nil
     ;; Canonicalize to (x - y + off <op> 0) where x has coeff +1 and y has coeff -1
     :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])
-          off (long (:offset lin))]
+          off (:offset lin)]
     (case op
       ;; x - y + off <= 0  <=>  x + off <= y
       :<= [px py off :<=]
       ;; x - y + off < 0   <=>  x + (off + 1) <= y
-      :<  [px py (inc off) :<=]
+      :<  [px py (inc' off) :<=]
       ;; x - y + off >= 0  <=>  y + (-off) <= x
-      :>= [py px (clojure.core/- off) :<=]
+      :>= [py px (-' off) :<=]
       ;; x - y + off > 0   <=>  y + (1 - off) <= x
-      :>  [py px (clojure.core/- 1 off) :<=]
+      :>  [py px (-' 1 off) :<=]
       ;; x - y + off = 0   <=>  x + off = y
       :=  [px py off :=])))
 
@@ -4595,11 +5038,11 @@
   [ctx lin op]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py ^long shift norm-op] (extract-two-order-diff plans lin op)]
+    :when-let [[px py shift norm-op] (extract-two-order-diff plans lin op)]
     :do (if (clojure.core/= norm-op :=)
           (do
             (emit-guarded-order-le! ctx [] px py shift)
-            (emit-guarded-order-le! ctx [] py px (clojure.core/- shift)))
+            (emit-guarded-order-le! ctx [] py px (-' shift)))
           (emit-guarded-order-le! ctx [] px py shift))
     true))
 
@@ -4609,19 +5052,19 @@
   [ctx lin op polarity]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)]
-    :when-let [[px py ^long shift norm-op] (extract-two-order-diff plans lin op)]
+    :when-let [[px py shift norm-op] (extract-two-order-diff plans lin op)]
     (not (clojure.core/= norm-op :<=)) nil
     :let [x-lo (dom-min (:dom px)) x-hi (dom-max (:dom px))
           y-lo (dom-min (:dom py)) y-hi (dom-max (:dom py))]
-    (clojure.core/<= (clojure.core/+ x-hi shift) y-lo) true
-    (clojure.core/> (clojure.core/+ x-lo shift) y-hi) false
+    (clojure.core/<= (+' x-hi shift) y-lo) true
+    (clojure.core/> (+' x-lo shift) y-hi) false
     :let [r (pb/fresh-aux! ctx)]
     ;; Forward: r => (x + shift <= y)
     :do (when (or (clojure.core/= polarity :pos) (clojure.core/= polarity :both))
           (emit-guarded-order-le! ctx [(sat/! r)] px py shift))
     ;; Reverse: (x + shift <= y) => r  <=>  (!r) => (y + (1 - shift) <= x)
     :do (when (or (clojure.core/= polarity :neg) (clojure.core/= polarity :both))
-          (emit-guarded-order-le! ctx [r] py px (clojure.core/- 1 shift)))
+          (emit-guarded-order-le! ctx [r] py px (-' 1 shift)))
     r))
 
 (defn- binary-var-bits
@@ -4644,27 +5087,27 @@
         nbits (long (:nbits plan))]
     (case op
       (:<= :<)
-      (let [target (long (if (clojure.core/= op :<=)
-                           (floor-div rhs c)
-                           (floor-div (dec' rhs) c)))]
+      (let [target (if (clojure.core/= op :<=)
+                     (floor-div rhs c)
+                     (floor-div (dec' rhs) c))]
         (cond
           (clojure.core/< target lo) false
           (clojure.core/>= target hi) true
           :else
           ;; u_v <= (target - lo)  <=>  u_v < (target - lo + 1)
-          (let [bound (clojure.core/inc (clojure.core/- target lo))]
+          (let [bound (inc' (-' target lo))]
             (bv/ult-bits! ctx (binary-var-bits plan) (bv/int->bits bound nbits)))))
 
       (:>= :>)
-      (let [target (long (if (clojure.core/= op :>=)
-                           (ceil-div rhs c)
-                           (ceil-div (inc' rhs) c)))]
+      (let [target (if (clojure.core/= op :>=)
+                     (ceil-div rhs c)
+                     (ceil-div (inc' rhs) c))]
         (cond
           (clojure.core/<= target lo) true
           (clojure.core/> target hi) false
           :else
           ;; u_v >= (target - lo)  <=>  !(u_v < (target - lo))
-          (let [bound (clojure.core/- target lo)]
+          (let [bound (-' target lo)]
             (bv/lit-not (bv/ult-bits! ctx (binary-var-bits plan) (bv/int->bits bound nbits)))))))))
 
 (defn- extract-small-binary-linear
@@ -4871,11 +5314,13 @@
             [bt (:offset lin) op]
             [(mapv (fn [[w be]] [(-' w) be]) bt) (-' (:offset lin)) (case op := :=, :< :>, :<= :>=, :> :<, :>= :<=)])
           ;; Reify bool terms with appropriate polarity; normalize -b to (!b) - 1
+          ;; For sum(w_i * b_i) + off <= v: positive b_i must not undercount (b_i => l, i.e. :neg);
+          ;; negative -b_i must not over-subtract (l => b_i, i.e. :pos). Reverse for >= / >.
           reify-pol (fn [w]
                       (case norm-op
                         := :both
-                        (:<= :<) (if (pos? w) :pos :neg)
-                        (:>= :>) (if (pos? w) :neg :pos)))
+                        (:<= :<) (if (pos? w) :neg :pos)
+                        (:>= :>) (if (pos? w) :pos :neg)))
           [blits shift]
           (reduce (fn [[ls sh] [w be]]
                     (let [l (pb/reify-formula be ctx (reify-pol w))]
@@ -4934,8 +5379,8 @@
           true)))
 
     ;; Path 2: :order or :direct v -> bounded GAC totalizer when compact (0 PB!)
-    :let [hi (long (dom-max (:dom plan)))
-          ub (min m (max 0 (long (inc' (-' hi shift)))))]
+    :let [hi (dom-max (:dom plan))
+          ub (long (min m (max 0 (inc' (-' hi shift)))))]
     (clojure.core/> (clojure.core/* m (max 1 ub)) 4096)
     false
 
@@ -4943,27 +5388,27 @@
           zs (build-totalizer! ctx blits ub dir)
           nz (clojure.core/count zs)
           ;; sum_ge(t) <=> (sum(blits) >= t)
-          sum-ge (fn [^long t]
+          sum-ge (fn [t]
                    (cond
                      (clojure.core/<= t 0) true
                      (clojure.core/> t m) false
-                     (clojure.core/<= t nz) (clojure.core/nth zs (dec t))
+                     (clojure.core/<= t nz) (clojure.core/nth zs (dec (long t)))
                      :else (throw (ex-info "Totalizer bound exceeded" {:t t :nz nz :m m}))))]
     (contains? (:encodings plan) :order)
     (do
       (doseq [val (:vals plan)]
         (let [val (long val)
-              t (long (-' val shift))]
+              t (-' val shift)]
           ;; sum <= val - shift (or <)
           (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :<=) (clojure.core/= norm-op :<))
             (let [le-v (order-le-lit plan val)
-                  forbid-t (if (clojure.core/= norm-op :<) t (inc t))]
+                  forbid-t (if (clojure.core/= norm-op :<) t (inc' t))]
               (when (clojure.core/<= forbid-t m)
                 (pb/emit-clause! ctx [(lit-not le-v) (lit-not (sum-ge forbid-t))]))))
           ;; sum >= val - shift (or >)
           (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :>=) (clojure.core/= norm-op :>))
             (let [ge-v (order-ge-lit plan val)
-                  need-t (if (clojure.core/= norm-op :>) (inc t) t)]
+                  need-t (if (clojure.core/= norm-op :>) (inc' t) t)]
               (when (pos? need-t)
                 (pb/emit-clause! ctx [(lit-not ge-v) (sum-ge need-t)]))))))
       true)
@@ -4973,13 +5418,13 @@
       (doseq [val (:vals plan)]
         (let [val (long val)
               dl (direct-eq-lit plan val)
-              t (long (-' val shift))]
+              t (-' val shift)]
           (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :<=) (clojure.core/= norm-op :<))
-            (let [forbid-t (if (clojure.core/= norm-op :<) t (inc t))]
+            (let [forbid-t (if (clojure.core/= norm-op :<) t (inc' t))]
               (when (clojure.core/<= forbid-t m)
                 (pb/emit-clause! ctx [(lit-not dl) (lit-not (sum-ge forbid-t))]))))
           (when (or (clojure.core/= norm-op :=) (clojure.core/= norm-op :>=) (clojure.core/= norm-op :>))
-            (let [need-t (if (clojure.core/= norm-op :>) (inc t) t)]
+            (let [need-t (if (clojure.core/= norm-op :>) (inc' t) t)]
               (when (pos? need-t)
                 (pb/emit-clause! ctx [(lit-not dl) (sum-ge need-t)]))))))
       true)
@@ -5096,8 +5541,8 @@
 
 (defn- classify-alldiff-item
   "Classify an expression inside all-different as:
-   {:kind :const :val long}
-   {:kind :affine :var v :shift long :plan plan}
+   {:kind :const :val n}
+   {:kind :affine :var v :shift n :plan plan}
    or {:kind :expr :expr e}."
   [expr domains plans]
   (b/cond
@@ -5105,7 +5550,7 @@
           vc (:var-coeffs lin)
           bt (:bool-terms lin)]
     (and (empty? vc) (empty? bt))
-    {:kind :const :val (long (:offset lin))}
+    {:kind :const :val (pb/->num (:offset lin))}
 
     (not (and (clojure.core/= (clojure.core/count vc) 1) (empty? bt)))
     {:kind :expr :expr expr}
@@ -5113,46 +5558,74 @@
     :let [[v c] (first vc)
           plan (get plans v)]
     (clojure.core/= (:primary plan) :const)
-    {:kind :const :val (long (+' (*' c (dom-min (:dom plan))) (:offset lin)))}
+    {:kind :const :val (pb/->num (+' (*' c (dom-min (:dom plan))) (:offset lin)))}
 
     (clojure.core/= c 1)
-    {:kind :affine :var v :shift (long (:offset lin)) :plan plan}
+    {:kind :affine :var v :shift (pb/->num (:offset lin)) :plan plan}
 
     {:kind :expr :expr expr}))
+
+(defn- canonical-linear-key
+  "Canonical equivalence key for a linear FD expression after folding :const-planned vars
+   and combining identical bool-term expressions."
+  [expr domains plans]
+  (let [lin (flatten-linear-expr expr domains)
+        [vc off]
+        (reduce (fn [[m o] [v c]]
+                  (let [plan (get plans v)]
+                    (if (clojure.core/= (:primary plan) :const)
+                      [m (+' o (*' c (dom-min (:dom plan))))]
+                      [(assoc m v c) o])))
+                [{} (:offset lin)]
+                (:var-coeffs lin))
+        bc (reduce (fn [m [c be]]
+                     (let [nxt (+' (get m be 0) c)]
+                       (if (zero? nxt) (dissoc m be) (assoc m be nxt))))
+                   {}
+                   (:bool-terms lin))]
+    [vc bc (pb/->num off)]))
 
 (defn- post-all-different! [^FDAllDifferent c ctx]
   (b/cond
     :let [{:keys [domains plans]} (fd-ctx ctx)
           except-zero? (:except-zero? c)
-          exprs (:exprs c)
+          raw-exprs (:exprs c)]
+    (clojure.core/< (clojure.core/count raw-exprs) 2) nil
+    :let [keyed (mapv (fn [e] {:expr e :key (canonical-linear-key e domains plans)}) raw-exprs)
+          freqs (frequencies (map :key keyed))
+          dup-keys (into #{} (keep (fn [[k cnt]] (when (clojure.core/> cnt 1) k))) freqs)]
+    (and (not except-zero?) (seq dup-keys))
+    (pb/ctx-unsat! ctx)
+
+    ;; In all-different-except-0, every repeated equivalence class must equal 0 and can then be dropped
+    :do (when (and except-zero? (seq dup-keys))
+          (let [seen (volatile! #{})]
+            (doseq [{:keys [expr key]} keyed]
+              (when (and (contains? dup-keys key) (not (contains? @seen key)))
+                (vswap! seen conj key)
+                (let [[vc bc off] key]
+                  (if (and (empty? vc) (empty? bc))
+                    (when-not (zero? off)
+                      (pb/ctx-unsat! ctx))
+                    (pb/post-formula (->FDRel := expr 0) ctx :pos)))))))
+    (pb/ctx-unsat? ctx) nil
+
+    :let [exprs (if except-zero?
+                  (into [] (keep (fn [{:keys [expr key]}]
+                                   (when (and (not (contains? dup-keys key))
+                                              (not= key [{} {} 0]))
+                                     expr)))
+                        keyed)
+                  raw-exprs)
           n (clojure.core/count exprs)]
     (clojure.core/< n 2) nil
+
     :let [items (mapv #(classify-alldiff-item % domains plans) exprs)
           consts (filter #(clojure.core/= (:kind %) :const) items)
           const-vals (if except-zero?
                        (remove zero? (map :val consts))
                        (map :val consts))
-          affine-keys (keep (fn [it] (when (clojure.core/= (:kind it) :affine)
-                                       [(:var it) (:shift it)]))
-                            items)
-          dup-affine-keys (into #{} (keep (fn [[k cnt]] (when (clojure.core/> cnt 1) k)))
-                                (frequencies affine-keys))]
-    (not= (clojure.core/count const-vals) (clojure.core/count (set const-vals)))
-    (pb/ctx-unsat! ctx)
-
-    (and (not except-zero?) (seq dup-affine-keys))
-    (pb/ctx-unsat! ctx)
-
-    (and except-zero? (seq dup-affine-keys))
-    (do
-      ;; Any duplicated affine item in all-different-except-0 must equal 0
-      (doseq [[v sh] dup-affine-keys]
-        (pb/post-formula (->FDRel := v (clojure.core/- (long sh))) ctx :pos))
-      (let [dedup-exprs (vec (distinct exprs))]
-        (when (clojure.core/>= (clojure.core/count dedup-exprs) 2)
-          (post-all-different! (->FDAllDifferent dedup-exprs true) ctx))))
-
-    :let [all-direct-affine?
+          all-direct-affine?
           (every? (fn [it]
                     (or (clojure.core/= (:kind it) :const)
                         (and (clojure.core/= (:kind it) :affine)
@@ -5163,8 +5636,8 @@
                          (fn [s it]
                            (case (:kind it)
                              :const (conj s (:val it))
-                             :affine (let [sh (long (:shift it))]
-                                       (into s (map #(clojure.core/+ (long %) sh) (:vals (:plan it)))))))
+                             :affine (let [sh (:shift it)]
+                                       (into s (map #(pb/->num (+' (long %) sh)) (:vals (:plan it)))))))
                          #{}
                          items))
           union-size (when union-vals (clojure.core/count union-vals))]
@@ -5180,17 +5653,17 @@
       (doseq [it items
               :when (clojure.core/= (:kind it) :affine)
               cv const-set]
-        (let [raw (clojure.core/- (long cv) (long (:shift it)))]
-          (when (contains? (:val-set (:plan it)) raw)
+        (let [raw (pb/->num (-' cv (:shift it)))]
+          (when (dom-contains? (:dom (:plan it)) raw)
             (pb/emit-clause! ctx [(sat/negate (direct-eq-lit (:plan it) raw))]))))
       (doseq [val union-vals
-              :when (and (not (and except-zero? (zero? (long val))))
+              :when (and (not (and except-zero? (zero? val)))
                          (not (contains? const-set val)))]
         (let [lits (into []
                          (keep (fn [it]
                                  (when (clojure.core/= (:kind it) :affine)
-                                   (let [raw (clojure.core/- (long val) (long (:shift it)))]
-                                     (when (contains? (:val-set (:plan it)) raw)
+                                   (let [raw (pb/->num (-' val (:shift it)))]
+                                     (when (dom-contains? (:dom (:plan it)) raw)
                                        (direct-eq-lit (:plan it) raw))))))
                          items)]
           (cond
@@ -5225,9 +5698,9 @@
     :let [idx-plan (get plans idx)]
     :do (do
           (pb/post-formula (->FDRel :>= idx base) ctx :pos)
-          (pb/post-formula (->FDRel :<= idx (clojure.core/+ base (dec m))) ctx :pos)
+          (pb/post-formula (->FDRel :<= idx (+' base (dec m))) ctx :pos)
           (dotimes [i m]
-            (let [idx-val (clojure.core/+ base i)]
+            (let [idx-val (+' base i)]
               (when (or (nil? idx-plan) (dom-contains? (:dom idx-plan) idx-val))
                 (pb/post-formula (sat/IMP (->FDRel := idx idx-val)
                                           (->FDRel := (clojure.core/nth coll i) val))
@@ -5240,16 +5713,17 @@
     (doseq [v (:vals val-plan)]
       (let [v (long v)
             support-idxs (filterv (fn [i]
-                                    (and (clojure.core/= (long (clojure.core/nth coll i)) v)
-                                         (or (nil? idx-plan)
-                                             (dom-contains? (:dom idx-plan) (clojure.core/+ base i)))))
+                                    (let [iv (+' base i)]
+                                      (and (clojure.core/= (long (clojure.core/nth coll i)) v)
+                                           (or (nil? idx-plan)
+                                               (dom-contains? (:dom idx-plan) iv)))))
                                   (range m))]
         (cond
           (empty? support-idxs)
           (pb/emit-clause! ctx [(sat/negate (direct-eq-lit val-plan v))])
           idx-plan
           (pb/emit-clause! ctx (into [(sat/negate (direct-eq-lit val-plan v))]
-                                     (map #(direct-eq-lit idx-plan (clojure.core/+ base %))
+                                     (map #(direct-eq-lit idx-plan (long (+' base %)))
                                           support-idxs))))))))
 
 (defn- post-table-in! [^FDTable c ctx]
@@ -5344,14 +5818,16 @@
       (assoc item :kind :order-affine)
       :else {:kind :expr :expr expr})))
 
-(defn- order-item-le-lit [item ^long val]
+(defn- order-item-le-lit [item val]
   (case (:kind item)
-    :const (clojure.core/<= (long (:val item)) val)
-    :order-affine (order-le-lit (:plan item) (clojure.core/- val (long (:shift item))))))
+    :const (clojure.core/<= (:val item) val)
+    :order-affine (order-le-lit (:plan item) (-' val (:shift item)))))
 
 (defn- post-min-max!
   "Lower target = min(exprs) (when min? true) or target = max(exprs) (when min? false).
-   Uses zero-aux-var bounds-consistent order clauses when all items are order-encoded/affine."
+   Uses zero-aux-var bounds-consistent order clauses when all items are order-encoded/affine.
+   Emits forward thresholds at every v in dom(target) (including max) and backward thresholds
+   at every v - 1 for v in dom(target) (including min - 1 and interior gaps)."
   [target exprs min? ctx]
   (b/cond
     :let [{:keys [domains plans]} (fd-ctx ctx)
@@ -5361,23 +5837,28 @@
                           (every? #(not= (:kind %) :expr) items))]
     all-order?
     (let [t-vals (:vals t-plan)]
-      (doseq [v (pop t-vals)]
-        (let [v (long v)
+      ;; Forward: [target <= v] => [min/max(exprs) <= v] for every v in dom(target)
+      (doseq [v t-vals]
+        (let [tv (order-le-lit t-plan v)
+              e-lits (mapv #(order-item-le-lit % v) items)]
+          (if min?
+            ;; exists i: e_i <= m  <=>  [m <= v] => OR_i [e_i <= v]
+            (pb/emit-clause! ctx (into [(lit-not tv)] e-lits))
+            ;; forall i: e_i <= M  <=>  [M <= v] => AND_i [e_i <= v]
+            (doseq [el e-lits]
+              (pb/emit-clause! ctx [(lit-not tv) el])))))
+      ;; Backward: [min/max(exprs) <= v - 1] => [target <= v - 1] for every v in dom(target)
+      ;; Covers below-min (v_0 - 1) and all interior domain gaps.
+      (doseq [t t-vals]
+        (let [v (dec' (long t))
               tv (order-le-lit t-plan v)
               e-lits (mapv #(order-item-le-lit % v) items)]
           (if min?
-            (do
-              ;; m <= e_i  <=>  [e_i <= v] => [m <= v]
-              (doseq [el e-lits]
-                (pb/emit-clause! ctx [(lit-not el) tv]))
-              ;; exists i: e_i <= m  <=>  [m <= v] => OR_i [e_i <= v]
-              (pb/emit-clause! ctx (into [(lit-not tv)] e-lits)))
-            (do
-              ;; e_i <= M  <=>  [M <= v] => [e_i <= v]
-              (doseq [el e-lits]
-                (pb/emit-clause! ctx [(lit-not tv) el]))
-              ;; exists i: M <= e_i  <=>  (AND_i [e_i <= v]) => [M <= v]
-              (pb/emit-clause! ctx (into [tv] (map lit-not e-lits))))))))
+            ;; forall i: m <= e_i  <=>  [e_i <= v] => [m <= v]
+            (doseq [el e-lits]
+              (pb/emit-clause! ctx [(lit-not el) tv]))
+            ;; exists i: M <= e_i  <=>  (AND_i [e_i <= v]) => [M <= v]
+            (pb/emit-clause! ctx (into [tv] (map lit-not e-lits)))))))
 
     ;; General fallback (binary-encoded vars or general linear sums)
     (do
@@ -5387,7 +5868,9 @@
                        ctx :pos))))
 
 (defn- post-abs!
-  "Lower target = |expr|. Uses zero-aux-var order clauses when both are order-encoded/affine."
+  "Lower target = |expr|. Uses zero-aux-var order clauses when both are order-encoded/affine.
+   Enforces forward thresholds at every v in dom(target) and backward thresholds at every
+   non-negative v - 1 for v in dom(target) so narrowed bounds and domain gaps are exact."
   [^FDAbsConstr c ctx]
   (b/cond
     :let [{:keys [domains plans]} (fd-ctx ctx)
@@ -5398,16 +5881,23 @@
     (and (contains? (:encodings t-plan) :order)
          (clojure.core/= (:kind item) :order-affine))
     (let [t-vals (:vals t-plan)]
-      ;; |x + shift| <= v  <=>  (x + shift <= v) /\ !(x + shift <= -v - 1)
-      (doseq [v (pop t-vals)]
-        (let [v (long v)
-              tv (order-le-lit t-plan v)
-              le-pos (order-item-le-lit item v)
-              ge-neg (lit-not (order-item-le-lit item (clojure.core/- (inc v))))]
-          ;; tv => le-pos, tv => ge-neg, (le-pos /\ ge-neg) => tv
-          (pb/emit-clause! ctx [(lit-not tv) le-pos])
-          (pb/emit-clause! ctx [(lit-not tv) ge-neg])
-          (pb/emit-clause! ctx [tv (lit-not le-pos) (lit-not ge-neg)]))))
+      ;; Forward: [target <= v] => |expr| <= v
+      (doseq [v t-vals]
+        (let [tv (order-le-lit t-plan v)]
+          (if (neg? v)
+            (pb/emit-clause! ctx [(lit-not tv)])
+            (let [le-pos (order-item-le-lit item v)
+                  ge-neg (lit-not (order-item-le-lit item (dec' (-' v))))]
+              (pb/emit-clause! ctx [(lit-not tv) le-pos])
+              (pb/emit-clause! ctx [(lit-not tv) ge-neg])))))
+      ;; Backward: |expr| <= v - 1 => [target <= v - 1] (for non-negative v - 1)
+      (doseq [t t-vals]
+        (let [v (dec' (long t))]
+          (when-not (neg? v)
+            (let [tv (order-le-lit t-plan v)
+                  le-pos (order-item-le-lit item v)
+                  ge-neg (lit-not (order-item-le-lit item (dec' (-' v))))]
+              (pb/emit-clause! ctx [tv (lit-not le-pos) (lit-not ge-neg)]))))))
 
     ;; General fallback: a >= e, a >= -e, (a <= e \/ a <= -e)
     (do
@@ -5477,10 +5967,10 @@
                 di (clojure.core/nth durations i) dj (clojure.core/nth durations j)]
             ;; Skip if either task is definitely zero-duration or already separated
             (when (and (pos? di-hi) (pos? dj-hi)
-                       (clojure.core/> (clojure.core/+ si-hi di-hi) sj-lo)
-                       (clojure.core/> (clojure.core/+ sj-hi dj-hi) si-lo))
-              (let [i-before-j? (clojure.core/<= (clojure.core/+ si-lo di-lo) sj-hi)
-                    j-before-i? (clojure.core/<= (clojure.core/+ sj-lo dj-lo) si-hi)
+                       (clojure.core/> (+' si-hi di-hi) sj-lo)
+                       (clojure.core/> (+' sj-hi dj-hi) si-lo))
+              (let [i-before-j? (clojure.core/<= (+' si-lo di-lo) sj-hi)
+                    j-before-i? (clojure.core/<= (+' sj-lo dj-lo) si-hi)
                     zero-guards (cond-> []
                                   (clojure.core/<= di-lo 0) (conj (pb/reify-formula (->FDRel :<= di 0) ctx :pos))
                                   (clojure.core/<= dj-lo 0) (conj (pb/reify-formula (->FDRel :<= dj 0) ctx :pos)))]
@@ -5504,16 +5994,16 @@
   "Return a symbolic literal (or boolean) `act` in :neg polarity meaning:
    (start <= t and start + dur > t) => act.
    Uses 1 single ternary clause (or 0 aux vars!) when start is order-encoded & dur is constant."
-  [ctx start dur ^long t]
+  [ctx start dur t]
   (b/cond
     :let [{:keys [domains plans]} (fd-ctx ctx)
           d-lin (flatten-linear-expr dur domains)
           d-const? (and (empty? (:var-coeffs d-lin)) (empty? (:bool-terms d-lin)))]
     (and d-const? (contains? plans start) (contains? (:encodings (get plans start)) :order))
-    (let [d (long (:offset d-lin))
+    (let [d (:offset d-lin)
           s-plan (get plans start)
           le-t (order-le-lit s-plan t)
-          gt-td (order-gt-lit s-plan (clojure.core/- t d))]
+          gt-td (order-gt-lit s-plan (-' t d))]
       (cond
         (or (false? le-t) (false? gt-td)) false
         (true? le-t) gt-td
@@ -5549,20 +6039,20 @@
                 dyi (clojure.core/nth dys i) dyj (clojure.core/nth dys j)]
             ;; Skip if any rect has zero size or is guaranteed non-overlapping
             (when (and (pos? dxi-hi) (pos? dyi-hi) (pos? dxj-hi) (pos? dyj-hi)
-                       (clojure.core/> (clojure.core/+ xi-hi dxi-hi) xj-lo)
-                       (clojure.core/> (clojure.core/+ xj-hi dxj-hi) xi-lo)
-                       (clojure.core/> (clojure.core/+ yi-hi dyi-hi) yj-lo)
-                       (clojure.core/> (clojure.core/+ yj-hi dyj-hi) yi-lo))
+                       (clojure.core/> (+' xi-hi dxi-hi) xj-lo)
+                       (clojure.core/> (+' xj-hi dxj-hi) xi-lo)
+                       (clojure.core/> (+' yi-hi dyi-hi) yj-lo)
+                       (clojure.core/> (+' yj-hi dyj-hi) yi-lo))
               (let [disjuncts
                     (cond-> []
                       (clojure.core/<= dxi-lo 0) (conj (->FDRel :<= dxi 0))
                       (clojure.core/<= dyi-lo 0) (conj (->FDRel :<= dyi 0))
                       (clojure.core/<= dxj-lo 0) (conj (->FDRel :<= dxj 0))
                       (clojure.core/<= dyj-lo 0) (conj (->FDRel :<= dyj 0))
-                      (clojure.core/<= (clojure.core/+ xi-lo dxi-lo) xj-hi) (conj (->FDRel :<= (+ xi dxi) xj))
-                      (clojure.core/<= (clojure.core/+ xj-lo dxj-lo) xi-hi) (conj (->FDRel :<= (+ xj dxj) xi))
-                      (clojure.core/<= (clojure.core/+ yi-lo dyi-lo) yj-hi) (conj (->FDRel :<= (+ yi dyi) yj))
-                      (clojure.core/<= (clojure.core/+ yj-lo dyj-lo) yi-hi) (conj (->FDRel :<= (+ yj dyj) yi)))]
+                      (clojure.core/<= (+' xi-lo dxi-lo) xj-hi) (conj (->FDRel :<= (+ xi dxi) xj))
+                      (clojure.core/<= (+' xj-lo dxj-lo) xi-hi) (conj (->FDRel :<= (+ xj dxj) xi))
+                      (clojure.core/<= (+' yi-lo dyi-lo) yj-hi) (conj (->FDRel :<= (+ yi dyi) yj))
+                      (clojure.core/<= (+' yj-lo dyj-lo) yi-hi) (conj (->FDRel :<= (+ yj dyj) yi)))]
                 (case (clojure.core/count disjuncts)
                   0 (pb/ctx-unsat! ctx)
                   1 (pb/post-formula (first disjuncts) ctx :pos)
@@ -5578,26 +6068,31 @@
                                {:idx i
                                 :x (clojure.core/nth xs i) :y (clojure.core/nth ys i)
                                 :dx (clojure.core/nth dxs i) :dy (clojure.core/nth dys i)
-                                :x-lo x-lo :x-end (clojure.core/+ x-hi dx-hi)
-                                :y-lo y-lo :y-end (clojure.core/+ y-hi dy-hi)}))]
+                                :x-lo x-lo :x-end (+' x-hi dx-hi)
+                                :y-lo y-lo :y-end (+' y-hi dy-hi)}))]
       (when (clojure.core/>= (clojure.core/count active-rects) 3)
         (let [x-min (apply min (map :x-lo active-rects))
               x-max (apply max (map :x-end active-rects))
               y-min (apply min (map :y-lo active-rects))
               y-max (apply max (map :y-end active-rects))
-              w (clojure.core/- x-max x-min)
-              h (clojure.core/- y-max y-min)]
-          (when (and (pos? w) (pos? h) (clojure.core/<= (clojure.core/* w h) diffn-grid-area-limit))
+              w (-' x-max x-min)
+              h (-' y-max y-min)
+              span-vals (fn [lo hi]
+                          (loop [acc (transient []), p lo]
+                            (if (clojure.core/< p hi)
+                              (recur (conj! acc p) (inc' p))
+                              (persistent! acc))))]
+          (when (and (pos? w) (pos? h) (clojure.core/<= (*' w h) diffn-grid-area-limit))
             (let [cov-x (into {}
                               (for [{:keys [idx x dx x-lo x-end]} active-rects
-                                    px (range x-lo x-end)]
+                                    px (span-vals x-lo x-end)]
                                 [[idx px] (task-active-at-time-lit ctx x dx px)]))
                   cov-y (into {}
                               (for [{:keys [idx y dy y-lo y-end]} active-rects
-                                    py (range y-lo y-end)]
+                                    py (span-vals y-lo y-end)]
                                 [[idx py] (task-active-at-time-lit ctx y dy py)]))]
-              (doseq [px (range x-min x-max)
-                      py (range y-min y-max)]
+              (doseq [px (span-vals x-min x-max)
+                      py (span-vals y-min y-max)]
                 (let [occ-lits (into []
                                      (keep (fn [{:keys [idx x-lo x-end y-lo y-end]}]
                                              (when (and (clojure.core/<= x-lo px) (clojure.core/< px x-end)
@@ -5623,7 +6118,9 @@
               (false? act-lit) [ts const-acc]
               :else
               (let [r-lin (flatten-linear-expr res-expr domains)
-                    {:keys [terms offset]} (linear->pb-terms ctx r-lin :<= :neg)]
+                    ;; Positive polarity for r-lin <= ... ensures positive terms use :neg (b => l)
+                    ;; and negative terms use :pos (l => b), so demand is never undercounted.
+                    {:keys [terms offset]} (linear->pb-terms ctx r-lin :<= :pos)]
                 (if (true? act-lit)
                   [(into ts terms) (+' const-acc offset)]
                   ;; res_i * act_i = offset * act_i + sum_k w_k * (act_i /\ l_k)
@@ -5672,23 +6169,25 @@
                        :start (clojure.core/nth starts i) :s-lo s-lo :s-hi s-hi
                        :dur (clojure.core/nth durations i) :d-lo d-lo :d-hi d-hi
                        :res (clojure.core/nth resources i) :r-lo r-lo :r-hi r-hi
-                       :end-hi (clojure.core/+ s-hi d-hi)}))]
+                       :end-hi (+' s-hi d-hi)}))]
     (when (seq tasks)
       (let [t-min (apply min (map :s-lo tasks))
             t-max (apply max (map :end-hi tasks))
-            horizon (clojure.core/- t-max t-min)]
+            horizon (-' t-max t-min)]
         (if (clojure.core/<= horizon cumulative-time-horizon-limit)
           ;; Time-indexed decomposition (strong propagation with order encoding + native PB/card)
-          (doseq [t (range t-min t-max)]
-            (let [active (filterv (fn [{:keys [s-lo end-hi]}]
-                                    (and (clojure.core/<= s-lo t) (clojure.core/< t end-hi)))
-                                  tasks)
-                  max-load (reduce +' 0 (map :r-hi active))]
-              (when (clojure.core/> max-load cap-lo)
-                (let [pairs (mapv (fn [{:keys [start dur res]}]
-                                    [res (task-active-at-time-lit ctx start dur t)])
-                                  active)]
-                  (post-weighted-active-sum-le! ctx pairs capacity)))))
+          (loop [t t-min]
+            (when (clojure.core/< t t-max)
+              (let [active (filterv (fn [{:keys [s-lo end-hi]}]
+                                      (and (clojure.core/<= s-lo t) (clojure.core/< t end-hi)))
+                                    tasks)
+                    max-load (reduce +' 0 (map :r-hi active))]
+                (when (clojure.core/> max-load cap-lo)
+                  (let [pairs (mapv (fn [{:keys [start dur res]}]
+                                      [res (task-active-at-time-lit ctx start dur t)])
+                                    active)]
+                    (post-weighted-active-sum-le! ctx pairs capacity))))
+              (recur (inc' t))))
           ;; Event-point decomposition for huge horizons (> 1000): O(n^2) size independent of horizon!
           (doseq [tj tasks]
             (let [sj (:start tj)
@@ -5724,7 +6223,7 @@
     (mapv #(->BitLit (:var plan) %) (range (long (:nbits plan))))
     (let [lo (dom-min (:dom plan))
           hi (dom-max (:dom plan))
-          span (clojure.core/- hi lo)
+          span (-' hi lo)
           nbits (max 1 (pb/bit-length span))
           bs (vec (repeatedly nbits #(pb/fresh-aux! ctx)))
           bit-terms (mapv (fn [j] [(pb/pow2 j) (clojure.core/nth bs j)]) (range nbits))
@@ -6002,6 +6501,33 @@
     (throw (ex-info "Negated/reified value-precede is not supported" {:constraint this})))
   (reify-formula [this _ctx _polarity]
     (throw (ex-info "Reified value-precede is not supported" {:constraint this}))))
+
+(defn- validate-and-collect-fd-arith! [expr ctx]
+  (let [{:keys [domains]} (fd-ctx ctx)
+        lin (flatten-linear-expr expr domains)]
+    (doseq [[_ bexpr] (:bool-terms lin)]
+      (pb/record-formula-user-bools! bexpr ctx))))
+
+(extend-protocol pb/IUserBoolCollector
+  DomainDecl
+  (record-formula-user-bools! [this _ctx]
+    (reject-decl-in-bool-pos! this))
+  BoolDecl
+  (record-formula-user-bools! [this _ctx]
+    (reject-decl-in-bool-pos! this))
+  FDRel
+  (record-formula-user-bools! [this ctx]
+    (validate-and-collect-fd-arith! (:lhs this) ctx)
+    (validate-and-collect-fd-arith! (:rhs this) ctx))
+  FDMember
+  (record-formula-user-bools! [this ctx]
+    (validate-and-collect-fd-arith! (:expr this) ctx))
+  FDCount
+  (record-formula-user-bools! [this ctx]
+    (doseq [e (:exprs this)]
+      (validate-and-collect-fd-arith! e ctx))
+    (validate-and-collect-fd-arith! (:val this) ctx)
+    (validate-and-collect-fd-arith! (:cnt this) ctx)))
 
 ;; Participate in zero-Tseitin guarded PB inside (IMP p (fd/<= ...)) and (OR p (fd/< ...))!
 ;; Return nil for 2-var order-encoded differences so they lower to pure ternary order clauses.
@@ -6557,10 +7083,12 @@
 (defn- compile-fd-problem [raw-items opts]
   (b/cond
     :let [items (if (sequential? raw-items) raw-items [raw-items])
-          obj-sense (cond (:minimize opts) :min
-                          (:maximize opts) :max
+          obj-sense (cond (some? (:minimize opts)) :min
+                          (some? (:maximize opts)) :max
                           :else nil)
-          obj-expr (or (:minimize opts) (:maximize opts))
+          obj-expr (cond (some? (:minimize opts)) (:minimize opts)
+                         (some? (:maximize opts)) (:maximize opts)
+                         :else nil)
           stage1 (preprocess-stage1 items obj-expr opts)]
     (:unsat? stage1) {:unsat? true}
     :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars declared-bool-vars bool-vars]} stage1
@@ -6573,12 +7101,14 @@
                            [v (plan-var-encoding v info (get usage v))]))
           user-fd-vars (into [] (keep (fn [[v info]] (when (:user? info) v))) domains)
           ctx (pb/make-compile-ctx {:domains domains :plans plans})]
-    ;; Record all declared & graph bool vars so even unconstrained/isolated vars appear in solutions
+    ;; Record all declared, graph, and formula-referenced bool vars so even unconstrained/guarded vars appear in solutions
     :do (binding [*known-bool-vars* bool-vars]
           (doseq [dbv declared-bool-vars]
             (pb/record-user-bool! ctx dbv))
           (doseq [gbv graph-bool-vars]
             (pb/record-user-bool! ctx gbv))
+          (doseq [bv bool-vars]
+            (pb/record-user-bool! ctx bv))
           (doseq [[_ plan] plans]
             (emit-domain-axioms! ctx plan))
           (doseq [c constraints]
@@ -6661,13 +7191,18 @@
                    user-bools)]
     (persistent! m2)))
 
+(def ^:private valid-graph-encodings #{:auto :eager :lazy})
+
 (defn- normalize-fd-opts [opts]
-  (let [m (cond
-            (nil? opts) {}
-            (integer? opts) {:timeout opts}
-            (map? opts) opts
-            :else (throw (ex-info "Invalid fd/solve options" {:opts opts})))]
-    (pb/resolve-timeout-spec m)
+  (let [m (pb/validate-solver-opts! opts)]
+    (when (some? (:graph-encoding m))
+      (let [ge (:graph-encoding m)]
+        (when-not (contains? valid-graph-encodings ge)
+          (throw (ex-info (str "Unknown :graph-encoding " (pr-str ge)
+                               "; expected :auto, :eager, or :lazy")
+                          {:option :graph-encoding
+                           :value ge
+                           :supported valid-graph-encodings})))))
     m))
 
 ;; ---------------------------------------------------------------------------
@@ -6726,9 +7261,12 @@
              n-aux-sat (clojure.core/count (filter pb/aux-var? vars))
              enc-counts (frequencies
                           (map (fn [[_ plan]]
-                                 (if (clojure.core/> (clojure.core/count (:encodings plan)) 1)
-                                   :direct+order
-                                   (:primary plan)))
+                                 (let [encs (:encodings plan)]
+                                   (cond
+                                     (clojure.core/<= (clojure.core/count encs) 1) (:primary plan)
+                                     (and (contains? encs :direct) (contains? encs :order)) :direct+order
+                                     (and (contains? encs :direct) (contains? encs :binary)) :direct+binary
+                                     :else (:primary plan))))
                                plans))
              n-lazy (clojure.core/count lazy-graphs)]
          (cond-> (assoc base
@@ -6838,12 +7376,12 @@
   ([^FDGraphConstraint c sol]
    (when sol
      {:nodes (into #{}
-                   (keep (fn [{:keys [node var]}]
-                           (when (true? (get sol var)) node)))
+                   (comp (filter #(true? (get sol (:var %))))
+                         (map :node))
                    (:nodes c))
       :edges (into []
-                   (keep (fn [{:keys [init var]}]
-                           (when (true? (get sol var)) init)))
+                   (comp (filter #(true? (get sol (:var %))))
+                         (map :init))
                    (:edges c))})))
 
 (defn subgraphs
@@ -6872,8 +7410,8 @@
   ([^FDGraphConstraint c sol]
    (when sol
      (let [sel-nodes (into #{}
-                           (keep (fn [{:keys [node var]}]
-                                   (when (true? (get sol var)) node)))
+                           (comp (filter #(true? (get sol (:var %))))
+                                 (map :node))
                            (:nodes c))
            sel-edges (filterv (fn [{:keys [var]}] (true? (get sol var))) (:edges c))
            covered (reduce (fn [s {:keys [src dest]}] (-> s (conj src) (conj dest)))

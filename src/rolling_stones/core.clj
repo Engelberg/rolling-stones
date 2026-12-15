@@ -102,26 +102,24 @@
                     {:opt opt-key :objective obj}))))
 
 (defn- normalize-core-opts [opts int-mode?]
-  (pb/resolve-timeout-spec opts)
-  (when (and (some? (:minimize opts)) (some? (:maximize opts)))
-    (throw (ex-info "Cannot specify both :minimize and :maximize"
-                    {:minimize (:minimize opts) :maximize (:maximize opts)})))
-  (cond-> opts
-    (some? (:minimize opts))
-    (assoc :minimize (normalize-core-objective :minimize (:minimize opts) int-mode?))
-    (some? (:maximize opts))
-    (assoc :maximize (normalize-core-objective :maximize (:maximize opts) int-mode?))))
+  (let [opts (pb/validate-solver-opts! opts)]
+    (cond-> opts
+      (some? (:minimize opts))
+      (assoc :minimize (normalize-core-objective :minimize (:minimize opts) int-mode?))
+      (some? (:maximize opts))
+      (assoc :maximize (normalize-core-objective :maximize (:maximize opts) int-mode?)))))
 
 (defn- ->opts
   ([timeout-or-opts int-mode?]
    (cond
      (nil? timeout-or-opts) {}
      (map? timeout-or-opts) (normalize-core-opts timeout-or-opts int-mode?)
-     :else {:timeout timeout-or-opts}))
+     :else (pb/validate-solver-opts! timeout-or-opts)))
   ([timeout timeout-atom _int-mode?]
-   (cond-> {}
-     timeout (assoc :timeout timeout)
-     timeout-atom (assoc :timeout-atom timeout-atom))))
+   (pb/validate-solver-opts!
+     (cond-> {}
+       (some? timeout) (assoc :timeout timeout)
+       (some? timeout-atom) (assoc :timeout-atom timeout-atom)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Specs

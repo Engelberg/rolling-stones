@@ -2,9 +2,16 @@
 
 ## 2.0.0
 
-* Major upgrade including pseudo-boolean and constraint solving. Sat solvers have also been improved with reification of exactly/at-least/at-most constraints and optional branching strategies.
-* Much of the underlying solving has been moved to the sat.clj namespace, but core.clj is still the home of the primary API for the sat solvers.
-* fd is the namespace for the constraint solver.
+* Major upgrade adding finite-domain constraint programming (`rolling-stones.fd`), fixed-width bitvectors (`rolling-stones.bv`), and a Pseudo-Boolean compilation engine (`rolling-stones.pb`).
+* SAT solvers (`rolling-stones.core`) now support weighted maps on `at-most`, `at-least`, `exactly`, `:minimize`/`:maximize` optimization (including optimal solution enumeration), nested/reified cardinality and PB constraints, `IF-ELSE`/`COND` builders, `:timeout-on-conflicts`, `:allow-suboptimal?`, and phase selection `:strategy` options.
+* Much of the shared formula/constraint data model moved to `rolling-stones.sat`, while `rolling-stones.core` remains the primary API for SAT solving.
+
+### Migration from 1.0.3
+
+* **`rolling-stones.core/*timeout-on-conflicts*` moved:** The dynamic var now lives at `rolling-stones.sat/*timeout-on-conflicts*`. Prefer the per-call `:timeout-on-conflicts` solver option (e.g., `(sat/solve clauses {:timeout-on-conflicts 1000})`), which is mutually exclusive with `:timeout`.
+* **Removed low-level CNF conversion APIs:** `CNF`, `encode-cnf`, `formula->cnf`, and `encode-constraint` were removed from `rolling-stones.core` when the Tseitin encoder was replaced by the polarity-aware compilation pipeline in `rolling-stones.pb`. For programmatic compilation or custom Boolean constraints, use `rolling-stones.pb/IBooleanFormula` (`post-formula`, `reify-formula`), `rolling-stones.pb/compile-symbolic-pb`, and `rolling-stones.pb/compiled->int-ir`.
+* **Record classes and constructors moved to `rolling-stones.sat`:** `Constraint`, `Not`, `And`, `Or`, `Xor`, `Imp`, and `Iff` (along with their `->Record` / `map->Record` constructors and JVM classes `rolling_stones.sat.*`) are now defined in `rolling-stones.sat` rather than `rolling-stones.core`. Update any direct `:import`s, constructor calls, `instance?`/`type` checks, or persisted EDN record literals (e.g., `#rolling_stones.core.Not{...}` -> `#rolling_stones.sat.Not{...}`). Prefer the public constructors (`!`, `NOT`, `AND`, `OR`, `XOR`, `IMP`, `IFF`, `at-most`, `at-least`, `exactly`) and predicates (`not?`, `and?`, `or?`, `xor?`, `imp?`, `iff?`, `formula?`, `constraint?`) in `rolling-stones.core`.
+* **`temporary?` semantics:** `rolling-stones.core/temporary?` now identifies compiler-generated auxiliary variables (`AuxVar`) rather than symbols whose name begins with `"temp"`, so user variables such as `'temperature` are no longer filtered from solutions.
 
 ## 1.0.3
 

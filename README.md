@@ -12,7 +12,7 @@ New to version 2.0: Rolling Stones can also solve many types of constraint progr
 
 ## Usage
 
-Rolling Stones currently requires Clojure 1.9 alpha 14 or higher.
+Rolling Stones currently requires Clojure 1.9 or higher.
 
 ```
 [rolling-stones "2.0.0"]
@@ -211,7 +211,7 @@ I find that 90% of the time, I want to build up a set of all the true variables 
 
 ```clojure
 ; Collect all the true variables into a set
-(def true-set (true-integer-variables [1 -2 -3]))
+(def true-set (sat/true-integer-variables [1 -2 -3]))
 
 ; Test if a specific variable is true
 => (contains? true-set 1)
@@ -288,7 +288,7 @@ Again, there is a convenience function to collect the true symbolic variables in
 
 ```clojure
 ; Collect all the true variables into a set
-(def true-set (true-symbolic-variables [:p (! :q) (! :r)]))
+(def true-set (sat/true-symbolic-variables [:p (! :q) (! :r)]))
 
 ; or you can use Clojure's functions to accomplish the same thing
 (def true-set (into #{} (filter sat/positive?) [:p (! :q) (! :r)]))
@@ -384,7 +384,9 @@ The rolling-stones.fd namespace (fd stands for "finite domain") is the home for 
 
 ### Setting up the bounds for your variables
 
-As with the other rolling-stones functions, variables in fd can be represented by any Clojure data. Most commonly, your variables will be symbols (e.g., :x), or coordinates (e.g, [5 7], or vectors representing subscripted variables (e.g., [:a 1] denoting a_1), but it's totally up to you what you choose to be your variables.
+As with the other rolling-stones functions, variables in `fd` can be represented by almost any Clojure data. Most commonly, your variables will be keywords (e.g., `:x`), symbols (e.g., `'x`), coordinates (e.g., `[5 7]`), or vectors representing subscripted variables (e.g., `[:a 1]` denoting `a_1`).
+
+> **Reserved variable keys:** Numbers, booleans (`true`/`false`), `nil`, and rolling-stones formula, expression, or constraint records cannot be declared as `fd` variable keys, because integers denote numeric constants in arithmetic expressions and booleans denote logical constants. For integer-indexed variables, use keywords or tagged vectors such as `[:x 1]`. Also, a given key cannot be used as both an FD integer variable and a Boolean variable in the same model.
 
 To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which are rolling-stones' most sophisticated solvers. They process symbolic formulas similarly to `sat/solve-symbolic-formula` and `sat/solutions-symbolic-formula`, respectively, but they can handle constraints on integer variables as well as Booleans.
 
@@ -406,7 +408,14 @@ A simple example (find all pairs of integers 1 to 5 that sum to 7):
 ({:x 5, :y 2} {:x 4, :y 3} {:x 3, :y 4} {:x 2, :y 5})
 ```
 
-Notice that the solver returns maps from the variables to their solved values. These comparators and operators handle nested expressions and any mix of variables and integer values. For example, if you wanted to express the constraint of 2*x + y = 8, you'd write that as `(fd/= (fd/+ (fd/* 2 :x) :y) 8)`
+Notice that the solver returns maps from the variables to their solved values. These comparators and operators handle nested expressions and any mix of variables and integer values. For example, if you wanted to express the constraint of `2*x + y = 8`, you'd write that as `(fd/= (fd/+ (fd/* 2 :x) :y) 8)`.
+
+> **Partial operations (`fd/quot`, `fd/rem`, `fd/mod`, `fd/pow`, `fd/nth`):** At top level (or inside a raw arithmetic optimization objective or non-reifiable global constraint), partial operations require valid operands — nonzero divisors for `quot`/`rem`/`mod`, non-negative exponents for `pow`, and in-bounds indices for `nth`. When a partial operation appears inside a Boolean connective such as `IMP`, `OR`, `IF-ELSE`, or `NOT`, or inside a Boolean formula converted to 0/1 (implicitly or via `fd/bool->int`), its definedness condition is scoped to the enclosing atomic FD relation (relational semantics: an undefined relation evaluates to `false` / `0`), so guards protect partial operations as expected:
+> ```clojure
+> => (fd/solutions [(fd/in :x 0 1)
+>                   (IMP (fd/!= :x 0) (fd/= (fd/quot 1 :x) 1))])
+> ({:x 0} {:x 1})
+> ```
 
 ### Booleans as integer variables
 
@@ -480,6 +489,34 @@ More commonly, you'll take advantage of comparators returning Boolean variables 
 ```
 
 When working with Boolean variables and comparator outputs in fd's solvers, all formula building constructors and the logical constraints `exactly`, `at-least`, and `at-most` behave exactly as they did in core's solvers.
+
+### Negating and reifying FD constraints
+
+Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct negation** means wrapping a top-level constraint in `NOT` (or `!`), whereas **reification** means introducing a Boolean truth value for the constraint so it can appear inside `IMP`, `OR`, `IFF`, `XOR`, `IF-ELSE`, `at-most`/`at-least`/`exactly`, or arithmetic via `fd/bool->int`. Constraints that support neither must be posted as positive top-level constraints (or inside a top-level `AND`).
+
+| Construct | Direct negation | Reification |
+| :--- | :---: | :---: |
+| FD relations (`=`, `!=`, `<`, `<=`, `>`, `>=`), `member`, `count`, `increasing`/`decreasing` variants, `sliding-sum` | Yes | Yes |
+| `table-in`, `table-notin`, `lex<`, `lex<=` | Yes | No |
+| `all-different`, `all-different-except-0`, `cardinality`, `element`, `disjunctive`, `diffn`, `cumulative` | No | No |
+| Graph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`), `circuit`, `subcircuit`, `regular`, `nvalue`, `assignment`, `value-precede`, `value-precede-chain` | No | No |
+
+```clojure
+;; Direct negation of a negatable constraint (equivalent to (fd/lex< [:c :d] [:a :b]))
+=> (fd/solve [(fd/in-all [:a :b :c :d] 0 1)
+              (NOT (fd/lex<= [:a :b] [:c :d]))])
+{:a 1, :b 1, :c 0, :d 1}
+
+;; Reifying a constraint inside an implication
+=> (fd/solutions [(fd/in :x 1 3)
+                  (fd/bool :restricted)
+                  (IMP :restricted (fd/member :x #{1 3}))])
+({:x 1, :restricted false}
+ {:x 3, :restricted false}
+ {:x 2, :restricted false}
+ {:x 3, :restricted true}
+ {:x 1, :restricted true})
+```
 
 ### Working with FD solutions
 
@@ -719,7 +756,7 @@ rolling-stones.fd/nth
    `coll` may contain integer constants and/or FD variables/expressions.
 ```
 
-Both perform variable-indexed lookup into a sequence `coll` (of integer constants, FD variables, or expressions): `element` is a relational constraint asserting `coll[idx] = val`, whereas `nth` returns an expression you can nest directly inside `fd/+`, `fd/=`, or `:minimize`/`:maximize`. Both use 0-based indexing by default (pass `{:base 1}` for 1-based).
+Both perform variable-indexed lookup into a sequence `coll` (of integer constants, FD variables, or expressions): `element` is a relational constraint asserting `coll[idx] = val`, whereas `nth` returns an expression you can nest directly inside `fd/+`, `fd/=`, or `:minimize`/`:maximize`. Both use 0-based indexing by default (pass `{:base 1}` for 1-based). When `fd/nth` appears inside a guarded Boolean formula such as `(IMP (fd/= :x 0) (fd/= (fd/nth [5] :x) 5))`, its in-bounds requirement is scoped to the enclosing atomic relation so out-of-bounds indices are safely guarded.
 
 **Good for:** Distance/cost matrix lookups in routing and TSP, mapping chosen options to prices or weights, dynamic array indexing, and warehouse/facility location problems.
 
@@ -929,7 +966,7 @@ rolling-stones.fd/scalar-product
 To accommodate different modeling styles, `fd/scalar-product` can accept its coefficient in three different ways. These all mean exactly the same thing (`3*apples + 5*bananas + 9*cherries`):
 
 - `(fd/scalar-product {:apples 3, :bananas 5, :cherries 9})`
-- `(fd/scalar-product [[3 :apples] [5 :bananas] [9 :cherries]`
+- `(fd/scalar-product [[3 :apples] [5 :bananas] [9 :cherries]])`
 - `(fd/scalar-product [3 5 9] [:apples :bananas :cherries])`
 
 Recall that the core namespace :minimize/:maximize keywords can take a weighted map, but fd's :minimize/:maximize keywords require a single expression. `scalar-product` is a convenient way to convert a weighted map into an expression so it can be a target for optimization in fd. Compare:
@@ -1155,7 +1192,7 @@ rolling-stones.fd/automaton-intersect
      - `:directed` — `false` (default, undirected) or `true` (directed)
      - `:multigraph` — `false` (default) or `true` (allow parallel edges with distinguishing third elements/attribute maps)
      - `:spanning` — `false` (default), `true` (all nodes must be included), or a collection/set of required nodes
-     - `:node-var-fn` / `:edge-var-fn` — optional functions to customize the Boolean variables associated with the nodes and edges (useful, e.g., when combining two subgraphs over the same underlying graph)
+     - `:node-var-fn` / `:edge-var-fn` — optional functions to customize the Boolean variables associated with the nodes and edges (useful, e.g., when combining two subgraphs over the same underlying graph, or when node/edge labels are booleans, `nil`, or formula records, which cannot be used directly as decision keys — e.g. `:node-var-fn #(vector :node %)`). If your graph uses integer node labels such as `[[1 2] [2 3]]`, they work directly as graph decision variables, but bare integers inside FD arithmetic expressions still denote numeric constants; pass `:node-var-fn #(vector :node %)` (or wrap each variable with `fd/bool->int`) if you want to sum numeric node variables in arithmetic.
    - Helper functions let you inspect variables before solving (`fd/node-vars`, `fd/edge-vars`, `fd/graph-vars`) and cleanly extract the selected subgraph afterward (`fd/subgraph`, `fd/subgraphs`, and `fd/subgraph-inits` for feeding straight into `(apply uber/graph ...)`).
 2. **Successor-variable cycle constraints (`circuit`, `subcircuit`)** model single-cycle routing using FD integer variables where `succs[i]` gives the next node visited after node `i`.
 
@@ -1179,7 +1216,7 @@ Ensures the selected nodes and edges form a single connected subgraph (or strong
 **Good for:** Network design and reliability, Steiner subgraphs, territory/districting problems (requiring each region to be contiguous), and logic puzzles like Nurikabe, Yin-Yang, or Heyawake where shaded or unshaded cells must remain connected.
 
 ```clojure
-;; Minimum-cost connected subgraph joining :a and :c (detour via :d costs 4 vs 5 direct)
+;; Minimum-cost connected subgraph joining :a and :c (:a -> :d -> :b -> :c costs 4 vs 5 via :a -> :b -> :c)
 => (let [g [[:a :b] [:b :c] [:c :d] [:a :d] [:b :d]]
          c (fd/connected g {:spanning #{:a :c}})]
      (fd/subgraph
@@ -1389,8 +1426,8 @@ Version 2.0 was inspired by my experience with the Picat programming language, a
 
 * Neng-Fa Zhou & Hakan Kjellerstrand, [*Optimizing SAT Encodings for Arithmetic Constraints*](https://doi.org/10.1007/978-3-319-66158-2_43) (CP 2017) -- PicatSAT's binary/log arithmetic encodings, common subexpression elimination, and circuit optimizations.
 * Neng-Fa Zhou, [*In Pursuit of an Efficient SAT Encoding for the Hamiltonian Cycle Problem*](https://doi.org/10.1007/978-3-030-58475-7_34) (CP 2020) -- graph preprocessing and distance-based cycle encodings.
-* Naoyuki Tamura, Akiko Taga, Satoshi Kitagawa & Mutsunori Banbara, [*Compiling Finite Linear CSP into SAT*](https://doi.org/10.1007/s10601-008-9060-3) (*Constraints* 14(2), 2009; originally CP 2006) -- Sugar's order encoding for finite-domain linear constraints.
-* Amit Metodi & Michael Codish, [*Compiling Finite Domain Constraints to SAT with BEE*](https://arxiv.org/abs/1206.3883) (*TPLP* 2012; extended version [arXiv:1308.3937](https://arxiv.org/abs/1308.3937)) -- hybrid SAT encodings and modeling-level constraint simplification.
+* Naoyuki Tamura, Akiko Taga, Satoshi Kitagawa & Mutsunori Banbara, [*Compiling Finite Linear CSP into SAT*](https://doi.org/10.1007/s10601-008-9061-0) (*Constraints* 14(2), 2009; originally CP 2006) -- Sugar's order encoding for finite-domain linear constraints.
+* Amit Metodi & Michael Codish, [*Compiling Finite Domain Constraints to SAT with BEE*](https://arxiv.org/abs/1206.3883) (*TPLP* 2012), and the extended version by Michael Codish, Yoav Fekete & Amit Metodi ([arXiv:1308.3937](https://arxiv.org/abs/1308.3937)) -- hybrid SAT encodings and modeling-level constraint simplification.
 
 Several API ergonomics (including regex-to-automaton compilation via `fd/string->automaton`) were also inspired by Alex Engelberg's [Loco](https://github.com/aengelberg/loco) constraint programming library for Clojure.
 

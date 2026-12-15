@@ -1,7 +1,10 @@
 (ns rolling-stones.bv-test
   (:require [clojure.test :refer :all]
-            [rolling-stones.core :refer [! NOT AND OR XOR IMP IFF at-most exactly]]
-            [rolling-stones.bv :as bv]))
+            [rolling-stones.core :refer [! NOT AND OR XOR IMP IFF at-most at-least exactly]]
+            [rolling-stones.bv :as bv]
+            [rolling-stones.fd :as fd]))
+
+(defrecord CustomBVKey [name])
 
 (deftest bv-bitwise-ops-test
   (testing "bv/and, bv/or, bv/xor, bv/not verified exhaustively on 3-bit vectors"
@@ -227,3 +230,78 @@
       (is (= (:clauses m) (:clauses st)))
       (is (pos? (:clause-literals st)))
       (is (number? (:compile-ms st))))))
+
+(deftest audit-regression-bv-test
+  (testing "#19: Conflicting bitvector widths and invalid widths are rejected"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Conflicting bitvector width"
+                          (bv/solve [(bv/in :x 4) (bv/in :x 8)] {:maximize :x})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Conflicting bitvector width"
+                          (bv/solve [(bv/in :x 8) (bv/in :x 4)] {:maximize :x})))
+    ;; Identical repeated width declaration is idempotent
+    (is (= {:x 15} (bv/solve [(bv/in :x 4) (bv/in :x 4)] {:maximize :x})))
+    ;; Invalid widths rejected consistently across in, in-all, const
+    (doseq [bad [0 -1 1.5 "4" (inc Integer/MAX_VALUE)]]
+      (is (thrown? clojure.lang.ExceptionInfo (bv/in :x bad)))
+      (is (thrown? clojure.lang.ExceptionInfo (bv/in-all [:x :y] bad)))
+      (is (thrown? clojure.lang.ExceptionInfo (bv/const 1 bad)))))
+
+  (testing "#20: Reserved bitvector variable keys are rejected"
+    (doseq [bad [1 0 -5 true false nil (bv/const 1 4)]]
+      (is (thrown? clojure.lang.ExceptionInfo (bv/in bad 4)))
+      (is (thrown? clojure.lang.ExceptionInfo (bv/in-all [bad] 4)))))
+
+  (testing "#8 & #18: BV rejects nil items, conflicting objectives, and unknown options"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 1"
+                          (bv/solve [(bv/in :x 4) nil (bv/= :x 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :minimize and :maximize"
+                          (bv/solve [(bv/in :x 4)] {:minimize :x :maximize :x})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :opt-strategy"
+                          (bv/solve [(bv/in :x 4)] {:minimize :x :opt-strategy :wrong})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :strategy"
+                          (bv/solve [(bv/in :x 4)] {:strategy :wrong}))))
+
+  (testing "#29: Skipped guarded PB inequality does not turn BV predicates into free Boolean keys"
+    (doseq [pred [(bv/= :x 1) (bv/!= :x 1) (bv/< :x 1) (bv/<= :x 1) (bv/> :x 0) (bv/>= :x 0) (bv/bit :x 0)]]
+      (let [sols (vec (bv/solutions [(bv/in :x 1)
+                                     (IMP false (at-least 1 [pred]))]))]
+        (is (= 2 (count sols)) (str "Expected 2 solutions for " pred))
+        (is (= #{{:x 0} {:x 1}} (set sols)) (str "Unexpected keys/models for " pred))))
+    ;; User bool alongside BV predicate in skipped guard is still retained
+    (let [sols (vec (bv/solutions [(bv/in :x 1)
+                                   (IMP false (at-least 1 [(bv/= :x 1) :flag]))]))]
+      (is (= 4 (count sols)))
+      (is (= #{{:x 0 :flag false} {:x 0 :flag true}
+               {:x 1 :flag false} {:x 1 :flag true}}
+             (set sols))))
+    ;; Nested declaration or arithmetic expression inside skipped guard is rejected
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (bv/solve [(bv/in :x 1) (IMP false (at-least 1 [(bv/in :z 2)]))])))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (bv/solve [(bv/in :x 1) (IMP false (at-least 1 [(bv/+ :x 1)]))])))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (bv/solve [(bv/in :x 1) (IMP false (at-least 1 [(fd/= :x 1)]))])))
+    ;; :minimize false is rejected cleanly as an invalid BV expression
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (bv/solve [(bv/in :x 1)] {:minimize false}))))
+
+  (testing "#35: Cross-namespace library records rejected as BV keys; ordinary user records allowed"
+    (is (thrown? clojure.lang.ExceptionInfo (bv/in (fd/= :x 1) 2)))
+    (is (thrown? clojure.lang.ExceptionInfo (bv/in (fd/+ :x 1) 2)))
+    (let [k (->CustomBVKey :a)]
+      (is (= {k 3} (bv/solve [(bv/in k 2)] {:maximize k})))))
+
+  (testing "#39: Skipped guarded PB inequality validates BV predicate operands without emitting clauses"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"bv/bit index out of bounds"
+                          (bv/solve [(bv/in :x 1) (IMP false (at-least 1 [(bv/bit :x 30)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared bitvector variable"
+                          (bv/solve [(bv/in :x 1) (IMP false (at-least 1 [(bv/= :typo 1)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bitvector width mismatch"
+                          (bv/solve [(bv/in :x 4) (bv/in :y 8)
+                                     (IMP false (at-least 1 [(bv/= :x :y)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"bv/slice out of bounds"
+                          (bv/solve [(bv/in :x 4)
+                                     (IMP false (at-least 1 [(bv/= (bv/slice :x 0 8) 0)]))])))
+    ;; Valid skipped guard still emits zero clauses
+    (let [st (bv/stats [(bv/in :x 4) (IMP false (at-least 1 [(bv/= :x 1)]))])]
+      (is (= 0 (:clauses st)))
+      (is (= 0 (:pb-constraints st))))))

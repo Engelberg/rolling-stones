@@ -43,13 +43,13 @@
   [x]
   (sat/pb-constraint? x))
 
-(defrecord AuxVar [id])
+(def ->AuxVar sat/->AuxVar)
+(def map->AuxVar sat/map->AuxVar)
 
 (defn aux-var?
   "Returns true if x is an internal auxiliary variable introduced during compilation."
   [x]
-  (let [v (if (sat/not? x) (:literal x) x)]
-    (instance? AuxVar v)))
+  (sat/aux-var? x))
 
 ;; ---------------------------------------------------------------------------
 ;; Numeric & Sat4j boundary helpers
@@ -139,6 +139,10 @@
        :imported-units (.getImportedUnits stats)})
     (into {} (for [[k v] (.getStat solver)] [(keyword k) v]))))
 
+(def ^:private valid-opt-strategies #{:auto :binary :linear})
+
+(def ^:private max-timeout-ms 4000000000000) ; ~126 years; avoids System/nanoTime arithmetic overflow
+
 (defn resolve-timeout-spec
   "Validate and resolve :timeout / :timeout-on-conflicts options into
    nil, {:mode :ms :limit n}, or {:mode :conflicts :limit n}.
@@ -150,32 +154,166 @@
   (cond
     (some? timeout-on-conflicts)
     (do
-      (when-not (and (integer? timeout-on-conflicts) (pos? (long timeout-on-conflicts)))
-        (throw (ex-info ":timeout-on-conflicts must be a positive integer"
-                        {:timeout-on-conflicts timeout-on-conflicts})))
+      (when-not (and (integer? timeout-on-conflicts)
+                     (pos? timeout-on-conflicts)
+                     (clojure.core/<= timeout-on-conflicts Integer/MAX_VALUE))
+        (throw (ex-info ":timeout-on-conflicts must be a positive 32-bit integer"
+                        {:option :timeout-on-conflicts :value timeout-on-conflicts})))
       {:mode :conflicts :limit (long timeout-on-conflicts)})
 
     (some? timeout)
     (do
-      (when-not (and (integer? timeout) (pos? (long timeout)))
-        (throw (ex-info ":timeout must be a positive integer"
-                        {:timeout timeout})))
+      (when-not (and (integer? timeout)
+                     (pos? timeout)
+                     (if sat/*timeout-on-conflicts*
+                       (clojure.core/<= timeout Integer/MAX_VALUE)
+                       (clojure.core/<= timeout Long/MAX_VALUE)))
+        (throw (ex-info (if sat/*timeout-on-conflicts*
+                          ":timeout (conflicts mode) must be a positive 32-bit integer"
+                          ":timeout must be a positive integer")
+                        {:option :timeout :value timeout})))
       {:mode (if sat/*timeout-on-conflicts* :conflicts :ms)
        :limit (long timeout)})
 
     :else nil))
 
-(defn- configure-timeout! [^ISolver solver timeout-spec]
-  (if timeout-spec
+(defn- resolve-phase-strategy
+  "Resolve a :strategy option (keyword or IPhaseSelectionStrategy instance)
+   into a Sat4j IPhaseSelectionStrategy, or nil."
+  ^IPhaseSelectionStrategy [strategy]
+  (cond
+    (nil? strategy) nil
+    (instance? IPhaseSelectionStrategy strategy) strategy
+    :else
+    (case strategy
+      :positive     (PositiveLiteralSelectionStrategy.)
+      :negative     (NegativeLiteralSelectionStrategy.)
+      :random       (RandomLiteralSelectionStrategy.)
+      :rsat         (RSATPhaseSelectionStrategy.)
+      :rsat-learned (RSATLastLearnedClausesPhaseSelectionStrategy.)
+      :last-learned (PhaseInLastLearnedClauseSelectionStrategy.)
+      :auto-erase   (PhaseCachingAutoEraseStrategy.)
+      (throw (ex-info (str "Unknown :strategy " (pr-str strategy)
+                           "; expected one of :positive, :negative, :random, :rsat, "
+                           ":rsat-learned, :last-learned, :auto-erase, or an IPhaseSelectionStrategy")
+                      {:option :strategy
+                       :value strategy
+                       :supported #{:positive :negative :random :rsat :rsat-learned :last-learned :auto-erase}})))))
+
+(defn validate-opt-strategy!
+  "Validate :opt-strategy value when provided."
+  [opt-strategy]
+  (when (and (some? opt-strategy) (not (contains? valid-opt-strategies opt-strategy)))
+    (throw (ex-info (str "Unknown :opt-strategy " (pr-str opt-strategy)
+                         "; expected one of :auto, :binary, or :linear")
+                    {:option :opt-strategy
+                     :value opt-strategy
+                     :supported valid-opt-strategies})))
+  opt-strategy)
+
+(defn- validate-block-vars!
+  "Validate :block-vars option when supplied (must be a collection of positive 32-bit integers).
+   Returns a vector of distinct int variable IDs, or nil when block-vars is nil."
+  [block-vars]
+  (when (some? block-vars)
+    (when-not (and (coll? block-vars) (not (map? block-vars)) (not (record? block-vars)))
+      (throw (ex-info (str ":block-vars must be a collection of positive 32-bit integers, got "
+                           (pr-str block-vars))
+                      {:option :block-vars :value block-vars})))
+    (vec (distinct
+           (map (fn [v]
+                  (when-not (and (integer? v)
+                                 (pos? v)
+                                 (clojure.core/<= v Integer/MAX_VALUE))
+                    (throw (ex-info (str ":block-vars entries must be positive 32-bit integers, got "
+                                         (pr-str v))
+                                    {:option :block-vars :entry v :block-vars block-vars})))
+                  (int v))
+                block-vars)))))
+
+(defn validate-solver-opts!
+  "Normalize and validate common solver options across core, pb, fd, and bv entry points."
+  [opts]
+  (let [m (cond
+            (nil? opts) {}
+            (integer? opts) {:timeout opts}
+            (map? opts) opts
+            :else (throw (ex-info (str "Invalid solver options: " (pr-str opts)
+                                       "; expected nil, a positive integer timeout, or an options map")
+                                  {:opts opts})))]
+    (resolve-timeout-spec m)
+    (when (and (some? (:minimize m)) (some? (:maximize m)))
+      (throw (ex-info "Cannot specify both :minimize and :maximize"
+                      {:minimize (:minimize m) :maximize (:maximize m)})))
+    (validate-opt-strategy! (:opt-strategy m))
+    (resolve-phase-strategy (:strategy m))
+    (when (some? (:block-vars m))
+      (validate-block-vars! (:block-vars m)))
+    (when (and (some? (:timeout-atom m))
+               (not (instance? clojure.lang.IAtom (:timeout-atom m))))
+      (throw (ex-info ":timeout-atom must be an atom"
+                      {:option :timeout-atom :value (:timeout-atom m)})))
+    m))
+
+(defn- make-budget [timeout-spec]
+  (when timeout-spec
     (case (:mode timeout-spec)
-      :conflicts (.setTimeoutOnConflicts solver (int (:limit timeout-spec)))
-      :ms        (.setTimeoutMs solver (long (:limit timeout-spec))))
-    (.setTimeoutOnConflicts solver Integer/MAX_VALUE)))
+      :ms
+      (let [lim (min (long (:limit timeout-spec)) (long max-timeout-ms))]
+        {:mode :ms
+         :deadline-ns (clojure.core/+ (System/nanoTime) (clojure.core/* lim 1000000))})
+      :conflicts
+      {:mode :conflicts
+       :limit (long (:limit timeout-spec))
+       :used-conflicts 0})))
+
+(defn- solver-conflicts ^long [^ISolver solver]
+  (if (instance? Solver solver)
+    (.getConflicts (.getStats ^Solver solver))
+    (long (or (get (.getStat solver) "conflicts") 0))))
 
 (defn- set-timeout-atom! [timeout-atom]
   (when timeout-atom
     (reset! timeout-atom true))
   nil)
+
+(defn- init-solver-timeout! [^ISolver solver budget]
+  (when-not budget
+    (.setTimeoutOnConflicts solver Integer/MAX_VALUE)))
+
+(defn- apply-remaining-timeout!
+  "Apply remaining wall-clock or conflict budget to `solver` before a Sat4j search call.
+   Returns true if budget remains, or sets `timeout-atom` and returns false if exhausted."
+  [^ISolver solver budget timeout-atom]
+  (if-not budget
+    true
+    (case (:mode budget)
+      :ms
+      (let [rem-ns (clojure.core/- (long (:deadline-ns budget)) (System/nanoTime))]
+        (if (clojure.core/<= rem-ns 0)
+          (do (set-timeout-atom! timeout-atom) false)
+          (do (.setTimeoutMs solver (max 1 (quot rem-ns 1000000)))
+              true)))
+
+      :conflicts
+      (let [used (clojure.core/+ (long (:used-conflicts budget)) (solver-conflicts solver))
+            rem (clojure.core/- (long (:limit budget)) used)]
+        (if (clojure.core/<= rem 0)
+          (do (set-timeout-atom! timeout-atom) false)
+          (do (.setTimeoutOnConflicts solver (int (min Integer/MAX_VALUE rem)))
+              true))))))
+
+(defn- advance-conflict-budget [budget used-in-phase]
+  (if (and budget (clojure.core/= (:mode budget) :conflicts))
+    (update budget :used-conflicts clojure.core/+ (long used-in-phase))
+    budget))
+
+(defn- budget-exhausted? [budget]
+  (boolean
+    (when budget
+      (case (:mode budget)
+        :ms        (clojure.core/<= (clojure.core/- (long (:deadline-ns budget)) (System/nanoTime)) 0)
+        :conflicts (clojure.core/<= (clojure.core/- (long (:limit budget)) (long (:used-conflicts budget))) 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Linear & PB normalization
@@ -341,7 +479,9 @@
   (->AuxVar (vswap! (:aux-ctr ctx) inc)))
 
 (defn record-user-bool! [ctx v]
-  (when-not (or (aux-var? v) (sat/temporary? v))
+  (when (nil? v)
+    (throw (ex-info "nil is not a valid Boolean variable" {:item nil})))
+  (when-not (sat/internal-lit? v)
     (vswap! (:user-bools ctx) conj! v)))
 
 (defn emit-clause!
@@ -543,6 +683,68 @@
               :else [e]))
           exprs))
 
+(defprotocol IUserBoolCollector
+  (record-formula-user-bools! [this ctx]
+    "Record all user Boolean variables occurring in this formula without emitting clauses."))
+
+(extend-protocol IUserBoolCollector
+  nil
+  (record-formula-user-bools! [_ _ctx]
+    (throw (ex-info "nil is not a valid Boolean variable or formula" {:item nil})))
+
+  Boolean
+  (record-formula-user-bools! [_ _ctx] nil)
+
+  Object
+  (record-formula-user-bools! [this ctx]
+    (cond
+      (sat/internal-lit? this) nil
+      (sat/library-node? this)
+      (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in Boolean formula: "
+                           (pr-str this))
+                      {:item this}))
+      :else
+      (record-user-bool! ctx this)))
+
+  rolling_stones.sat.Not
+  (record-formula-user-bools! [this ctx]
+    (record-formula-user-bools! (:literal this) ctx))
+
+  rolling_stones.sat.And
+  (record-formula-user-bools! [this ctx]
+    (doseq [e (:literals this)]
+      (record-formula-user-bools! e ctx)))
+
+  rolling_stones.sat.Or
+  (record-formula-user-bools! [this ctx]
+    (doseq [e (:literals this)]
+      (record-formula-user-bools! e ctx)))
+
+  rolling_stones.sat.Imp
+  (record-formula-user-bools! [this ctx]
+    (record-formula-user-bools! (:literal1 this) ctx)
+    (record-formula-user-bools! (:literal2 this) ctx))
+
+  rolling_stones.sat.Iff
+  (record-formula-user-bools! [this ctx]
+    (record-formula-user-bools! (:literal1 this) ctx)
+    (record-formula-user-bools! (:literal2 this) ctx))
+
+  rolling_stones.sat.Xor
+  (record-formula-user-bools! [this ctx]
+    (record-formula-user-bools! (:literal1 this) ctx)
+    (record-formula-user-bools! (:literal2 this) ctx))
+
+  rolling_stones.sat.Constraint
+  (record-formula-user-bools! [this ctx]
+    (doseq [e (:literals this)]
+      (record-formula-user-bools! e ctx)))
+
+  PBConstraint
+  (record-formula-user-bools! [this ctx]
+    (doseq [[_ e] (:terms this)]
+      (record-formula-user-bools! e ctx))))
+
 (defn- post-or-pos! [ctx exprs]
   (b/cond
     :let [flat (vec (flatten-or-disjuncts exprs))
@@ -555,7 +757,7 @@
           node (flat ineq-idx)
           other-exprs (keep-indexed (fn [i e] (when (not= i ineq-idx) e)) flat)
           guard-lits (mapv #(reify-formula % ctx :pos) other-exprs)]
-    (some true? guard-lits) nil
+    (some true? guard-lits) (do (record-formula-user-bools! node ctx) nil)
     :let [clean-guards (filterv #(not (false? %)) guard-lits)
           norm (as-norm-ge node ctx :pos)]
     (nil? norm) (emit-clause! ctx (conj clean-guards (reify-formula node ctx :pos)))
@@ -617,6 +819,12 @@
         (reify-formula (sat/AND r-ge r-le) ctx polarity)))))
 
 (extend-protocol IBooleanFormula
+  nil
+  (post-formula [_ _ctx _polarity]
+    (throw (ex-info "nil is not a valid Boolean variable or formula" {:item nil})))
+  (reify-formula [_ _ctx _polarity]
+    (throw (ex-info "nil is not a valid Boolean variable or formula" {:item nil})))
+
   Boolean
   (post-formula [this ctx polarity]
     (when (or (and (clojure.core/= polarity :pos) (false? this))
@@ -627,11 +835,26 @@
 
   Object
   (post-formula [this ctx polarity]
-    (record-user-bool! ctx this)
-    (emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))
+    (cond
+      (sat/internal-lit? this)
+      (emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))])
+      (sat/library-node? this)
+      (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in Boolean formula: "
+                           (pr-str this))
+                      {:item this}))
+      :else
+      (do (record-user-bool! ctx this)
+          (emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))))
   (reify-formula [this ctx _polarity]
-    (record-user-bool! ctx this)
-    this)
+    (cond
+      (sat/internal-lit? this) this
+      (sat/library-node? this)
+      (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in Boolean formula: "
+                           (pr-str this))
+                      {:item this}))
+      :else
+      (do (record-user-bool! ctx this)
+          this)))
 
   rolling_stones.sat.Not
   (post-formula [this ctx polarity]
@@ -915,27 +1138,6 @@
         ^BigInteger rhs (->bigint (:rhs norm))]
     (.addAtLeast solver lits coeffs rhs)))
 
-(defn- resolve-phase-strategy
-  "Resolve a :strategy option (keyword or IPhaseSelectionStrategy instance)
-   into a Sat4j IPhaseSelectionStrategy, or nil."
-  ^IPhaseSelectionStrategy [strategy]
-  (cond
-    (nil? strategy) nil
-    (instance? IPhaseSelectionStrategy strategy) strategy
-    :else
-    (case strategy
-      :positive     (PositiveLiteralSelectionStrategy.)
-      :negative     (NegativeLiteralSelectionStrategy.)
-      :random       (RandomLiteralSelectionStrategy.)
-      :rsat         (RSATPhaseSelectionStrategy.)
-      :rsat-learned (RSATLastLearnedClausesPhaseSelectionStrategy.)
-      :last-learned (PhaseInLastLearnedClauseSelectionStrategy.)
-      :auto-erase   (PhaseCachingAutoEraseStrategy.)
-      (throw (ex-info (str "Unknown :strategy " (pr-str strategy)
-                           "; expected one of :positive, :negative, :random, :rsat, "
-                           ":rsat-learned, :last-learned, :auto-erase, or an IPhaseSelectionStrategy")
-                      {:strategy strategy})))))
-
 (defn- configure-strategy! [^ISolver solver strategy]
   (when-let [^IPhaseSelectionStrategy strat (resolve-phase-strategy strategy)]
     (if (instance? ICDCL solver)
@@ -1013,13 +1215,14 @@
            (seq (:cards cuts)))))
 
 (defn- run-pb-optimization
-  [^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal? lazy-cuts-fn]
+  [^IPBSolver solver norm-obj budget timeout-atom allow-suboptimal? lazy-cuts-fn]
   (let [terms (:terms norm-obj)]
+    (init-solver-timeout! solver budget)
     (if (empty? terms)
       ;; Constant objective — any feasible model is optimal
-      (do
-        (configure-timeout! solver timeout)
-        (loop [cut-rounds 0]
+      (loop [cut-rounds 0]
+        (if-not (apply-remaining-timeout! solver budget timeout-atom)
+          nil
           (let [m (try (.findModel solver)
                        (catch TimeoutException _
                          (set-timeout-atom! timeout-atom)
@@ -1042,16 +1245,17 @@
                                        (vec-bigint (map first terms)))
             _ (.setObjectiveFunction solver obj-fn)
             opt (PseudoOptDecorator. solver)]
-        (configure-timeout! solver timeout)
         (loop [best-model nil
                best-obj nil
                cut-rounds 0]
-          (let [res (try
-                      (if (.admitABetterSolution opt)
-                        [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
-                        [:done])
-                      (catch ContradictionException _ [:done])
-                      (catch TimeoutException _ [:timeout]))]
+          (let [res (if-not (apply-remaining-timeout! solver budget timeout-atom)
+                      [:timeout]
+                      (try
+                        (if (.admitABetterSolution opt)
+                          [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
+                          [:done])
+                        (catch ContradictionException _ [:done])
+                        (catch TimeoutException _ [:timeout])))]
             (case (first res)
               :better
               (let [[_ m obj] res
@@ -1099,6 +1303,15 @@
                  (clojure.core/<= (if (neg? li) (- li) li) num-vars)))
              raw-model)))
 
+(defn- complete-int-model [raw-model model-vars]
+  (if model-vars
+    (let [true-vars (into #{} (filter pos?) raw-model)]
+      (mapv (fn [v]
+              (let [vi (int v)]
+                (if (contains? true-vars vi) vi (- vi))))
+            model-vars))
+    raw-model))
+
 (defn- eval-norm-obj
   "Evaluate normalized minimization objective sum(c_i * lit_i) on raw-model."
   [{:keys [terms]} raw-model]
@@ -1115,71 +1328,77 @@
 (defn- find-valid-model-with-assumps!
   "Find a model satisfying `solver` under optional `assumps` (seq of int lits) and `lazy-cuts-fn`.
    Returns model vector, nil (UNSAT), or :timeout."
-  [^ISolver solver assumps lazy-cuts-fn timeout-atom cut-rounds-vol]
+  [^ISolver solver assumps lazy-cuts-fn budget timeout-atom cut-rounds-vol]
   (let [^IVecInt a-vec (when (seq assumps) (vec-int assumps))]
     (loop []
-      (let [res (try
-                  (if (if a-vec (.isSatisfiable solver a-vec) (.isSatisfiable solver))
-                    [:sat (vec (.model solver))]
-                    [:unsat])
-                  (catch TimeoutException _
-                    (set-timeout-atom! timeout-atom)
-                    [:timeout]))]
-        (case (first res)
-          :timeout :timeout
-          :unsat nil
-          :sat
-          (let [mv (second res)
-                cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
-            (if (non-empty-cuts? cuts)
-              (if (add-lazy-cuts! solver cuts)
-                (do (vswap! cut-rounds-vol inc) (recur))
-                nil)
-              mv)))))))
+      (if-not (apply-remaining-timeout! solver budget timeout-atom)
+        :timeout
+        (let [res (try
+                    (if (if a-vec (.isSatisfiable solver a-vec) (.isSatisfiable solver))
+                      [:sat (vec (.model solver))]
+                      [:unsat])
+                    (catch TimeoutException _
+                      (set-timeout-atom! timeout-atom)
+                      [:timeout]))]
+          (case (first res)
+            :timeout :timeout
+            :unsat nil
+            :sat
+            (let [mv (second res)
+                  cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
+              (if (non-empty-cuts? cuts)
+                (if (add-lazy-cuts! solver cuts)
+                  (do (vswap! cut-rounds-vol inc) (recur))
+                  nil)
+                mv))))))))
 
 (defn- emit-int-ult-const!
-  "Add pure-CNF clauses to `solver` defining a fresh/existing int literal <=> (bit-lits < bound)
-   for unsigned LSB-first `bit-lits` and integer 1 <= bound < 2^(count bit-lits)."
+  "Add pure-CNF clauses to `solver` defining a fresh/existing int literal (or boolean constant)
+   <=> (bit-lits < bound) for unsigned LSB-first `bit-lits` and integer `bound`."
   [^ISolver solver bit-lits bound]
-  (let [^BigInteger bi (->bigint bound)
-        nbits (count bit-lits)]
-    (loop [i 0
-           borrow nil] ;; nil means false
-      (if (clojure.core/< i nbits)
-        (let [b (int (nth bit-lits i))
-              nb (- b)
-              t? (.testBit bi i)
-              next-b (cond
-                       (and t? (nil? borrow)) nb
-                       (and (not t?) (nil? borrow)) nil
-                       t?
-                       ;; r <=> (nb OR borrow)
-                       (let [r (.nextFreeVarId solver true)
-                             nr (- r)]
-                         (.addClause solver (vec-int [nr nb (int borrow)]))
-                         (.addClause solver (vec-int [r b]))
-                         (.addClause solver (vec-int [r (- (int borrow))]))
-                         r)
-                       :else
-                       ;; r <=> (nb AND borrow)
-                       (let [r (.nextFreeVarId solver true)
-                             nr (- r)]
-                         (.addClause solver (vec-int [nr nb]))
-                         (.addClause solver (vec-int [nr (int borrow)]))
-                         (.addClause solver (vec-int [r b (- (int borrow))]))
-                         r))]
-          (recur (inc i) next-b))
-        borrow))))
+  (let [nbits (count bit-lits)]
+    (cond
+      (clojure.core/<= bound 0) false
+      (clojure.core/>= bound (pow2 nbits)) true
+      :else
+      (let [^BigInteger bi (->bigint bound)]
+        (loop [i 0
+               borrow nil] ;; nil means false
+          (if (clojure.core/< i nbits)
+            (let [b (int (nth bit-lits i))
+                  nb (- b)
+                  t? (.testBit bi i)
+                  next-b (cond
+                           (and t? (nil? borrow)) nb
+                           (and (not t?) (nil? borrow)) nil
+                           t?
+                           ;; r <=> (nb OR borrow)
+                           (let [r (.nextFreeVarId solver true)
+                                 nr (- r)]
+                             (.addClause solver (vec-int [nr nb (int borrow)]))
+                             (.addClause solver (vec-int [r b]))
+                             (.addClause solver (vec-int [r (- (int borrow))]))
+                             r)
+                           :else
+                           ;; r <=> (nb AND borrow)
+                           (let [r (.nextFreeVarId solver true)
+                                 nr (- r)]
+                             (.addClause solver (vec-int [nr nb]))
+                             (.addClause solver (vec-int [nr (int borrow)]))
+                             (.addClause solver (vec-int [r b (- (int borrow))]))
+                             r))]
+              (recur (inc i) next-b))
+            borrow))))))
 
 (defn- run-sat-var-optimization
   "Pure-SAT binary-search optimization over a single :order or :binary FD variable
    (0 PB constraints, runs directly in MiniSat)."
-  [^ISolver solver sat-opt num-vars timeout timeout-atom allow-suboptimal? lazy-cuts-fn]
-  (configure-timeout! solver timeout)
+  [^ISolver solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
+  (init-solver-timeout! solver budget)
   (let [cut-rounds (volatile! 0)
         {:keys [kind sense]} sat-opt
         min? (clojure.core/= sense :min)
-        init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn timeout-atom cut-rounds)]
+        init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
     (cond
       (or (nil? init-m) (clojure.core/= init-m :timeout)) nil
       (clojure.core/= kind :order)
@@ -1203,9 +1422,9 @@
                :objective (nth vals hi)
                :optimal? true
                :lazy-cut-rounds @cut-rounds}
-              (let [mid (long (quot (clojure.core/+ lo hi) 2))
+              (let [mid (long (clojure.core/+ lo (quot (clojure.core/- hi lo) 2)))
                     probe-lit (int (nth le-lits mid))
-                    res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn timeout-atom cut-rounds)]
+                    res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn budget timeout-atom cut-rounds)]
                 (cond
                   (clojure.core/= res :timeout)
                   (when allow-suboptimal?
@@ -1215,10 +1434,12 @@
                      :lazy-cut-rounds @cut-rounds})
 
                   (nil? res)
-                  (let [ok? (try (.addClause solver (vec-int [(- probe-lit)])) true
+                  (let [next-lo (inc mid)
+                        ok? (try (.addClause solver (vec-int [(- probe-lit)])) true
                                  (catch ContradictionException _ false))]
+                    (assert (clojure.core/> next-lo lo) "Binary search failed to make progress")
                     (if ok?
-                      (recur (inc mid) hi best-m)
+                      (recur next-lo hi best-m)
                       {:model (trim-model best-m num-vars)
                        :objective (nth vals hi)
                        :optimal? true
@@ -1226,10 +1447,12 @@
 
                   :else
                   (let [actual (long (decode-idx res))
+                        next-hi (long (min mid actual))
                         ok? (try (.addClause solver (vec-int [probe-lit])) true
                                  (catch ContradictionException _ false))]
+                    (assert (clojure.core/< next-hi hi) "Binary search failed to make progress")
                     (if ok?
-                      (recur lo (long (min mid actual)) res)
+                      (recur lo next-hi res)
                       {:model (trim-model res num-vars)
                        :objective (nth vals actual)
                        :optimal? true
@@ -1243,9 +1466,9 @@
                :objective (nth vals lo)
                :optimal? true
                :lazy-cut-rounds @cut-rounds}
-              (let [mid (long (quot (clojure.core/+ lo hi 1) 2))
+              (let [mid (long (clojure.core/+ lo (quot (clojure.core/+ (clojure.core/- hi lo) 1) 2)))
                     probe-lit (- (int (nth le-lits (dec mid))))
-                    res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn timeout-atom cut-rounds)]
+                    res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn budget timeout-atom cut-rounds)]
                 (cond
                   (clojure.core/= res :timeout)
                   (when allow-suboptimal?
@@ -1255,10 +1478,12 @@
                      :lazy-cut-rounds @cut-rounds})
 
                   (nil? res)
-                  (let [ok? (try (.addClause solver (vec-int [(- probe-lit)])) true
+                  (let [next-hi (dec mid)
+                        ok? (try (.addClause solver (vec-int [(- probe-lit)])) true
                                  (catch ContradictionException _ false))]
+                    (assert (clojure.core/< next-hi hi) "Binary search failed to make progress")
                     (if ok?
-                      (recur lo (dec mid) best-m)
+                      (recur lo next-hi best-m)
                       {:model (trim-model best-m num-vars)
                        :objective (nth vals lo)
                        :optimal? true
@@ -1266,10 +1491,12 @@
 
                   :else
                   (let [actual (long (decode-idx res))
+                        next-lo (long (max mid actual))
                         ok? (try (.addClause solver (vec-int [probe-lit])) true
                                  (catch ContradictionException _ false))]
+                    (assert (clojure.core/> next-lo lo) "Binary search failed to make progress")
                     (if ok?
-                      (recur (long (max mid actual)) hi res)
+                      (recur next-lo hi res)
                       {:model (trim-model res num-vars)
                        :objective (nth vals actual)
                        :optimal? true
@@ -1278,8 +1505,8 @@
       ;; :binary single var
       :else
       (let [{:keys [lo hi bit-lits]} sat-opt
-            lo (long lo)
-            hi (long hi)
+            lo (->num lo)
+            hi (->num hi)
             nbits (count bit-lits)
             decode-val (fn [m]
                          (let [tv (into #{} (filter pos?) m)]
@@ -1290,25 +1517,35 @@
                                    (range nbits))))
             init-val (decode-val init-m)]
         (if min?
-          (loop [cur-lo (num lo)
-                 cur-hi (num init-val)
+          (loop [cur-lo lo
+                 cur-hi init-val
                  best-m init-m]
             (if (clojure.core/>= cur-lo cur-hi)
               {:model (trim-model best-m num-vars)
                :objective (->num cur-hi)
                :optimal? true
                :lazy-cut-rounds @cut-rounds}
-              (let [mid (quot (+' cur-lo cur-hi) 2)
+              (let [;; Floor midpoint: cur-lo <= mid < cur-hi even for negative bounds
+                    mid (+' cur-lo (quot (-' cur-hi cur-lo) 2))
                     ;; v <= mid  <=>  u_v < (mid - lo + 1)
                     bound (inc' (-' mid lo))
                     probe-lit (try (emit-int-ult-const! solver bit-lits bound)
                                    (catch ContradictionException _ ::contra))]
-                (if (clojure.core/= probe-lit ::contra)
+                (cond
+                  (clojure.core/= probe-lit ::contra)
                   {:model (trim-model best-m num-vars)
                    :objective (->num cur-hi)
                    :optimal? true
                    :lazy-cut-rounds @cut-rounds}
-                  (let [res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn timeout-atom cut-rounds)]
+
+                  (false? probe-lit)
+                  (let [next-lo (inc' mid)]
+                    (assert (clojure.core/> next-lo cur-lo) "Binary search failed to make progress")
+                    (recur next-lo cur-hi best-m))
+
+                  :else
+                  (let [assumps (when-not (true? probe-lit) [(int probe-lit)])
+                        res (find-valid-model-with-assumps! solver assumps lazy-cuts-fn budget timeout-atom cut-rounds)]
                     (cond
                       (clojure.core/= res :timeout)
                       (when allow-suboptimal?
@@ -1318,10 +1555,14 @@
                          :lazy-cut-rounds @cut-rounds})
 
                       (nil? res)
-                      (let [ok? (try (.addClause solver (vec-int [(- (int probe-lit))])) true
-                                     (catch ContradictionException _ false))]
+                      (let [next-lo (inc' mid)
+                            ok? (if (true? probe-lit)
+                                  false
+                                  (try (.addClause solver (vec-int [(- (int probe-lit))])) true
+                                       (catch ContradictionException _ false)))]
+                        (assert (clojure.core/> next-lo cur-lo) "Binary search failed to make progress")
                         (if ok?
-                          (recur (inc' mid) cur-hi best-m)
+                          (recur next-lo cur-hi best-m)
                           {:model (trim-model best-m num-vars)
                            :objective (->num cur-hi)
                            :optimal? true
@@ -1329,34 +1570,48 @@
 
                       :else
                       (let [actual (decode-val res)
-                            ok? (try (.addClause solver (vec-int [(int probe-lit)])) true
-                                     (catch ContradictionException _ false))]
+                            next-hi (min mid actual)
+                            ok? (if (true? probe-lit)
+                                  true
+                                  (try (.addClause solver (vec-int [(int probe-lit)])) true
+                                       (catch ContradictionException _ false)))]
+                        (assert (clojure.core/< next-hi cur-hi) "Binary search failed to make progress")
                         (if ok?
-                          (recur cur-lo (min mid actual) res)
+                          (recur cur-lo next-hi res)
                           {:model (trim-model res num-vars)
                            :objective (->num actual)
                            :optimal? true
                            :lazy-cut-rounds @cut-rounds}))))))))
           ;; :max on :binary var: v >= mid <=> !(u_v < (mid - lo))
-          (loop [cur-lo (num init-val)
-                 cur-hi (num hi)
+          (loop [cur-lo init-val
+                 cur-hi hi
                  best-m init-m]
             (if (clojure.core/>= cur-lo cur-hi)
               {:model (trim-model best-m num-vars)
                :objective (->num cur-lo)
                :optimal? true
                :lazy-cut-rounds @cut-rounds}
-              (let [mid (quot (+' cur-lo cur-hi 1) 2)
+              (let [;; Ceiling midpoint: cur-lo < mid <= cur-hi even for negative bounds
+                    mid (+' cur-lo (quot (inc' (-' cur-hi cur-lo)) 2))
                     bound (-' mid lo)
                     lt-lit (try (emit-int-ult-const! solver bit-lits bound)
                                 (catch ContradictionException _ ::contra))]
-                (if (clojure.core/= lt-lit ::contra)
+                (cond
+                  (clojure.core/= lt-lit ::contra)
                   {:model (trim-model best-m num-vars)
                    :objective (->num cur-lo)
                    :optimal? true
                    :lazy-cut-rounds @cut-rounds}
-                  (let [probe-lit (- (int lt-lit))
-                        res (find-valid-model-with-assumps! solver [probe-lit] lazy-cuts-fn timeout-atom cut-rounds)]
+
+                  (true? lt-lit)
+                  (let [next-hi (dec' mid)]
+                    (assert (clojure.core/< next-hi cur-hi) "Binary search failed to make progress")
+                    (recur cur-lo next-hi best-m))
+
+                  :else
+                  (let [probe-lit (if (false? lt-lit) true (- (int lt-lit)))
+                        assumps (when-not (true? probe-lit) [(int probe-lit)])
+                        res (find-valid-model-with-assumps! solver assumps lazy-cuts-fn budget timeout-atom cut-rounds)]
                     (cond
                       (clojure.core/= res :timeout)
                       (when allow-suboptimal?
@@ -1366,10 +1621,14 @@
                          :lazy-cut-rounds @cut-rounds})
 
                       (nil? res)
-                      (let [ok? (try (.addClause solver (vec-int [(int lt-lit)])) true
-                                     (catch ContradictionException _ false))]
+                      (let [next-hi (dec' mid)
+                            ok? (if (false? lt-lit)
+                                  false
+                                  (try (.addClause solver (vec-int [(int lt-lit)])) true
+                                       (catch ContradictionException _ false)))]
+                        (assert (clojure.core/< next-hi cur-hi) "Binary search failed to make progress")
                         (if ok?
-                          (recur cur-lo (dec' mid) best-m)
+                          (recur cur-lo next-hi best-m)
                           {:model (trim-model best-m num-vars)
                            :objective (->num cur-lo)
                            :optimal? true
@@ -1377,10 +1636,14 @@
 
                       :else
                       (let [actual (decode-val res)
-                            ok? (try (.addClause solver (vec-int [probe-lit])) true
-                                     (catch ContradictionException _ false))]
+                            next-lo (max mid actual)
+                            ok? (if (true? probe-lit)
+                                  true
+                                  (try (.addClause solver (vec-int [(int probe-lit)])) true
+                                       (catch ContradictionException _ false)))]
+                        (assert (clojure.core/> next-lo cur-lo) "Binary search failed to make progress")
                         (if ok?
-                          (recur (max mid actual) cur-hi res)
+                          (recur next-lo cur-hi res)
                           {:model (trim-model res num-vars)
                            :objective (->num actual)
                            :optimal? true
@@ -1388,13 +1651,13 @@
 
 (defn- run-pb-binary-optimization
   "Assumption-guarded binary-search optimization over a normalized PB minimization objective."
-  [^IPBSolver solver norm-obj num-vars timeout timeout-atom allow-suboptimal? lazy-cuts-fn]
-  (configure-timeout! solver timeout)
+  [^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
+  (init-solver-timeout! solver budget)
   (let [cut-rounds (volatile! 0)
         terms (:terms norm-obj)
         sum-c (reduce +' 0 (map first terms))
         neg-terms (mapv (fn [[c l]] [c (- (int l))]) terms)
-        init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn timeout-atom cut-rounds)]
+        init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
     (cond
       (or (nil? init-m) (clojure.core/= init-m :timeout)) nil
       :else
@@ -1407,7 +1670,7 @@
              :objective (compute-user-objective norm-obj hi)
              :optimal? true
              :lazy-cut-rounds @cut-rounds}
-            (let [mid (quot (+' lo hi) 2)
+            (let [mid (+' lo (quot (-' hi lo) 2))
                   rhs (-' sum-c mid)
                   g (.nextFreeVarId solver true)
                   ;; g => (sum(c_i * l_i) <= mid)  <=>  sum(c_i * !l_i) + rhs * !g >= rhs
@@ -1420,7 +1683,7 @@
                  :objective (compute-user-objective norm-obj hi)
                  :optimal? true
                  :lazy-cut-rounds @cut-rounds}
-                (let [res (find-valid-model-with-assumps! solver [g] lazy-cuts-fn timeout-atom cut-rounds)]
+                (let [res (find-valid-model-with-assumps! solver [g] lazy-cuts-fn budget timeout-atom cut-rounds)]
                   (cond
                     (clojure.core/= res :timeout)
                     (when allow-suboptimal?
@@ -1430,14 +1693,16 @@
                        :lazy-cut-rounds @cut-rounds})
 
                     (nil? res)
-                    (let [ok? (try
+                    (let [next-lo (inc' mid)
+                          ok? (try
                                 (.addClause solver (vec-int [(- g)]))
                                 ;; Also add permanent lower bound: sum(terms) >= mid + 1
-                                (add-norm-pb-to-solver! solver {:terms terms :rhs (inc' mid)})
+                                (add-norm-pb-to-solver! solver {:terms terms :rhs next-lo})
                                 true
                                 (catch ContradictionException _ false))]
+                      (assert (clojure.core/> next-lo lo) "Binary search failed to make progress")
                       (if ok?
-                        (recur (inc' mid) hi best-m)
+                        (recur next-lo hi best-m)
                         {:model (trim-model best-m num-vars)
                          :objective (compute-user-objective norm-obj hi)
                          :optimal? true
@@ -1445,10 +1710,12 @@
 
                     :else
                     (let [actual (eval-norm-obj norm-obj res)
+                          next-hi (min mid actual)
                           ok? (try (.addClause solver (vec-int [g])) true
                                    (catch ContradictionException _ false))]
+                      (assert (clojure.core/< next-hi hi) "Binary search failed to make progress")
                       (if ok?
-                        (recur lo (min mid actual) res)
+                        (recur lo next-hi res)
                         {:model (trim-model res num-vars)
                          :objective (compute-user-objective norm-obj actual)
                          :optimal? true
@@ -1459,55 +1726,72 @@
    Optional opts map may contain :objective, :sat-opt, :opt-strategy, :solver-fn."
   ([ir] (ir-stats ir nil))
   ([ir opts]
-   (if (:unsat? ir)
-     {:unsat? true
-      :solver :unsat
-      :sat-vars 0
-      :clauses 0
-      :clause-literals 0
-      :card-constraints 0
-      :pb-constraints 0
-      :total-constraints 0}
-     (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
-           opt-mode (or opt-strategy :auto)
-           use-sat-opt? (and (some? sat-opt)
-                             (empty? (:pbs ir))
-                             (not= opt-mode :linear))
-           needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
-           clauses (:clauses ir)
-           n-clauses (count clauses)
-           n-cards (count (:cards ir))
-           n-pbs (count (:pbs ir))
-           clause-lits (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses))
-           base {:unsat? false
-                 :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
-                 :sat-vars (int (or (:num-vars ir) 0))
-                 :clauses n-clauses
-                 :clause-literals clause-lits
-                 :card-constraints n-cards
-                 :pb-constraints n-pbs
-                 :total-constraints (+ n-clauses n-cards n-pbs)}]
-       (if (or objective sat-opt)
-         (let [opt-method (cond
-                            use-sat-opt?
-                            (if (clojure.core/= (:kind sat-opt) :order) :sat-order :sat-binary)
-                            objective
-                            (let [norm-obj (normalize-objective objective)
-                                  terms (:terms norm-obj)
-                                  obj-span (reduce +' 0 (map first terms))]
-                              (cond
-                                (empty? terms) :const
-                                (or (clojure.core/= opt-mode :binary)
-                                    (and (clojure.core/= opt-mode :auto)
-                                         (clojure.core/> obj-span 64)))
-                                :pb-binary
-                                :else :pb-linear))
-                            :else nil)
-               obj-terms (if objective (count (:terms objective)) 0)]
-           (assoc base
-                  :opt-mode opt-method
-                  :objective-terms obj-terms))
-         base)))))
+   (let [opts (validate-solver-opts! opts)]
+     (if (:unsat? ir)
+       {:unsat? true
+        :solver :unsat
+        :sat-vars 0
+        :clauses 0
+        :clause-literals 0
+        :card-constraints 0
+        :pb-constraints 0
+        :total-constraints 0}
+       (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
+             opt-mode (or opt-strategy :auto)
+             use-sat-opt? (and (some? sat-opt)
+                               (empty? (:pbs ir))
+                               (not= opt-mode :linear))
+             needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
+             clauses (:clauses ir)
+             n-clauses (count clauses)
+             n-cards (count (:cards ir))
+             n-pbs (count (:pbs ir))
+             clause-lits (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses))
+             base {:unsat? false
+                   :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                   :sat-vars (int (or (:num-vars ir) 0))
+                   :clauses n-clauses
+                   :clause-literals clause-lits
+                   :card-constraints n-cards
+                   :pb-constraints n-pbs
+                   :total-constraints (+ n-clauses n-cards n-pbs)}]
+         (if (or objective sat-opt)
+           (let [opt-method (cond
+                              use-sat-opt?
+                              (if (clojure.core/= (:kind sat-opt) :order) :sat-order :sat-binary)
+                              objective
+                              (let [norm-obj (normalize-objective objective)
+                                    terms (:terms norm-obj)
+                                    obj-span (reduce +' 0 (map first terms))]
+                                (cond
+                                  (empty? terms) :const
+                                  (or (clojure.core/= opt-mode :binary)
+                                      (and (clojure.core/= opt-mode :auto)
+                                           (clojure.core/> obj-span 64)))
+                                  :pb-binary
+                                  :else :pb-linear))
+                              :else nil)
+                 obj-terms (if objective (count (:terms objective)) 0)]
+             (assoc base
+                    :opt-mode opt-method
+                    :objective-terms obj-terms))
+           base))))))
+
+(defn- ir-model-vars
+  "Determine the ordered integer variable IDs to populate in returned models for `ir`.
+   Preserves an explicit `:model-vars` list (merging any explicit `block-var-vec`);
+   when `:model-vars` is absent, defaults to dense `1 .. max(:num-vars, block-var-vec)`."
+  [ir block-var-vec]
+  (let [explicit (:model-vars ir)]
+    (if (some? explicit)
+      (if (seq block-var-vec)
+        (vec (sort (into (set explicit) block-var-vec)))
+        explicit)
+      (let [nv (int (or (:num-vars ir) 0))
+            max-id (if (seq block-var-vec)
+                     (max nv (int (apply max block-var-vec)))
+                     nv)]
+        (vec (range 1 (inc max-id)))))))
 
 (defn solve-ir
   "Solve a compiled integer-level IR:
@@ -1527,7 +1811,8 @@
   ([ir] (solve-ir ir nil))
   ([ir opts]
    (b/cond
-     :let [timeout-spec (resolve-timeout-spec opts)]
+     :let [opts (validate-solver-opts! opts)
+           budget (or (::budget opts) (make-budget (resolve-timeout-spec opts)))]
      (:unsat? ir) nil
      :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver-fn strategy lazy-cuts-fn]} opts
            opt-mode (or opt-strategy :auto)
@@ -1536,6 +1821,7 @@
                              (not= opt-mode :linear))
            needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
            num-vars (int (or (:num-vars ir) 0))
+           model-vars (ir-model-vars ir nil)
            encoding-stats {:sat-vars num-vars
                            :clauses (count (:clauses ir))
                            :card-constraints (count (:cards ir))
@@ -1544,13 +1830,15 @@
      :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      use-sat-opt?
      (b/cond
-       :when-let [res (run-sat-var-optimization solver sat-opt num-vars timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn)]
-       (assoc res :stats (cond-> (merge (stats-map solver)
+       :when-let [res (run-sat-var-optimization solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)]
+       (-> res
+           (update :model complete-int-model model-vars)
+           (assoc :stats (cond-> (merge (stats-map solver)
                                         encoding-stats
                                         {:objective (:objective res)
                                          :optimal? (:optimal? res)})
                            (pos? (long (or (:lazy-cut-rounds res) 0)))
-                           (assoc :lazy-cut-rounds (:lazy-cut-rounds res)))))
+                           (assoc :lazy-cut-rounds (:lazy-cut-rounds res))))))
      objective
      (b/cond
        :let [norm-obj (normalize-objective objective)
@@ -1561,33 +1849,37 @@
                                   (and (clojure.core/= opt-mode :auto)
                                        (clojure.core/> obj-span 64))))]
        :when-let [res (if use-bin-pb?
-                        (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn)
-                        (run-pb-optimization ^IPBSolver solver norm-obj timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn))]
-       (assoc res :stats (cond-> (merge (stats-map solver)
+                        (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)
+                        (run-pb-optimization ^IPBSolver solver norm-obj budget timeout-atom allow-suboptimal? lazy-cuts-fn))]
+       (-> res
+           (update :model complete-int-model model-vars)
+           (assoc :stats (cond-> (merge (stats-map solver)
                                         encoding-stats
                                         {:objective (:objective res)
                                          :optimal? (:optimal? res)})
                            (pos? (long (or (:lazy-cut-rounds res) 0)))
-                           (assoc :lazy-cut-rounds (:lazy-cut-rounds res)))))
-     :do (configure-timeout! solver timeout-spec)
+                           (assoc :lazy-cut-rounds (:lazy-cut-rounds res))))))
+     :do (init-solver-timeout! solver budget)
      (loop [cut-rounds 0]
-       (let [m (try (.findModel solver)
-                    (catch TimeoutException _
-                      (set-timeout-atom! timeout-atom)
-                      ::timeout))]
-         (cond
-           (clojure.core/= m ::timeout) nil
-           (nil? m) nil
-           :else
-           (let [mv (vec m)
-                 cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
-             (if (non-empty-cuts? cuts)
-               (when (add-lazy-cuts! solver cuts)
-                 (recur (inc cut-rounds)))
-               {:model mv
-                :stats (cond-> (merge (stats-map solver) encoding-stats)
-                         (pos? cut-rounds)
-                         (assoc :lazy-cut-rounds cut-rounds))}))))))))
+       (if-not (apply-remaining-timeout! solver budget timeout-atom)
+         nil
+         (let [m (try (.findModel solver)
+                      (catch TimeoutException _
+                        (set-timeout-atom! timeout-atom)
+                        ::timeout))]
+           (cond
+             (clojure.core/= m ::timeout) nil
+             (nil? m) nil
+             :else
+             (let [mv (vec m)
+                   cuts (when lazy-cuts-fn (lazy-cuts-fn mv))]
+               (if (non-empty-cuts? cuts)
+                 (when (add-lazy-cuts! solver cuts)
+                   (recur (inc cut-rounds)))
+                 {:model (complete-int-model mv model-vars)
+                  :stats (cond-> (merge (stats-map solver) encoding-stats)
+                           (pos? cut-rounds)
+                           (assoc :lazy-cut-rounds cut-rounds))})))))))))
 
 (defn- build-blocking-clause
   "Given Sat4j's raw model vector [l1 l2 ...] and an optional collection of
@@ -1636,12 +1928,13 @@
         :else (update ir :pbs into norm)))))
 
 (defn- enumerate-ir-solutions
-  [ir opts timeout-spec ^VecInt initial-bc extra-stats]
+  [ir opts budget ^VecInt initial-bc extra-stats]
   (b/cond
     (:unsat? ir) nil
     :let [{:keys [timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
           needs-pb? (boolean (seq (:pbs ir)))
           num-vars (int (or (:num-vars ir) 0))
+          model-vars (:model-vars ir)
           encoding-stats {:sat-vars num-vars
                           :clauses (count (:clauses ir))
                           :card-constraints (count (:cards ir))
@@ -1652,25 +1945,28 @@
             (try (.addBlockingClause solver initial-bc) true
                  (catch ContradictionException _ false))
             true)
-    :do (configure-timeout! solver timeout-spec)
-    :let [block-var-vec (when block-vars (vec (distinct block-vars)))
+    :do (init-solver-timeout! solver budget)
+    :let [effective-block-vars (if (some? block-vars) block-vars model-vars)
+          block-var-vec (when effective-block-vars (vec (distinct effective-block-vars)))
           next-valid (fn []
                        (loop []
-                         (let [found (try
-                                       (when (.isSatisfiable solver)
-                                         (vec (.model solver)))
-                                       (catch TimeoutException _
-                                         (set-timeout-atom! timeout-atom)
-                                         ::timeout))]
-                           (cond
-                             (clojure.core/= found ::timeout) nil
-                             (nil? found) nil
-                             :else
-                             (let [cuts (when lazy-cuts-fn (lazy-cuts-fn found))]
-                               (if (non-empty-cuts? cuts)
-                                 (when (add-lazy-cuts! solver cuts)
-                                   (recur))
-                                 found))))))
+                         (if-not (apply-remaining-timeout! solver budget timeout-atom)
+                           nil
+                           (let [found (try
+                                         (when (.isSatisfiable solver)
+                                           (vec (.model solver)))
+                                         (catch TimeoutException _
+                                           (set-timeout-atom! timeout-atom)
+                                           ::timeout))]
+                             (cond
+                               (clojure.core/= found ::timeout) nil
+                               (nil? found) nil
+                               :else
+                               (let [cuts (when lazy-cuts-fn (lazy-cuts-fn found))]
+                                 (if (non-empty-cuts? cuts)
+                                   (when (add-lazy-cuts! solver cuts)
+                                     (recur))
+                                   (complete-int-model found model-vars))))))))
           step (fn step []
                  (lazy-seq
                    (b/cond
@@ -1689,6 +1985,16 @@
                      (list entry))))]
     (step)))
 
+(defn- prepare-ir-for-block-vars
+  "Ensure IR allocates and retains model/projection variable IDs so blocking clauses
+   and returned models always agree on all modeled and projected variables."
+  [ir block-var-vec]
+  (let [mvs (ir-model-vars ir block-var-vec)
+        max-id (if (seq mvs) (int (apply max mvs)) 0)]
+    (-> ir
+        (update :num-vars (fn [nv] (max (int (or nv 0)) max-id)))
+        (assoc :model-vars mvs))))
+
 (defn solutions-ir
   "Return a lazy sequence of {:model [int...] :stats {...}} for an integer-level IR.
    If :block-vars (collection of positive int var IDs) is given in opts, blocks only
@@ -1698,105 +2004,245 @@
   ([ir] (solutions-ir ir nil))
   ([ir opts]
    (b/cond
-     :let [timeout-spec (resolve-timeout-spec opts)]
+     :let [opts (validate-solver-opts! opts)
+           timeout-spec (resolve-timeout-spec opts)
+           budget (make-budget timeout-spec)]
      (:unsat? ir) nil
-     :let [{:keys [objective sat-opt timeout-atom block-vars opt-strategy]} opts]
+     :let [{:keys [objective sat-opt timeout-atom block-vars opt-strategy]} opts
+           explicit-block-vars (validate-block-vars! block-vars)
+           ir (prepare-ir-for-block-vars ir explicit-block-vars)
+           effective-block-vars (if (some? explicit-block-vars) explicit-block-vars (:model-vars ir))]
      (or objective sat-opt)
      (lazy-seq
-       (let [start-ms (System/currentTimeMillis)
-             first-res (solve-ir ir opts)]
+       (let [first-res (solve-ir ir (assoc opts ::budget budget))]
          (when first-res
            (let [best-val (:objective first-res)
                  opt? (:optimal? first-res)
-                 block-var-vec (when block-vars (vec (distinct block-vars)))]
+                 block-var-vec (when effective-block-vars (vec (distinct effective-block-vars)))
+                 rem-budget (advance-conflict-budget budget (or (:conflicts (:stats first-res)) 0))]
              (if (or (not opt?)
                      (and block-var-vec (empty? block-var-vec)))
                (list first-res)
-               (let [rem-spec (when timeout-spec
-                                (let [rem (if (clojure.core/= (:mode timeout-spec) :conflicts)
-                                            (let [used (long (or (:conflicts (:stats first-res)) 0))]
-                                              (- (long (:limit timeout-spec)) used))
-                                            (- (long (:limit timeout-spec)) (- (System/currentTimeMillis) start-ms)))]
-                                  (assoc timeout-spec :limit rem)))]
-                 (if (and rem-spec (clojure.core/<= (long (:limit rem-spec)) 0))
-                   (do (set-timeout-atom! timeout-atom)
-                       (list first-res))
-                   (let [use-sat-opt? (and (some? sat-opt)
-                                           (empty? (:pbs ir))
-                                           (not= (or opt-strategy :auto) :linear))
-                         pinned-ir (pin-objective-ir ir objective sat-opt use-sat-opt? best-val)]
-                     (if-not pinned-ir
-                       (list first-res)
-                       (cons first-res
-                             (lazy-seq
+               (if (budget-exhausted? rem-budget)
+                 (do (set-timeout-atom! timeout-atom)
+                     (list first-res))
+                 (let [use-sat-opt? (and (some? sat-opt)
+                                         (empty? (:pbs ir))
+                                         (not= (or opt-strategy :auto) :linear))
+                       pinned-ir (pin-objective-ir ir objective sat-opt use-sat-opt? best-val)]
+                   (if-not pinned-ir
+                     (list first-res)
+                     (cons first-res
+                           (lazy-seq
+                             (if (budget-exhausted? rem-budget)
+                               (do (set-timeout-atom! timeout-atom) nil)
                                (let [^VecInt first-bc (build-blocking-clause (:model first-res) block-var-vec)]
                                  (when (pos? (.size first-bc))
                                    (enumerate-ir-solutions
                                      pinned-ir
                                      opts
-                                     rem-spec
+                                     rem-budget
                                      first-bc
                                      {:objective best-val :optimal? true}))))))))))))))
-     (enumerate-ir-solutions ir opts timeout-spec nil nil))))
+     (enumerate-ir-solutions ir opts budget nil nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Integer-level PB API
 ;; ---------------------------------------------------------------------------
 
 (defn- normalize-opts [opts]
-  (cond
-    (nil? opts) {}
-    (integer? opts) {:timeout opts}
-    (map? opts) opts
-    :else (throw (ex-info "Invalid solver options" {:opts opts}))))
+  (validate-solver-opts! opts))
 
 (defn- parse-objective-opt [opts]
+  (when (and (some? (:minimize opts)) (some? (:maximize opts)))
+    (throw (ex-info "Cannot specify both :minimize and :maximize"
+                    {:minimize (:minimize opts) :maximize (:maximize opts)})))
   (cond
-    (:minimize opts)
+    (some? (:minimize opts))
     (let [o (:minimize opts)]
       (if (map? o)
         (assoc o :sense :min)
         {:sense :min :terms o :offset 0}))
-    (:maximize opts)
+    (some? (:maximize opts))
     (let [o (:maximize opts)]
       (if (map? o)
         (assoc o :sense :max)
         {:sense :max :terms o :offset 0}))
     :else nil))
 
+(defn- valid-int-lit? [x]
+  (and (integer? x)
+       (not (zero? x))
+       (clojure.core/>= x (clojure.core/- Integer/MAX_VALUE))
+       (clojure.core/<= x Integer/MAX_VALUE)))
+
+(defn- validate-int-lit! [lit context-map]
+  (when-not (valid-int-lit? lit)
+    (throw (ex-info (str "Expected a non-zero 32-bit integer literal, got " (pr-str lit))
+                    (assoc context-map :literal lit))))
+  (int lit))
+
+(defn- add-norm-pb-to-ir! [norm clauses cards pbs]
+  (let [terms (:terms norm)
+        rhs (:rhs norm)]
+    (if (every? (fn [[c _]] (clojure.core/= c 1)) terms)
+      (let [lits (mapv (fn [[_ l]] (int l)) terms)
+            k (int rhs)]
+        (cond
+          (clojure.core/= k 1) [(conj! clauses lits) cards pbs]
+          (clojure.core/= k (count lits))
+          [(reduce (fn [cs l] (conj! cs [l])) clauses lits) cards pbs]
+          :else [clauses (conj! cards (sat/at-least k lits)) pbs]))
+      [clauses cards (conj! pbs norm)])))
+
 (defn- integer-items->ir [items opts]
-  (let [obj (parse-objective-opt opts)]
+  (let [obj (parse-objective-opt opts)
+        bvars (validate-block-vars! (:block-vars opts))
+        [init-mentioned init-max]
+        (reduce (fn [[seen mv] [_ l]]
+                  (let [li (validate-int-lit! l {:objective obj})
+                        v (int-var-fn li)]
+                    [(conj! seen v) (max mv v)]))
+                [(transient #{}) 0]
+                (:terms obj))
+        [init-mentioned init-max]
+        (reduce (fn [[seen mv] v]
+                  [(conj! seen v) (max mv v)])
+                [init-mentioned init-max]
+                bvars)]
     (loop [xs (seq items)
+           idx 0
+           unsat? false
            clauses (transient [])
            cards (transient [])
            pbs (transient [])
-           max-var (reduce (fn [m [_ l]] (max m (int-var-fn l))) 0 (:terms obj))]
-      (if-let [x (first xs)]
-        (cond
-          (pb-constraint? x)
-          (let [norm (normalize-pb-constraint x int-var-fn int-neg?-fn int-negate-fn)]
-            (cond
-              (clojure.core/= norm :contradiction) {:unsat? true}
-              (clojure.core/= norm :tautology) (recur (next xs) clauses cards pbs max-var)
-              :else
-              (let [mv (reduce (fn [m n]
-                                 (reduce (fn [m2 [_ l]] (max m2 (int-var-fn l))) m (:terms n)))
-                               max-var norm)]
-                (recur (next xs) clauses cards (reduce conj! pbs norm) mv))))
+           mentioned init-mentioned
+           max-var init-max]
+      (if (seq xs)
+        (let [x (first xs)]
+          (cond
+            (pb-constraint? x)
+            (let [[seen' mv']
+                  (reduce (fn [[s mv] [c l]]
+                            (when-not (integer? c)
+                              (throw (ex-info (str "PBConstraint coefficient at index " idx
+                                                   " must be an integer, got " (pr-str c))
+                                              {:index idx :item x :coeff c})))
+                            (let [li (validate-int-lit! l {:index idx :item x})
+                                  v (int-var-fn li)]
+                              [(conj! s v) (max mv v)]))
+                          [mentioned max-var]
+                          (:terms x))]
+              (if unsat?
+                (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                (let [norm (normalize-pb-constraint x int-var-fn int-neg?-fn int-negate-fn)]
+                  (cond
+                    (clojure.core/= norm :contradiction)
+                    (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
 
-          (sat/constraint? x)
-          (let [mv (reduce (fn [m l] (max m (int-var-fn l))) max-var (:literals x))]
-            (recur (next xs) clauses (conj! cards x) pbs mv))
+                    (clojure.core/= norm :tautology)
+                    (recur (next xs) (inc idx) false clauses cards pbs seen' mv')
 
-          :else
-          (let [cl (vec x)
-                mv (reduce (fn [m l] (max m (int-var-fn l))) max-var cl)]
-            (recur (next xs) (conj! clauses cl) cards pbs mv)))
-        {:unsat? false
-         :num-vars max-var
-         :clauses (persistent! clauses)
-         :cards (persistent! cards)
-         :pbs (persistent! pbs)}))))
+                    :else
+                    (recur (next xs) (inc idx) false clauses cards (reduce conj! pbs norm) seen' mv')))))
+
+            (sat/constraint? x)
+            (let [[lits seen' mv']
+                  (reduce (fn [[ls s mv] l]
+                            (let [li (validate-int-lit! l {:index idx :item x})
+                                  v (int-var-fn li)]
+                              [(conj! ls li) (conj! s v) (max mv v)]))
+                          [(transient []) mentioned max-var]
+                          (:literals x))
+                  lits (persistent! lits)]
+              (if unsat?
+                (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                (let [n (->num (:n x))
+                      t (:type x)
+                      cnt (count lits)
+                      distinct-vars? (clojure.core/= cnt (count (into #{} (map int-var-fn) lits)))]
+                  (if distinct-vars?
+                    (case t
+                      :at-least
+                      (cond
+                        (clojure.core/<= n 0) (recur (next xs) (inc idx) false clauses cards pbs seen' mv')
+                        (clojure.core/> n cnt) (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                        (clojure.core/= n 1) (recur (next xs) (inc idx) false (conj! clauses lits) cards pbs seen' mv')
+                        (clojure.core/= n cnt)
+                        (recur (next xs) (inc idx) false
+                               (reduce (fn [cs l] (conj! cs [l])) clauses lits)
+                               cards pbs seen' mv')
+                        :else
+                        (recur (next xs) (inc idx) false clauses (conj! cards (sat/at-least (int n) lits)) pbs seen' mv'))
+
+                      :at-most
+                      (cond
+                        (neg? n) (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                        (clojure.core/>= n cnt) (recur (next xs) (inc idx) false clauses cards pbs seen' mv')
+                        (zero? n)
+                        (recur (next xs) (inc idx) false
+                               (reduce (fn [cs l] (conj! cs [(- (int l))])) clauses lits)
+                               cards pbs seen' mv')
+                        :else
+                        (recur (next xs) (inc idx) false clauses (conj! cards (sat/at-most (int n) lits)) pbs seen' mv'))
+
+                      :exactly
+                      (cond
+                        (or (neg? n) (clojure.core/> n cnt))
+                        (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                        (zero? n)
+                        (recur (next xs) (inc idx) false
+                               (reduce (fn [cs l] (conj! cs [(- (int l))])) clauses lits)
+                               cards pbs seen' mv')
+                        (clojure.core/= n cnt)
+                        (recur (next xs) (inc idx) false
+                               (reduce (fn [cs l] (conj! cs [l])) clauses lits)
+                               cards pbs seen' mv')
+                        :else
+                        (recur (next xs) (inc idx) false clauses (conj! cards (sat/exactly (int n) lits)) pbs seen' mv')))
+                    ;; Repeated or complementary literals: normalize multiplicities via PB engine
+                    (let [op (case t :at-most :<= :at-least :>= :exactly :=)
+                          pbc (sat/->PBConstraint op (mapv (fn [l] [1 l]) lits) n)
+                          norm (normalize-pb-constraint pbc int-var-fn int-neg?-fn int-negate-fn)]
+                      (cond
+                        (clojure.core/= norm :contradiction)
+                        (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+
+                        (clojure.core/= norm :tautology)
+                        (recur (next xs) (inc idx) false clauses cards pbs seen' mv')
+
+                        :else
+                        (let [[cl' cd' pb']
+                              (reduce (fn [[cl cd pb] nr] (add-norm-pb-to-ir! nr cl cd pb))
+                                      [clauses cards pbs]
+                                      norm)]
+                          (recur (next xs) (inc idx) false cl' cd' pb' seen' mv'))))))))
+
+            (and (coll? x) (not (map? x)) (not (record? x)))
+            (let [[cl seen' mv']
+                  (reduce (fn [[acc s mv] l]
+                            (let [li (validate-int-lit! l {:index idx :item x})
+                                  v (int-var-fn li)]
+                              [(conj! acc li) (conj! s v) (max mv v)]))
+                          [(transient []) mentioned max-var]
+                          x)
+                  cl (persistent! cl)]
+              (if (or unsat? (empty? cl))
+                (recur (next xs) (inc idx) true clauses cards pbs seen' mv')
+                (recur (next xs) (inc idx) false (conj! clauses cl) cards pbs seen' mv')))
+
+            :else
+            (throw (ex-info (str "Invalid integer CNF/PB item at index " idx ": " (pr-str x)
+                                 "; expected a clause collection of non-zero integers, cardinality constraint, or PBConstraint")
+                            {:index idx :item x}))))
+        (if unsat?
+          {:unsat? true}
+          {:unsat? false
+           :num-vars max-var
+           :model-vars (vec (sort (persistent! mentioned)))
+           :clauses (persistent! clauses)
+           :cards (persistent! cards)
+           :pbs (persistent! pbs)})))))
 
 (defn solve-pb
   "Solve integer-level clauses, cardinality constraints, and PBConstraints.
@@ -1873,6 +2319,7 @@
                             :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms obj-spec))))]
      {:ir {:unsat? false
            :num-vars (count vars)
+           :model-vars (vec (range 1 (inc (count vars))))
            :clauses int-clauses
            :cards int-cards
            :pbs int-pbs}
@@ -1890,27 +2337,47 @@
       (sat/formula? x)
       (boolean? x)))
 
+(defn- plain-var?
+  "True if v is a valid plain symbolic variable (not nil, boolean, formula, or library node)."
+  [v]
+  (and (some? v)
+       (not (symbolic-pb-item? v))
+       (or (sat/internal-lit? v)
+           (not (sat/library-node? v)))))
+
 (defn- plain-literal?
   "True if x is a plain symbolic variable or (! plain-symbolic-variable)."
   [x]
-  (or (not (symbolic-pb-item? x))
-      (and (sat/not? x) (not (symbolic-pb-item? (:literal x))))))
+  (or (plain-var? x)
+      (and (sat/not? x) (plain-var? (:literal x)))))
 
 (defn- post-symbolic-items! [ctx items formula-mode?]
-  (doseq [item items]
-    (cond
-      (symbolic-pb-item? item)
-      (post-formula item ctx :pos)
+  (loop [xs (seq items)
+         idx 0]
+    (when (seq xs)
+      (let [item (first xs)]
+        (when (nil? item)
+          (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
+        (cond
+          (symbolic-pb-item? item)
+          (post-formula item ctx :pos)
 
-      (and (not formula-mode?) (sequential? item))
-      (if (every? plain-literal? item)
-        (do
-          (doseq [l item] (record-user-bool! ctx (sym-var-fn l)))
-          (emit-clause! ctx item))
-        (post-formula (apply sat/OR item) ctx :pos))
+          (and (not formula-mode?) (or (sequential? item) (set? item)))
+          (do
+            (doseq [l item]
+              (when (or (nil? l) (and (sat/not? l) (nil? (:literal l))))
+                (throw (ex-info (str "Invalid nil literal in clause at index " idx)
+                                {:index idx :clause item :literal l}))))
+            (if (every? plain-literal? item)
+              (do
+                (doseq [l item]
+                  (record-user-bool! ctx (sym-var-fn l)))
+                (emit-clause! ctx item))
+              (post-formula (apply sat/OR item) ctx :pos)))
 
-      :else
-      (post-formula item ctx :pos))))
+          :else
+          (post-formula item ctx :pos)))
+      (recur (next xs) (inc idx)))))
 
 (defn compile-symbolic-pb
   "Compile a collection of symbolic CNF clauses, cardinality constraints,
@@ -1945,7 +2412,6 @@
   (let [true-vars (into #{} (filter pos?) raw-model)]
     (into []
           (comp (remove aux-var?)
-                (remove sat/temporary?)
                 (map (fn [v]
                        (if (contains? true-vars (int (sym->int v)))
                          v

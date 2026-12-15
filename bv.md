@@ -17,7 +17,7 @@ Whereas `rolling-stones.fd` models bounded mathematical integers with exact (non
 (require '[rolling-stones.bv :as bv])
 ```
 
-Like `rolling-stones.fd`, bitvector variables can be named with any Clojure value, and solutions are returned as `{var-key value ...}` maps (unsigned integers for bitvector variables, `true`/`false` for Boolean variables). Bitvector and Boolean variable keys must be disjoint.
+Like `rolling-stones.fd`, bitvector variables can be named with almost any Clojure value (excluding numbers, booleans, `nil`, and formula/expression/constraint records — use keywords or tagged vectors such as `[:x 1]` for integer-indexed variables), and solutions are returned as `{var-key value ...}` maps (unsigned integers for bitvector variables, `true`/`false` for Boolean variables). Bitvector and Boolean variable keys must be disjoint, and conflicting width declarations for the same variable are rejected.
 
 ### Declaring Bitvector Variables
 

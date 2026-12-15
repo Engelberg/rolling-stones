@@ -3,7 +3,10 @@
             [clojure.test :refer [deftest is testing]]
             [rolling-stones.core :as sat :refer [! AND OR NOT IMP IFF XOR IF-ELSE COND
                                                  at-most at-least exactly]]
+            [rolling-stones.bv :as bv]
             [rolling-stones.fd :as fd]))
+
+(defrecord CustomFDKey [name])
 
 ;; ---------------------------------------------------------------------------
 ;; Domains, Validation, Solution Map, Helpers
@@ -2320,3 +2323,450 @@
       (is (true? @ta)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :timeout and :timeout-on-conflicts"
                           (fd/solve [(fd/in :x 1 3)] {:timeout 1000 :timeout-on-conflicts 50})))))
+
+(deftest audit-regression-fd-test
+  (testing "#1: Narrowed bounds and interior gaps on abs, min-of, and max-of"
+    (let [s (fd/solve [(fd/in :x -3 3) (fd/<= (fd/abs :x) 1)] {:maximize :x})]
+      (is (= {:x 1} s))
+      (is (= 1 (:objective (meta s))))
+      (is (true? (:optimal? (meta s)))))
+    (doseq [enc [:order :direct :binary]]
+      (is (= (into #{} (for [x (range -3 4) :when (<= (Math/abs x) 1)] {:x x}))
+             (set (fd/solutions [(fd/in :x -3 3 {:encoding enc}) (fd/<= (fd/abs :x) 1)]))))
+      (is (= (into #{} (for [x (range -3 4) :when (and (<= (Math/abs x) 2) (not= (Math/abs x) 1))] {:x x}))
+             (set (fd/solutions [(fd/in :x -3 3 {:encoding enc})
+                                 (fd/<= (fd/abs :x) 2)
+                                 (fd/!= (fd/abs :x) 1)]))))
+      (is (= (into #{} (for [x (range 3) y (range 3) :when (<= (max x y) 1)] {:x x :y y}))
+             (set (fd/solutions [(fd/in-all [:x :y] 0 2 {:encoding enc})
+                                 (fd/<= (fd/max-of :x :y) 1)]))))
+      (is (= (into #{} (for [x (range 3) y (range 3) :when (>= (min x y) 1)] {:x x :y y}))
+             (set (fd/solutions [(fd/in-all [:x :y] 0 2 {:encoding enc})
+                                 (fd/>= (fd/min-of :x :y) 1)]))))
+      (is (= (into #{} (for [x (range 4) y (range 4) :let [m (max x y)] :when (and (<= m 2) (not= m 1))] {:x x :y y}))
+             (set (fd/solutions [(fd/in-all [:x :y] 0 3 {:encoding enc})
+                                 (fd/<= (fd/max-of :x :y) 2)
+                                 (fd/!= (fd/max-of :x :y) 1)]))))
+      (is (= (into #{} (for [x (range 4) y (range 4) :let [m (min x y)] :when (and (>= m 1) (not= m 2))] {:x x :y y}))
+             (set (fd/solutions [(fd/in-all [:x :y] 0 3 {:encoding enc})
+                                 (fd/>= (fd/min-of :x :y) 1)
+                                 (fd/!= (fd/min-of :x :y) 2)]))))))
+
+  (testing "#2: Bool-sum vs FD variable polarity across all 5 relations, signs, and encodings"
+    (let [s (fd/solve [(fd/in :x 0 1) :p :q (fd/<= (AND :p :q) :x)] {:minimize :x})]
+      (is (= {:x 1 :p true :q true} s))
+      (is (= 1 (:objective (meta s)))))
+    (doseq [enc [:direct :order :binary]
+            [fd-op clj-op] [[fd/= =] [fd/< <] [fd/<= <=] [fd/> >] [fd/>= >=]]
+            [form eval-f] [[(AND :p :q) #(and %1 %2)]
+                           [(OR :p :q)  #(or %1 %2)]]]
+      ;; form <op> x
+      (is (= (into #{} (for [x (range 3) p [false true] q [false true]
+                             :when (clj-op (if (eval-f p q) 1 0) x)]
+                         {:x x :p p :q q}))
+             (set (fd/solutions [(fd/in :x 0 2 {:encoding enc}) (fd/bool-all [:p :q])
+                                 (fd-op form :x)]))))
+      ;; x <op> form
+      (is (= (into #{} (for [x (range 3) p [false true] q [false true]
+                             :when (clj-op x (if (eval-f p q) 1 0))]
+                         {:x x :p p :q q}))
+             (set (fd/solutions [(fd/in :x 0 2 {:encoding enc}) (fd/bool-all [:p :q])
+                                 (fd-op :x form)]))))
+      ;; (1 - form) <op> x
+      (is (= (into #{} (for [x (range 3) p [false true] q [false true]
+                             :when (clj-op (- 1 (if (eval-f p q) 1 0)) x)]
+                         {:x x :p p :q q}))
+             (set (fd/solutions [(fd/in :x 0 2 {:encoding enc}) (fd/bool-all [:p :q])
+                                 (fd-op (fd/- 1 form) :x)]))))))
+
+  (testing "#3: cumulative compound Boolean resource demands (fixed, variable, and event-point horizons)"
+    (is (nil? (fd/solve [:a :b (fd/cumulative [0] [1] [(AND :a :b)] 0)])))
+    (is (= (into #{} (for [s [0 1] a [false true] b [false true] :when (not (and a b))]
+                       {:s s :a a :b b}))
+           (set (fd/solutions [(fd/in :s 0 1) (fd/bool-all [:a :b])
+                               (fd/cumulative [:s] [1] [(AND :a :b)] 0)]))))
+    ;; Negative Boolean term in resource demand: 2 - (AND :a :b) <= 1 requires a & b both true
+    (is (= #{{:s 0 :a true :b true} {:s 1 :a true :b true}}
+           (set (fd/solutions [(fd/in :s 0 1) (fd/bool-all [:a :b])
+                               (fd/cumulative [:s] [1] [(fd/- 2 (AND :a :b))] 1)]))))
+    ;; Event-point horizon (> 1000)
+    (is (nil? (fd/solve [:a :b (fd/in :s 0 0)
+                         (fd/cumulative [:s 2000] [1 1] [(AND :a :b) 0] 0)]))))
+
+  (testing "#4: Direct equality and disequality preserve nonzero offsets in both operand orders"
+    (is (= #{{:x 0 :y 1}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/= (fd/scalar-product [-1 1] [:x :y]) 1)]))))
+    (is (= #{{:x 0 :y 1}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/= (fd/- :y :x) 1)]))))
+    (is (= #{{:x 1 :y 0}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/= (fd/scalar-product [1 -1] [:x :y]) 1)]))))
+    (is (= #{{:x 0 :y 0} {:x 1 :y 0} {:x 1 :y 1}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/!= (fd/scalar-product [-1 1] [:x :y]) 1)]))))
+    (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 1}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/!= (fd/scalar-product [1 -1] [:x :y]) 1)])))))
+
+  (testing "#5: Binary and order optimization over negative bounds terminates accurately"
+    (doseq [strat [:auto :binary :linear]]
+      (let [s1 (fd/solve [(fd/in :x -2 -1 {:encoding :binary}) (OR (fd/= :x -1))]
+                         {:minimize :x :opt-strategy strat})
+            s2 (fd/solve [(fd/in :x -2 -1 {:encoding :binary}) (OR (fd/= :x -2))]
+                         {:maximize :x :opt-strategy strat})
+            ta (atom false)
+            s3 (fd/solve [(fd/in :x -200 -1) (OR (fd/= :x -199))]
+                         {:minimize :x :opt-strategy strat :timeout 500 :timeout-atom ta})
+            s4 (fd/solve [(fd/in :x -200 -1) (OR (fd/= :x -2))]
+                         {:maximize :x :opt-strategy strat :timeout 500 :timeout-atom ta})]
+        (is (= {:x -1} s1))
+        (is (= -1 (:objective (meta s1))))
+        (is (= {:x -2} s2))
+        (is (= -2 (:objective (meta s2))))
+        (is (= {:x -199} s3))
+        (is (= -199 (:objective (meta s3))))
+        (is (= {:x -2} s4))
+        (is (= -2 (:objective (meta s4))))
+        (is (false? @ta)))))
+
+  (testing "#6: Duplicate expressions in all-different and all-different-except-0"
+    (is (= [{:x 0}]
+           (vec (fd/solutions [(fd/in :x 0 1)
+                               (fd/all-different-except-0 [:x (fd/+ :x 0)])]))))
+    (is (= [{:x 0 :y 0}]
+           (vec (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/all-different-except-0 [:x :x (fd/* 2 :y) (fd/* 2 :y)])]))))
+    (is (= [{:x 0 :y 0}]
+           (vec (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/all-different-except-0 [(fd/* 2 :y) (fd/+ :y :y) :x (fd/+ :x 0)])]))))
+    (is (nil? (fd/solve [(fd/in :x 0 1) (fd/all-different [:x (fd/+ :x 0)])])))
+    (is (nil? (fd/solve [(fd/in :x 0 1) (fd/all-different-except-0 [1 1 :x])])))
+    (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 0}}
+           (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                               (fd/all-different-except-0 [0 0 :x :y])])))))
+
+  (testing "#8, #11, #12: FD nil rejection, temp-prefixed symbols, and guarded bool vars"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"index 1"
+                          (fd/solve [:a nil (! :a)])))
+    (is (nil? (fd/solve [:a false (! :a)])))
+    (is (= {'temperature true} (fd/solve ['temperature])))
+    (is (= 8 (count (fd/solutions [(fd/in :x 0 1) (IMP false (fd/<= (OR :a :b) :x))])))))
+
+  (testing "#13: Empty rank domains in eager hcp and circuit match lazy semantics"
+    (let [g [[:a :b] [:b :a] [:b :c] [:c :b]]
+          c-opt (fd/hcp g {:directed true :spanning [:a]})
+          c-req (fd/hcp g {:directed true :spanning [:a :c]})
+          eager-sols (set (map fd/subgraph (fd/solutions [c-opt] {:graph-encoding :eager})))
+          lazy-sols  (set (map fd/subgraph (fd/solutions [c-opt] {:graph-encoding :lazy})))]
+      (is (= eager-sols lazy-sols))
+      (is (= #{{:nodes #{:a} :edges []}
+               {:nodes #{:a :b} :edges [[:a :b] [:b :a]]}}
+             eager-sols))
+      (is (nil? (fd/solve [c-req] {:graph-encoding :eager})))
+      (is (nil? (fd/solve [c-req] {:graph-encoding :lazy}))))
+    (is (nil? (fd/solve [(fd/in :b 0 2) (fd/circuit [1 :b 1])] {:graph-encoding :eager})))
+    (is (nil? (fd/solve [(fd/in :b 0 2) (fd/circuit [1 :b 1])] {:graph-encoding :lazy}))))
+
+  (testing "#14: Directed multigraph acyclicity allows same-direction parallel edges and forbids 2-cycles"
+    (doseq [genc [:eager :lazy]]
+      (let [g-par (fd/acyclic [[:a :b 1] [:a :b 2]] {:directed true :multigraph true})
+            g-opp (fd/acyclic [[:a :b 1] [:b :a 2]] {:directed true :multigraph true})
+            g-und (fd/acyclic [[:a :b 1] [:a :b 2]] {:directed false :multigraph true})]
+        (is (some? (fd/solve (into [g-par] (fd/edge-vars g-par)) {:graph-encoding genc})))
+        (is (nil?  (fd/solve (into [g-opp] (fd/edge-vars g-opp)) {:graph-encoding genc})))
+        (is (nil?  (fd/solve (into [g-und] (fd/edge-vars g-und)) {:graph-encoding genc}))))))
+
+  (testing "#15: Implications and Boolean connectives guard partial operations"
+    (is (= #{{:x 0} {:x 1}}
+           (set (fd/solutions [(fd/in :x 0 1)
+                               (IMP (fd/!= :x 0) (fd/= (fd/quot 1 :x) 1))]))))
+    (is (= #{{:x 0} {:x 1}}
+           (set (fd/solutions [(fd/in :x 0 1)
+                               (IMP (fd/= :x 0) (fd/= (fd/nth [5] :x) 5))]))))
+    (is (= #{{:e -1} {:e 2}}
+           (set (fd/solutions [(fd/in :e -1 2)
+                               (IMP (fd/>= :e 0) (fd/= (fd/pow 2 :e) 4))]))))
+    (is (= #{{:x 0} {:x 1} {:x 5}}
+           (set (fd/solutions [(fd/in :x 0 5)
+                               (IMP (fd/!= :x 0) (fd/= (fd/mod 5 :x) 0))]))))
+    (is (= #{{:x 0}}
+           (set (fd/solutions [(fd/in :x 0 1)
+                               (NOT (fd/= (fd/quot 1 :x) 1))]))))
+    (is (= #{{:x 0 :p false} {:x 1 :p false} {:x 1 :p true}}
+           (set (fd/solutions [(fd/in :x 0 1) (fd/bool :p)
+                               (IMP (fd/!= :x 0) (fd/= (fd/quot 1 :x) 1))
+                               (IMP :p (fd/= (fd/quot 1 :x) 1))]))))
+    ;; Top-level unguarded partial operations remain globally enforced
+    (is (= #{{:x 1}}
+           (set (fd/solutions [(fd/in :x 0 1) (fd/= (fd/quot 1 :x) 1)]))))
+    (is (= #{{:x 0}}
+           (set (fd/solutions [(fd/in :x 0 1) (fd/= (fd/nth [5] :x) 5)])))))
+
+  (testing "#16: Sparse domains avoid per-hole clause explosion"
+    (let [st1 (fd/stats [(fd/in :x (mapv #(* 100 %) (range 65)))])
+          st2 (fd/stats [(fd/in :x (mapv #(* 1000000000 %) (range 65)))])
+          st3 (fd/stats [(fd/in :x (mapv #(* 1000000000 %) (range 65)) {:encoding :binary})])]
+      (is (= {:direct 1} (:encodings st1)))
+      (is (< (:clauses st1) 100))
+      (is (= {:direct 1} (:encodings st2)))
+      (is (= {:direct+binary 1} (:encodings st3)))
+      (is (< (:clauses st3) 5000))
+      (is (= {:x 64000000000}
+             (fd/solve [(fd/in :x (mapv #(* 1000000000 %) (range 65)) {:encoding :binary})]
+                       {:maximize :x})))))
+
+  (testing "#18 & #20: FD option validation and reserved variable keys"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :encoding"
+                          (fd/in :x 0 1 {:encoding :wrong})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown fd/in option"
+                          (fd/in :x 0 1 {:bogus true})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Conflicting :encoding"
+                          (fd/solve [(fd/in :x 0 1 {:encoding :direct})
+                                     (fd/in :x 0 1 {:encoding :binary})])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :minimize and :maximize"
+                          (fd/solve [(fd/in :x 0 1)] {:minimize :x :maximize :x})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :opt-strategy"
+                          (fd/solve [(fd/in :x 0 1)] {:minimize :x :opt-strategy :wrong})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :graph-encoding"
+                          (fd/solve [(fd/in :x 0 1)] {:graph-encoding :wrong})))
+    (doseq [bad [1 0 -3 true false nil (fd/+ :x 1)]]
+      (is (thrown? clojure.lang.ExceptionInfo (fd/in bad 0 1)))
+      (is (thrown? clojure.lang.ExceptionInfo (fd/bool bad)))))
+
+  (testing "#21: Domains at and adjacent to Long/MIN_VALUE and Long/MAX_VALUE"
+    (doseq [enc [:direct :order :binary]]
+      (is (= #{{:x (dec Long/MAX_VALUE)} {:x Long/MAX_VALUE}}
+             (set (fd/solutions [(fd/in :x (dec Long/MAX_VALUE) Long/MAX_VALUE {:encoding enc})]))))
+      (is (= #{{:x Long/MIN_VALUE} {:x (inc Long/MIN_VALUE)}}
+             (set (fd/solutions [(fd/in :x Long/MIN_VALUE (inc Long/MIN_VALUE) {:encoding enc})]))))
+      (is (= #{{:x Long/MIN_VALUE} {:x Long/MAX_VALUE}}
+             (set (fd/solutions [(fd/in :x #{Long/MIN_VALUE Long/MAX_VALUE} {:encoding enc})])))))
+    (is (= {:x Long/MAX_VALUE} (fd/solve [(fd/in :x Long/MIN_VALUE Long/MAX_VALUE)] {:maximize :x})))
+    (is (= {:x Long/MIN_VALUE} (fd/solve [(fd/in :x Long/MIN_VALUE Long/MAX_VALUE)] {:minimize :x})))
+    (is (nil? (fd/solve [(fd/in :x Long/MAX_VALUE Long/MAX_VALUE) (fd/!= :x Long/MAX_VALUE)])))
+    (is (nil? (fd/solve [(fd/in :x Long/MIN_VALUE Long/MIN_VALUE) (fd/!= :x Long/MIN_VALUE)]))))
+
+  (testing "#17: Pure-SAT FD optimization respects :allow-suboptimal? on timeout"
+    (let [pigeons 9
+          holes 8
+          at-least-one (for [p (range pigeons)]
+                         (apply OR :esc (for [h (range holes)] [:p p h])))
+          at-most-one (for [h (range holes)
+                            p1 (range pigeons)
+                            p2 (range (inc p1) pigeons)]
+                        (OR :esc (! [:p p1 h]) (! [:p p2 h])))]
+      (doseq [enc [:binary :order]]
+        (let [prob (concat [(fd/in :z 0 1 {:encoding enc})
+                            (IFF :esc (fd/= :z 1))]
+                           at-least-one
+                           at-most-one)
+              ta1 (atom false)
+              r1 (fd/solve prob {:minimize :z :strategy :positive :timeout-on-conflicts 20 :timeout-atom ta1})
+              ta2 (atom false)
+              r2 (fd/solve prob {:minimize :z :strategy :positive :timeout-on-conflicts 20
+                                 :allow-suboptimal? true :timeout-atom ta2})]
+          (is (nil? r1) (str "Expected nil without :allow-suboptimal? for " enc))
+          (is (true? @ta1))
+          (is (= 1 (:z r2)) (str "Expected incumbent with :allow-suboptimal? for " enc))
+          (is (= 1 (:objective (meta r2))))
+          (is (false? (:optimal? (meta r2))))
+          (is (true? @ta2))))))
+
+  (testing "#25: string->automaton ignores whitespace outside <...> and {...}"
+    (let [sols1 (set (fd/solutions [(fd/in-all [:a :b :c] 0 1)
+                                    (fd/regular [:a :b :c] "0 1 *")]))
+          sols2 (set (fd/solutions [(fd/in-all [:a :b :c] 0 1)
+                                    (fd/regular [:a :b :c] "01*")]))
+          sols3 (set (fd/solutions [(fd/in-all [:a :b] 0 2)
+                                    (fd/regular [:a :b] "[0 1] [ 1 - 2 ]")]))
+          sols4 (set (fd/solutions [(fd/in-all [:a :b] 0 2)
+                                    (fd/regular [:a :b] "[01][1-2]")]))]
+      (is (= sols2 sols1))
+      (is (= sols4 sols3))))
+
+  (testing "#29: Skipped guarded PB inequalities reject misplaced declarations/constraints and keep exact keys"
+    (let [sols (vec (fd/solutions [(fd/in :x 0 1)
+                                   (IMP false (at-least 1 [(fd/= :x 1)]))]))]
+      (is (= 2 (count sols)))
+      (is (= #{{:x 0} {:x 1}} (set sols))))
+    (doseq [bad [(fd/in :z 1 2)
+                 (fd/bool :z)
+                 (fd/all-different [:x])
+                 (fd/table-in [:x] [[0]])
+                 (fd/+ :x 1)
+                 (bv/= :x 1)]]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (fd/solve [(fd/in :x 0 1) (IMP false (at-least 1 [bad]))]))
+          (str "Expected rejection of misplaced node inside skipped guard: " bad))))
+
+  (testing "#30: rem and mod by +/-1 at Long/MIN_VALUE preserve optimum and operand definedness"
+    (let [lo Long/MIN_VALUE]
+      (doseq [op [fd/rem fd/mod]
+              d [-1 1]]
+        (let [m (fd/solve [(fd/in :x lo (inc lo)) (fd/= (op :x d) 0)] {:minimize :x})]
+          (is (= {:x lo} m))
+          (is (= lo (:objective (meta m))))
+          (is (true? (:optimal? (meta m)))))
+        (is (= {:x lo} (fd/solve [(fd/in :x lo lo) (fd/= (op :x d) 0)]))))
+      ;; Operand definedness preserved even when rem/mod by -1 folds to 0
+      (is (= #{{:z 1}}
+             (set (fd/solutions [(fd/in :z 0 1) (fd/= (fd/rem (fd/quot 1 :z) -1) 0)]))))
+      (is (= #{{:z 1}}
+             (set (fd/solutions [(fd/in :z 0 1) (fd/= (fd/mod (fd/quot 1 :z) -1) 0)]))))
+      ;; Variable divisor hitting Long/MIN_VALUE / -1 reports clear range error instead of silent drop
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                            (fd/solve [(fd/in :x lo (inc lo)) (fd/in :y -2 -1) (fd/= (fd/rem :x :y) 0)])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                            (fd/solve [(fd/in :x lo (inc lo)) (fd/in :y -2 -1) (fd/= (fd/mod :x :y) 0)])))))
+
+  (testing "#31: Implicit Boolean conversion matches explicit fd/bool->int for partial expressions"
+    (let [r-quot (fd/= (fd/quot 1 :x) 1)
+          r-nth  (fd/= (fd/nth [5] :x) 5)
+          xs     [(fd/in :x 0 1)]]
+      (doseq [r [r-quot r-nth]]
+        ;; Objectives: minimize & maximize agree between implicit r and explicit (fd/bool->int r)
+        (doseq [sense [:minimize :maximize]]
+          (let [m1 (fd/solve xs {sense r})
+                m2 (fd/solve xs {sense (fd/bool->int r)})]
+            (is (= m2 m1))
+            (is (= (select-keys (meta m2) [:objective :optimal?])
+                   (select-keys (meta m1) [:objective :optimal?])))))
+        ;; Equality constraints with 0 and 1 agree
+        (doseq [target [0 1]]
+          (is (= (set (fd/solutions (conj xs (fd/= (fd/bool->int r) target))))
+                 (set (fd/solutions (conj xs (fd/= r target))))))
+          (is (= (set (fd/solutions (conj xs (fd/= (fd/bool->int (AND false r)) target))))
+                 (set (fd/solutions (conj xs (fd/= (AND false r) target))))))))
+      ;; Specific values verified
+      (is (= #{{:x 0}} (set (fd/solutions [(fd/in :x 0 1) (fd/= r-quot 0)]))))
+      (is (= #{{:x 0} {:x 1}} (set (fd/solutions [(fd/in :x 0 1) (fd/= (AND false r-quot) 0)]))))
+      ;; Raw arithmetic objective still requires valid operands
+      (let [m (fd/solve [(fd/in :x 0 1)] {:minimize (fd/quot 1 :x)})]
+        (is (= {:x 1} m))
+        (is (= 1 (:objective (meta m)))))))
+
+  (testing "#32: Reified 64-bit comparisons, extreme horizons, and regex class at Long/MAX_VALUE"
+    (is (= {:x 0}
+           (fd/solve [(fd/in :x Long/MIN_VALUE Long/MAX_VALUE)
+                      (OR (fd/>= :x 0))]
+                     {:minimize :x})))
+    (is (nil? (fd/solve [(fd/in :x 0 1 {:encoding :binary})
+                         (OR (fd/< :x Long/MIN_VALUE))])))
+    (is (= #{{:x 0} {:x 1}}
+           (set (fd/solutions [(fd/in :x 0 1 {:encoding :binary})
+                               (OR (fd/>= :x Long/MIN_VALUE))]))))
+    (is (nil? (fd/solve [(fd/in :x 0 1 {:encoding :binary})
+                         (OR (fd/> :x Long/MAX_VALUE))])))
+    (is (= #{{:x 0} {:x 1}}
+           (set (fd/solutions [(fd/in :x 0 1 {:encoding :binary})
+                               (OR (fd/<= :x Long/MAX_VALUE))]))))
+    (is (some? (fd/solve [(fd/cumulative [Long/MIN_VALUE 0] [1 1] [1 1] 1)])))
+    (is (some? (fd/solve [(fd/disjunctive [Long/MIN_VALUE 0] [1 1])])))
+    (is (some? (fd/solve [(fd/diffn [Long/MIN_VALUE 0 10] [0 0 0] [1 1 1] [1 1 1])])))
+    (let [dfa (fd/string->automaton "[<9223372036854775806>-<9223372036854775807>]")
+          sols (set (fd/solutions [(fd/in :x (- Long/MAX_VALUE 2) Long/MAX_VALUE)
+                                   (fd/regular [:x] dfa)]))]
+      (is (= #{{:x (dec Long/MAX_VALUE)} {:x Long/MAX_VALUE}} sols))))
+
+  (testing "#34: Boolean false in objectives and encoding options handled consistently"
+    (doseq [sense [:minimize :maximize]]
+      (let [m-f  (fd/solve [(fd/in :x 0 1)] {sense false})
+            m-bf (fd/solve [(fd/in :x 0 1)] {sense (fd/bool->int false)})
+            m-t  (fd/solve [(fd/in :x 0 1)] {sense true})]
+        (is (some? m-f))
+        (is (= 0 (:objective (meta m-f))))
+        (is (true? (:optimal? (meta m-f))))
+        (is (= (:objective (meta m-bf)) (:objective (meta m-f))))
+        (is (= 1 (:objective (meta m-t))))
+        (is (true? (:optimal? (meta m-t))))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :encoding"
+                          (fd/in :x 0 1 {:encoding false})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown :graph-encoding"
+                          (fd/solve [(fd/in :x 0 1)] {:graph-encoding false}))))
+
+  (testing "#35: Cross-namespace library records rejected as FD keys; ordinary user records allowed"
+    (is (thrown? clojure.lang.ExceptionInfo (fd/in (bv/= :x 1) 1 2)))
+    (is (thrown? clojure.lang.ExceptionInfo (fd/bool (bv/= :x 1))))
+    (let [k (->CustomFDKey :a)]
+      (is (= {k 2} (fd/solve [(fd/in k 1 2)] {:maximize k})))))
+
+  (testing "#37: Graph decision keys validate against booleans, nil, and library records"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid graph node decision variable"
+                          (fd/connected [[true :b]] {:spanning true})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid graph node decision variable"
+                          (fd/connected [[false :b]] {:spanning true})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid graph node decision variable"
+                          (fd/connected [[nil :b]] {:spanning true})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid graph edge decision variable"
+                          (fd/connected [[:a :b]] {:spanning true :edge-var-fn (constantly true)})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid graph edge decision variable"
+                          (fd/connected [[:a :b]] {:edge-var-fn (constantly (fd/= :x 1))})))
+    ;; Wrapping boolean/nil labels with :node-var-fn preserves original labels and valid subgraphs
+    (doseq [genc [:eager :lazy]
+            lbl [true false nil]]
+      (let [c (fd/connected [[lbl :b]] {:spanning true :node-var-fn #(vector :node %)})
+            sols (mapv fd/subgraph (fd/solutions [c] {:graph-encoding genc}))]
+        (is (= [{:nodes #{lbl :b} :edges [[lbl :b]]}] sols)))))
+
+  (testing "#38: Sparse divisors use actual nonzero candidates instead of hallucinating +/-1"
+    (let [n 4000000000
+          s1 (set (fd/solutions [(fd/in :x n n) (fd/in :y [(- n) n]) (fd/= (fd/rem :x :y) 0)]))]
+      (is (= #{{:x n :y (- n)} {:x n :y n}} s1)))
+    (let [lo Long/MIN_VALUE]
+      ;; Compare combined sparse domain [-3 3] against union of singletons for rem, quot, and mod
+      (doseq [[op ref-fn] [[fd/rem rem] [fd/quot quot] [fd/mod mod]]]
+        (let [expected (into #{}
+                             (mapcat (fn [yv]
+                                       (let [target (ref-fn lo yv)]
+                                         (map #(assoc % :r target)
+                                              (fd/solutions [(fd/in :x lo lo) (fd/in :y yv yv)
+                                                             (fd/= (op :x :y) target)]))))
+                                     [-3 3]))
+              actual (into #{}
+                           (mapcat (fn [target]
+                                     (map #(assoc % :r target)
+                                          (fd/solutions [(fd/in :x lo lo) (fd/in :y [-3 3])
+                                                         (fd/= (op :x :y) target)])))
+                                   (distinct (map :r expected))))]
+          (is (= expected actual) (str "Mismatch for sparse divisor with " op))))))
+
+  (testing "#39: Skipped guarded PB inequalities validate FD predicate operands without emitting clauses"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 0 1) (IMP false (at-least 1 [(fd/= :typo :x)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 0 1) (IMP false (at-least 1 [(fd/member :typo [0 1])]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 0 1) (IMP false (at-least 1 [(fd/count [:x :typo] 1 1)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 0 1)
+                                     (IMP false (at-least 1 [(fd/= (fd/+ 1 (fd/= :typo 0)) 1)]))])))
+    ;; Valid skipped guard with declared bool retains bool var and emits 0 extra PB constraints
+    (let [sols (set (fd/solutions [(fd/in :x 0 1) (fd/bool :flag)
+                                   (IMP false (at-least 1 [(fd/= (fd/+ :x :flag) 1)]))]))]
+      (is (= #{{:x 0 :flag false} {:x 0 :flag true}
+               {:x 1 :flag false} {:x 1 :flag true}}
+             sols))))
+
+  (testing "#40: Extreme custom :base works cleanly on representable indices or throws ex-info"
+    (let [hi Long/MAX_VALUE]
+      (is (= {:i hi}
+             (fd/solve [(fd/in :i hi hi) (fd/= (fd/nth [5 7] :i {:base hi}) 5)])))
+      (is (nil? (fd/solve [(fd/in :i hi hi) (fd/= (fd/nth [5 7] :i {:base hi}) 7)])))
+      (is (= {:i hi}
+             (fd/solve [(fd/in :i hi hi) (fd/element :i [5 7] 5 {:base hi})])))
+      (is (nil? (fd/solve [(fd/in :i hi hi) (fd/element :i [5 7] 7 {:base hi})])))
+      ;; Indexing globals that require full index range throw clean ExceptionInfo
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                            (fd/solve [(fd/in-all [:a :b] 0 1) (fd/= (fd/argmax [:a :b] {:base hi}) hi)])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                            (fd/solve [(fd/in-all [:a :b] hi hi) (fd/circuit [:a :b] {:base hi})])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer range"
+                            (fd/solve [(fd/in-all [:a :b :c :d] hi hi)
+                                       (fd/assignment [:a :b] [:c :d] {:base hi})])))
+      ;; Invalid non-long :base rejected with ExceptionInfo
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer"
+                            (fd/nth [5 7] :i {:base (inc' hi)})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"64-bit signed integer"
+                            (fd/element :i [5 7] 5 {:base false}))))))

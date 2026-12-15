@@ -1,6 +1,5 @@
 (ns rolling-stones.sat
-  (:require [clojure.pprint]
-            [clojure.string :as str]))
+  (:require [clojure.pprint]))
 
 (def ^:dynamic *timeout-on-conflicts* false)
 
@@ -156,13 +155,62 @@
                   :else (IF-ELSE t e (step more))))))]
     (step clauses)))
 
-(defn temporary? [var]
-  (let [literal (if-let [literal (:literal var)] literal var)]
-    (and (symbol? literal)
-         (str/starts-with? (name literal) "temp"))))
+(defrecord AuxVar [id])
+
+(defn aux-var?
+  "Returns true if x is an internal auxiliary variable introduced during compilation."
+  [x]
+  (let [v (if (not? x) (:literal x) x)]
+    (instance? AuxVar v)))
+
+(defn temporary?
+  "Returns true if var is a compiler-generated temporary/auxiliary variable."
+  [var]
+  (aux-var? var))
 
 (defn formula? [x]
   (contains? #{Not And Or Xor Imp Iff} (type x)))
+
+;; ---------------------------------------------------------------------------
+;; Marker protocols for reserved library AST/constraint/literal records
+;; ---------------------------------------------------------------------------
+
+(defprotocol ILibraryNode
+  "Marker protocol for rolling-stones AST, formula, constraint, expression,
+   declaration, and internal literal/variable records."
+  (-library-node? [this]))
+
+(defn library-node?
+  "Returns true if x is a rolling-stones formula, constraint, expression,
+   declaration, or internal literal record (reserved; not a valid user variable key)."
+  [x]
+  (and (some? x) (boolean (satisfies? ILibraryNode x))))
+
+(defprotocol IInternalLit
+  "Marker protocol for internal compiler-generated SAT literals
+   (AuxVar, DirectLit, OrderLit, BitLit, BVBitLit)."
+  (-internal-lit? [this]))
+
+(defn internal-lit?
+  "Returns true if x (or its unwrapped literal if negated) is an internal
+   compiler-generated SAT literal."
+  [x]
+  (let [v (if (not? x) (:literal x) x)]
+    (and (some? v) (boolean (satisfies? IInternalLit v)))))
+
+(extend-protocol ILibraryNode
+  Constraint   (-library-node? [_] true)
+  PBConstraint (-library-node? [_] true)
+  Not          (-library-node? [_] true)
+  And          (-library-node? [_] true)
+  Or           (-library-node? [_] true)
+  Xor          (-library-node? [_] true)
+  Imp          (-library-node? [_] true)
+  Iff          (-library-node? [_] true)
+  AuxVar       (-library-node? [_] true))
+
+(extend-protocol IInternalLit
+  AuxVar       (-internal-lit? [_] true))
 
 ;; ---------------------------------------------------------------------------
 ;; Tools for working with integer & symbolic variables
