@@ -343,30 +343,30 @@ There are other strategy options, described in [Advanced Tuning Guide](AdvancedT
 ## SAT Solver API Summary
 
 * Integer Variables, Conjunctive Normal Form
-  + `solve`
-  + `solutions`
+  + [`solve`](#conjunctive-normal-form)
+  + [`solutions`](#conjunctive-normal-form)
 * Symbolic Variables, Conjunctive Normal Form
-  + `solve-symbolic-cnf`
-  + `solutions-symbolic-cnf`
-  + `!` to represent the Not of a variable
+  + [`solve-symbolic-cnf`](#symbolic-conjunctive-normal-form)
+  + [`solutions-symbolic-cnf`](#symbolic-conjunctive-normal-form)
+  + [`!`](#symbolic-conjunctive-normal-form) to represent the Not of a variable
 * Symbolic Variables, any logic formula
-  + `solve-symbolic-formula`
-  + `solutions-symbolic-formula`
-  + `NOT` (same as `!`), `AND`, `OR`, `XOR`, `IFF`, `IMP`, `IF-ELSE`, `COND`, `NAND`, `NOR` to build formula
+  + [`solve-symbolic-formula`](#symbolic-formulas)
+  + [`solutions-symbolic-formula`](#symbolic-formulas)
+  + [`NOT`](#symbolic-formulas) (same as `!`), [`AND`](#symbolic-formulas), [`OR`](#symbolic-formulas), [`XOR`](#symbolic-formulas), [`IFF`](#symbolic-formulas), [`IMP`](#symbolic-formulas), [`IF-ELSE`](#symbolic-formulas), [`COND`](#symbolic-formulas), [`NAND`](#symbolic-formulas), [`NOR`](#symbolic-formulas) to build formula
 * Constraints
-  + `exactly`, `at-least`, `at-most` 
+  + [`exactly`](#conjunctive-normal-form), [`at-least`](#conjunctive-normal-form), [`at-most`](#conjunctive-normal-form)
 * Solver options
-  + `:minimize`, `:maximize`
-  + `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:allow-suboptimal?`
-  + `:strategy`
+  + [`:minimize`](#conjunctive-normal-form), [`:maximize`](#conjunctive-normal-form)
+  + [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions)
+  + [`:strategy`](#v20-strategy-selection)
 * Manipulating integer solutions
-  + Use clojure.core's `pos?`, `neg?`, and `-`
-  + `true-integer-variables` builds a set of the true integer variables, i.e., the positive integers
+  + Use clojure.core's [`pos?`](#integer-variable-solutions), [`neg?`](#integer-variable-solutions), and [`-`](#integer-variable-solutions)
+  + [`true-integer-variables`](#integer-variable-solutions) builds a set of the true integer variables, i.e., the positive integers
 * Manipulating symbolic solutions
-  + Use rolling-stones.core's `positive?`, `negative?`, and `negate`
-  + `true-symbolic-variables` builds a set of the true symbolic variables, i.e., any Clojure data that isn't a Not.
+  + Use rolling-stones.core's [`positive?`](#symbolic-variable-solutions), [`negative?`](#symbolic-variable-solutions), and [`negate`](#symbolic-variable-solutions)
+  + [`true-symbolic-variables`](#symbolic-variable-solutions) builds a set of the true symbolic variables, i.e., any Clojure data that isn't a Not.
 * Retrieving statistics about the solving process
-  + Call clojure.core's `meta` on any solution
+  + Call clojure.core's [`meta`](#conjunctive-normal-form) on any solution
 * Return value of nil indicates no solution
 
 # **v2.0:** Constraint Programming with rolling-stones
@@ -1323,33 +1323,33 @@ Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` p
 ## FD Solver API Summary
 
 * Declaring variables
-  + `in`, `in-all` to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional `{:encoding :direct|:order|:binary}` hint)
-  + `bool`, `bool-all` to declare Boolean variables usable directly in arithmetic and logic
-  + `bool->int` to coerce a Boolean variable or formula into a 0/1 integer expression
+  + [`in`](#setting-up-the-bounds-for-your-variables), [`in-all`](#setting-up-the-bounds-for-your-variables) to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional [`{:encoding :direct|:order|:binary}`](AdvancedTuning.md#1-per-variable-encoding-hints-encoding) hint)
+  + [`bool`](#booleans-as-integer-variables), [`bool-all`](#booleans-as-integer-variables) to declare Boolean variables usable directly in arithmetic and logic
+  + [`bool->int`](#booleans-as-integer-variables) to coerce a Boolean variable or formula into a 0/1 integer expression
 * Arithmetic & Aggregation Expressions
-  + `+`, `-`, `*`, `quot`, `rem`, `mod`, `pow`
-  + `sum`, `scalar-product`
-  + `min-of`, `max-of`, `abs`
-  + `nth`, `argmax`, `argmin`
+  + [`+`](#arithmetic-constraints), [`-`](#arithmetic-constraints), [`*`](#arithmetic-constraints), [`quot`](#arithmetic-constraints), [`rem`](#arithmetic-constraints), [`mod`](#arithmetic-constraints), [`pow`](#arithmetic-constraints)
+  + [`sum`](#sum--scalar-product), [`scalar-product`](#sum--scalar-product)
+  + [`min-of`](#min-of-max-of--abs), [`max-of`](#min-of-max-of--abs), [`abs`](#min-of-max-of--abs)
+  + [`nth`](#element--nth), [`argmax`](#argmax--argmin), [`argmin`](#argmax--argmin)
 * Relational Constraints (reifiable, combinable with `rolling-stones.core` logical connectives)
-  + `=`, `!=`, `<`, `<=`, `>`, `>=`
+  + [`=`](#arithmetic-constraints), [`!=`](#arithmetic-constraints), [`<`](#arithmetic-constraints), [`<=`](#arithmetic-constraints), [`>`](#arithmetic-constraints), [`>=`](#arithmetic-constraints)
 * Global Constraints
-  + Distinctness & counting: `all-different`, `all-different-except-0`, `nvalue`, `count`, `cardinality`, `sliding-sum`
-  + Membership, lookup & tables: `member`, `element`, `assignment`, `table-in`, `table-notin`
-  + Ordering & symmetry breaking: `increasing`, `increasing-strict`, `decreasing`, `decreasing-strict`, `lex<=`, `lex<`, `value-precede`, `value-precede-chain`
-  + Scheduling & 2D packing: `disjunctive`, `cumulative`, `diffn`
-  + Sequences & regular expressions: `regular`, `string->automaton`, `automaton-cat`, `automaton-union`, `automaton-intersect`
-  + Graphs, paths & circuits: `connected`, `acyclic`, `tree`, `path`, `hcp`, `circuit`, `subcircuit`
+  + [Distinctness & counting](#distinctness--counting): [`all-different`](#all-different), [`all-different-except-0`](#all-different-except-0), [`nvalue`](#nvalue), [`count`](#count), [`cardinality`](#cardinality), [`sliding-sum`](#sliding-sum)
+  + [Membership, lookup & tables](#membership-lookup--tables): [`member`](#member), [`element`](#element--nth), [`assignment`](#assignment), [`table-in`](#table-in--table-notin), [`table-notin`](#table-in--table-notin)
+  + [Ordering & symmetry breaking](#ordering--symmetry-breaking): [`increasing`](#increasing-increasing-strict-decreasing--decreasing-strict), [`increasing-strict`](#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing`](#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing-strict`](#increasing-increasing-strict-decreasing--decreasing-strict), [`lex<=`](#lex--lex), [`lex<`](#lex--lex), [`value-precede`](#value-precede--value-precede-chain), [`value-precede-chain`](#value-precede--value-precede-chain)
+  + [Scheduling & 2D packing](#scheduling--2d-packing): [`disjunctive`](#disjunctive), [`cumulative`](#cumulative), [`diffn`](#diffn)
+  + [Sequences & regular expressions](#sequences--regular-expressions): [`regular`](#regular-with-string-automaton--automaton-combinators), [`string->automaton`](#regular-with-string-automaton--automaton-combinators), [`automaton-cat`](#regular-with-string-automaton--automaton-combinators), [`automaton-union`](#regular-with-string-automaton--automaton-combinators), [`automaton-intersect`](#regular-with-string-automaton--automaton-combinators)
+  + [Graphs, paths & circuits](#graphs-paths--circuits): [`connected`](#connected), [`acyclic`](#acyclic), [`tree`](#tree), [`path`](#path), [`hcp`](#hcp), [`circuit`](#circuit--subcircuit), [`subcircuit`](#circuit--subcircuit)
 * Solving & Diagnostics
-  + `solve` returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:minimize`, `:maximize`, `:allow-suboptimal?`, `:strategy`, `:opt-strategy`, `:graph-encoding`
-  + `solutions` returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when `:minimize` or `:maximize` is given)
-  + `stats` compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
+  + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTuning.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTuning.md#3-graph-connectivity--cycle-encoding-graph-encoding)
+  + [`solutions`](#setting-up-the-bounds-for-your-variables) returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when [`:minimize`](#minimizemaximize) or [`:maximize`](#minimizemaximize) is given)
+  + [`stats`](#stats) compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
   + Call `clojure.core/meta` on any solution to inspect solver statistics (plus `:objective` and `:optimal?` when optimizing)
 * Working with Solutions & Graph Constraints
   + `int-values` extracts a sub-map of integer-valued keys from a solution
   + `true-bools` extracts a set of keys whose value is `true` from a solution
-  + `node-vars`, `edge-vars`, `graph-vars` inspect a graph constraint's Boolean decision variables
-  + `subgraph`, `subgraphs`, `subgraph-inits` extract selected subgraphs from a solution (with `subgraph-inits` ready for Ubergraph)
+  + [`node-vars`](#graphs-paths--circuits), [`edge-vars`](#graphs-paths--circuits), [`graph-vars`](#graphs-paths--circuits) inspect a graph constraint's Boolean decision variables
+  + [`subgraph`](#graphs-paths--circuits), [`subgraphs`](#graphs-paths--circuits), [`subgraph-inits`](#graphs-paths--circuits) extract selected subgraphs from a solution (with `subgraph-inits` ready for Ubergraph)
 * Predicates
   + `domain-decl?`, `bool-decl?`, `fd-expr?`, `fd-constraint?`
 
