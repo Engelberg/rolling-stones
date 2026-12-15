@@ -481,6 +481,23 @@ More commonly, you'll take advantage of comparators returning Boolean variables 
 
 When working with Boolean variables and comparator outputs in fd's solvers, all formula building constructors and the logical constraints `exactly`, `at-least`, and `at-most` behave exactly as they did in core's solvers.
 
+### Working with FD solutions
+
+When a model mixes integer variables and Boolean variables, `fd/solve` returns all of them together in a single map. Two convenience functions help pull out just the part you care about:
+
+- `(fd/int-values sol)` returns a sub-map containing only the integer-valued entries.
+- `(fd/true-bools sol)` returns a set of the keys whose value is `true` (analogous to `sat/true-symbolic-variables`).
+
+```clojure
+=> (def sol (fd/solve [(fd/in :x 1 5) (fd/bool-all [:a :b]) (OR :a :b) (fd/= (fd/+ :x :a :b) 4)]))
+=> sol
+{:x 3, :a false, :b true}
+=> (fd/int-values sol)
+{:x 3}
+=> (fd/true-bools sol)
+#{:b}
+```
+
 ### Minimize/Maximize
 
 As with the sat solvers, `fd/solve` (and `fd/solutions`) can minimize or maximize an objective. However, where the sat solvers accept a collection of variables or a weighted map of variables, `fd/solve` takes a *single variable or expression* to optimize. This is not limiting because you have the full machinery of fd's arithmetic operators available to construct your expression to optimize. This expression could be a weighted sum of variables or something more complex, for example:
