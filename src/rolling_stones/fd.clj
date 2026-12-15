@@ -106,6 +106,22 @@
 (defrecord DomainDecl [vars domain opts])
 (defn domain-decl? [x] (instance? DomainDecl x))
 
+(defrecord BoolDecl [vars])
+(defn bool-decl? [x] (instance? BoolDecl x))
+
+(defn bool
+  "Declare a Boolean variable in an FD model.
+   Once declared, the variable may be used directly in Boolean formulas
+   (AND, OR, IMP, at-most, ...) and FD arithmetic (auto-coercing to 0/1)
+   without wrapping it in `fd/bool->int`."
+  [var-key]
+  (->BoolDecl [var-key]))
+
+(defn bool-all
+  "Bulk-declare Boolean variables in an FD model (mirrors `fd/in-all`)."
+  [var-keys]
+  (->BoolDecl (vec var-keys)))
+
 (defn in
   "Declare a finite-domain integer variable.
    Arities:
@@ -1393,6 +1409,21 @@
 (defrecord BitLit [var bit])
 (defrecord AuxFDVar [id])
 
+(defn- reject-fd-expr-in-bool-pos! [expr]
+  (if (instance? FDBoolToInt expr)
+    (throw (ex-info (str "fd/bool->int is an arithmetic expression, not a constraint "
+                         "(use it inside fd/+, fd/=, etc., or use fd/bool / fd/bool-all to declare Boolean variables)")
+                    {:expr expr}))
+    (throw (ex-info (str "FD arithmetic expression cannot be used directly as a Boolean constraint: "
+                         (pr-str expr)
+                         " (did you forget a comparison like fd/=, fd/<=, ...?)")
+                    {:expr expr}))))
+
+(defn- reject-decl-in-bool-pos! [decl]
+  (throw (ex-info (str "FD variable declaration (fd/in / fd/bool) must appear at the top level, "
+                       "not nested inside a Boolean formula: " (pr-str decl))
+                  {:decl decl})))
+
 (extend-protocol pb/IBooleanFormula
   DirectLit
   (post-formula [this ctx polarity]
@@ -1407,7 +1438,26 @@
   BitLit
   (post-formula [this ctx polarity]
     (pb/emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))
-  (reify-formula [this _ctx _polarity] this))
+  (reify-formula [this _ctx _polarity] this)
+
+  DomainDecl
+  (post-formula [this _ctx _polarity] (reject-decl-in-bool-pos! this))
+  (reify-formula [this _ctx _polarity] (reject-decl-in-bool-pos! this))
+
+  BoolDecl
+  (post-formula [this _ctx _polarity] (reject-decl-in-bool-pos! this))
+  (reify-formula [this _ctx _polarity] (reject-decl-in-bool-pos! this))
+
+  AuxFDVar
+  (post-formula [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this))
+  (reify-formula [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this)))
+
+(doseq [cls [FDAdd FDNeg FDSub FDMul FDQuot FDRem FDMod FDPow
+             FDScalarProd FDBoolToInt FDMin FDMax FDAbs FDNth FDArgMax FDArgMin]]
+  (extend cls
+    pb/IBooleanFormula
+    {:post-formula  (fn [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this))
+     :reify-formula (fn [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Linear Expression Flattening & Validation
@@ -1508,7 +1558,7 @@
 
     :else
     (throw (ex-info (str "Undeclared FD variable in arithmetic expression: " (pr-str expr)
-                         " (declare with fd/in or wrap Boolean variables with fd/bool->int)")
+                         " (integer variables are declared with fd/in, Boolean variables are declared with fd/bool or wrapped with fd/bool->int)")
                     {:expr expr}))))
 
 (defn- linear-bounds
@@ -1585,7 +1635,7 @@
   "Walk a formula/constraint/expr and collect all keys used as Boolean variables."
   [x acc]
   (cond
-    (or (nil? x) (boolean? x) (integer? x) (domain-decl? x)
+    (or (nil? x) (boolean? x) (integer? x) (domain-decl? x) (bool-decl? x)
         (instance? DirectLit x) (instance? OrderLit x) (instance? BitLit x)
         (pb/aux-var? x) (instance? AuxFDVar x))
     acc
@@ -3836,14 +3886,29 @@
                 acc))
             {}
             flat)
-          constraints (filterv (complement domain-decl?) flat)]
+          declared-bool-vars
+          (reduce
+            (fn [acc item]
+              (if (bool-decl? item)
+                (into acc (:vars item))
+                acc))
+            #{}
+            flat)
+          constraints (filterv (fn [item] (and (not (domain-decl? item))
+                                               (not (bool-decl? item))))
+                               flat)
+          _ (doseq [c constraints]
+              (when (fd-expr? c)
+                (reject-fd-expr-in-bool-pos! c)))]
     ;; Check for empty initial domain
     (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)
     {:unsat? true}
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
     :let [bool-vars (reduce #(collect-bool-vars-in-expr %2 %1)
-                            (if obj-expr (collect-bool-vars-in-fd-arg obj-expr #{}) #{})
+                            (if obj-expr
+                              (collect-bool-vars-in-fd-arg obj-expr declared-bool-vars)
+                              declared-bool-vars)
                             constraints)
           collision (first (filter #(contains? init-domains %) bool-vars))]
     collision
@@ -3940,6 +4005,7 @@
          :graphs []
          :lazy-graphs []
          :graph-bool-vars #{}
+         :declared-bool-vars declared-bool-vars
          :bool-vars bool-vars}
 
         :let [graph-encoding (:graph-encoding opts)
@@ -3987,6 +4053,7 @@
          :graphs graphs
          :lazy-graphs lazy-graphs
          :graph-bool-vars graph-bvars
+         :declared-bool-vars declared-bool-vars
          :bool-vars bool-vars}))))
 
 ;; ---------------------------------------------------------------------------
@@ -6496,7 +6563,7 @@
           obj-expr (or (:minimize opts) (:maximize opts))
           stage1 (preprocess-stage1 items obj-expr opts)]
     (:unsat? stage1) {:unsat? true}
-    :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars bool-vars]} stage1
+    :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars declared-bool-vars bool-vars]} stage1
           obj-expr' (:obj-expr stage1)
           usage0 (analyze-var-usage constraints domains)
           usage (if (and obj-sense (contains? domains obj-expr'))
@@ -6506,8 +6573,10 @@
                            [v (plan-var-encoding v info (get usage v))]))
           user-fd-vars (into [] (keep (fn [[v info]] (when (:user? info) v))) domains)
           ctx (pb/make-compile-ctx {:domains domains :plans plans})]
-    ;; Record all graph node/edge vars so even isolated/pruned vars appear in solution & block-vars
+    ;; Record all declared & graph bool vars so even unconstrained/isolated vars appear in solutions
     :do (binding [*known-bool-vars* bool-vars]
+          (doseq [dbv declared-bool-vars]
+            (pb/record-user-bool! ctx dbv))
           (doseq [gbv graph-bool-vars]
             (pb/record-user-bool! ctx gbv))
           (doseq [[_ plan] plans]
@@ -6532,6 +6601,7 @@
            :domains domains
            :plans plans
            :graphs graphs
+           :lazy-graphs lazy-graphs
            :sat-opt sat-opt
            :lazy-cuts-fn lazy-cuts-fn
            :user-fd-vars user-fd-vars
@@ -6592,11 +6662,13 @@
     (persistent! m2)))
 
 (defn- normalize-fd-opts [opts]
-  (cond
-    (nil? opts) {}
-    (integer? opts) {:timeout opts}
-    (map? opts) opts
-    :else (throw (ex-info "Invalid fd/solve options" {:opts opts}))))
+  (let [m (cond
+            (nil? opts) {}
+            (integer? opts) {:timeout opts}
+            (map? opts) opts
+            :else (throw (ex-info "Invalid fd/solve options" {:opts opts})))]
+    (pb/resolve-timeout-spec m)
+    m))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Solving & Result Helpers
@@ -6607,20 +6679,82 @@
         m (if (seq gs) (assoc stats :graphs gs) stats)]
     (with-meta sol-map m)))
 
+(defn stats
+  "Compile a collection of FD/PB/Boolean constraints (without invoking Sat4j) and return
+   a map of model and solver-expansion statistics:
+     :unsat?            true if proved unsatisfiable during compilation/preprocessing
+     :solver            target solver engine (:sat, :pb, :custom, or :unsat)
+     :fd-vars           number of user-declared FD integer variables
+     :aux-fd-vars       number of internal auxiliary FD variables introduced by hoisting
+     :bool-vars         number of user Boolean variables
+     :sat-vars          total Boolean SAT variables in the compiled solver
+     :aux-sat-vars      internal Tseitin/circuit auxiliary SAT variables
+     :encodings         map of encoding -> count of FD variables (e.g. {:direct 4, :order 2})
+     :clauses           number of CNF clauses
+     :clause-literals   total number of literals across all CNF clauses
+     :card-constraints  number of native Sat4j cardinality constraints
+     :pb-constraints    number of Pseudo-Boolean linear constraints
+     :total-constraints total clauses + card-constraints + pb-constraints
+     :compile-ms        compilation time in milliseconds
+   When :minimize or :maximize is provided in `opts`, also includes :opt-mode and :objective-terms.
+   When lazy graph cuts are active, also includes :lazy-graphs."
+  ([constraints] (stats constraints nil))
+  ([constraints opts]
+   (let [t0 (System/nanoTime)
+         opts (normalize-fd-opts opts)
+         compiled (compile-fd-problem constraints opts)
+         compile-ms (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
+     (if (:unsat? compiled)
+       (let [plans (:plans compiled)
+             user-fd-vars (:user-fd-vars compiled)
+             n-user-fd (clojure.core/count user-fd-vars)
+             n-aux-fd (clojure.core/- (clojure.core/count plans) n-user-fd)]
+         (assoc (pb/ir-stats {:unsat? true} opts)
+                :fd-vars n-user-fd
+                :aux-fd-vars (max 0 n-aux-fd)
+                :bool-vars (clojure.core/count (set (:user-bools compiled)))
+                :aux-sat-vars 0
+                :encodings {}
+                :compile-ms compile-ms))
+       (let [{:keys [ir plans vars user-fd-vars user-bools int-obj sat-opt lazy-graphs]} compiled
+             base (pb/ir-stats ir (cond-> (assoc opts :objective int-obj)
+                                    sat-opt (assoc :sat-opt sat-opt)))
+             n-user-fd (clojure.core/count user-fd-vars)
+             n-total-fd (clojure.core/count plans)
+             n-aux-fd (clojure.core/- n-total-fd n-user-fd)
+             n-bool (clojure.core/count (set user-bools))
+             n-aux-sat (clojure.core/count (filter pb/aux-var? vars))
+             enc-counts (frequencies
+                          (map (fn [[_ plan]]
+                                 (if (clojure.core/> (clojure.core/count (:encodings plan)) 1)
+                                   :direct+order
+                                   (:primary plan)))
+                               plans))
+             n-lazy (clojure.core/count lazy-graphs)]
+         (cond-> (assoc base
+                        :fd-vars n-user-fd
+                        :aux-fd-vars n-aux-fd
+                        :bool-vars n-bool
+                        :aux-sat-vars n-aux-sat
+                        :encodings enc-counts
+                        :compile-ms compile-ms)
+           (pos? n-lazy) (assoc :lazy-graphs n-lazy)))))))
+
 (defn solve
   "Solve a collection of finite-domain, arithmetic, global, PB, and Boolean constraints.
    Optional opts map supports:
-     :timeout          timeout in ms (or conflicts when sat/*timeout-on-conflicts* is true)
-     :timeout-atom     atom reset to true if a timeout occurs
-     :minimize         FD expression to minimize
-     :maximize         FD expression to maximize
-     :allow-suboptimal? if true, return best incumbent found before timeout with :optimal? false
-     :strategy         Sat4j phase selection strategy (:positive, :negative, :random, :rsat,
-                       :rsat-learned, :last-learned, :auto-erase, or IPhaseSelectionStrategy)
-     :graph-encoding   connectivity/cycle encoding for :hcp/:connected/:path/:tree/:acyclic/:circuit/:subcircuit
-                       (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 and incremental lazy cuts for n > 128)
-     :opt-strategy     optimization strategy (:auto, :binary, or :linear; :auto uses pure-SAT binary search
-                       for single-var objectives on PB-free problems and binary PB search for large spans)
+     :timeout              timeout in ms (or conflicts when sat/*timeout-on-conflicts* is true)
+     :timeout-on-conflicts conflict-count timeout (mutually exclusive with :timeout)
+     :timeout-atom         atom reset to true if a timeout occurs
+     :minimize             FD expression to minimize
+     :maximize             FD expression to maximize
+     :allow-suboptimal?    if true, return best incumbent found before timeout with :optimal? false
+     :strategy             Sat4j phase selection strategy (:positive, :negative, :random, :rsat,
+                           :rsat-learned, :last-learned, :auto-erase, or IPhaseSelectionStrategy)
+     :graph-encoding       connectivity/cycle encoding for :hcp/:connected/:path/:tree/:acyclic/:circuit/:subcircuit
+                           (:auto, :eager, or :lazy; :auto uses eager ranks for n <= 128 and incremental lazy cuts for n > 128)
+     :opt-strategy         optimization strategy (:auto, :binary, or :linear; :auto uses pure-SAT binary search
+                           for single-var objectives on PB-free problems and binary PB search for large spans)
    Returns a unified map {var-key value ...} with Sat4j + encoding stats in metadata,
    or nil if unsatisfiable (or timed out)."
   ([constraints] (solve constraints nil))

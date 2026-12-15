@@ -126,15 +126,12 @@
 (defn NAND [& literals]
   (NOT (apply AND literals)))
 
-(defn IF
-  "Logical conditional formula:
-   2-arg `(IF test then)` is `(IMP test then)`.
-   3-arg `(IF test then else)` is `(AND (IMP test then) (IMP (NOT test) else))`."
-  ([test then]
-   (IMP test then))
-  ([test then else]
-   (AND (IMP test then)
-        (IMP (NOT test) else))))
+(defn IF-ELSE
+  "Logical if-then-else formula:
+   `(IF-ELSE test then else)` is `(AND (IMP test then) (IMP (NOT test) else))`."
+  [test then else]
+  (AND (IMP test then)
+       (IMP (NOT test) else)))
 
 (defn COND
   "Cascading mutually-exclusive conditional formula over test/consequent pairs.
@@ -156,7 +153,7 @@
                   (or (= t :else) (true? t)) e
                   (false? t) (step more)
                   (empty? more) (IMP t e)
-                  :else (IF t e (step more))))))]
+                  :else (IF-ELSE t e (step more))))))]
     (step clauses)))
 
 (defn temporary? [var]

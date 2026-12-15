@@ -1,7 +1,7 @@
 (ns rolling-stones.fd-test
   (:require [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
-            [rolling-stones.core :as sat :refer [! AND OR NOT IMP IFF XOR IF COND
+            [rolling-stones.core :as sat :refer [! AND OR NOT IMP IFF XOR IF-ELSE COND
                                                  at-most at-least exactly]]
             [rolling-stones.fd :as fd]))
 
@@ -1497,11 +1497,11 @@
                          (fd/regular [:x0 :x1] {:start :q0 :accept #{:q2}
                                                 :transitions {:q0 {0 :q0}}})])))))
 
-(deftest if-cond-test
-  (testing "IF (2-arg and 3-arg) and COND (cascading, :else, keyword Boolean vars)"
-    ;; Exhaustive 3-arg IF
+(deftest if-else-cond-test
+  (testing "IF-ELSE and COND (cascading, :else, keyword Boolean vars)"
+    ;; Exhaustive IF-ELSE
     (let [sols (vec (fd/solutions [(fd/in :x 0 2)
-                                   (IF :flag (fd/= :x 1) (fd/= :x 2))]))
+                                   (IF-ELSE :flag (fd/= :x 1) (fd/= :x 2))]))
           exp #{{:flag true :x 1} {:flag false :x 2}}]
       (is (= 2 (count sols)))
       (is (= exp (set sols))))
@@ -2204,3 +2204,119 @@
       (is (= (set eager-sols) (set lazy-sols)))
       (is (every? #(= 24 (:objective (meta %))) lazy-sols))
       (is (every? #(= 6 (count (:edges (fd/subgraph %)))) lazy-sols)))))
+
+(deftest fd-bool-declarations-and-bare-expr-guards-test
+  (testing "fd/bool and fd/bool-all declare Boolean variables usable directly in arithmetic & logic"
+    (let [expected #{{:x true :y true :z false}
+                     {:x true :y false :z true}
+                     {:x false :y true :z true}}]
+      (is (= expected
+             (set (fd/solutions [(fd/bool :x) (fd/bool :y) (fd/bool :z)
+                                 (fd/= (fd/+ :x :y :z) 2)]))))
+      (is (= expected
+             (set (fd/solutions [(fd/bool-all [:x :y :z])
+                                 (fd/= (fd/+ :x :y :z) 2)])))))
+
+    ;; Unconstrained declared booleans still appear in solutions and enumerate properly
+    (is (= #{{:a false :b false} {:a false :b true}
+             {:a true :b false}  {:a true :b true}}
+           (set (fd/solutions [(fd/bool-all [:a :b])]))))
+
+    ;; Mixing fd/bool-all with fd/in, scalar-product, and optimization
+    (let [sol (fd/solve [(fd/bool-all [:a :b :c])
+                         (fd/in :k 0 10)
+                         (fd/= :k (fd/scalar-product {:a 3, :b 5, :c 2}))
+                         (fd/<= :k 7)]
+                        {:maximize :k})]
+      (is (= {:a false :b true :c true :k 7} sol))
+      (is (= 7 (:objective (meta sol))))))
+
+  (testing "Collision between fd/bool and fd/in throws clear error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"both an FD integer variable and a Boolean"
+                          (fd/solve [(fd/in :x 0 1) (fd/bool :x)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"both an FD integer variable and a Boolean"
+                          (fd/solve [(fd/in :x 0 1) (fd/bool-all [:x :y])]))))
+
+  (testing "Bare FD arithmetic expressions & nested declarations in Boolean positions throw clear errors"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"bool->int is an arithmetic expression"
+                          (fd/solutions [(fd/bool->int :x) (fd/= :x 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"bool->int is an arithmetic expression"
+                          (fd/solve [(OR (fd/bool->int :x) :y)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"arithmetic expression cannot be used directly"
+                          (fd/solve [(fd/in :x 1 5) (fd/+ :x 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"arithmetic expression cannot be used directly"
+                          (fd/solve [(fd/in :x 1 5) (fd/min-of :x 3)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"arithmetic expression cannot be used directly"
+                          (fd/solve [(fd/in :x 1 5) (IMP :p (fd/+ :x 1))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"arithmetic expression cannot be used directly"
+                          (fd/solve [(fd/in :x 1 5) (IMP :p (fd/min-of :x 3))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must appear at the top level"
+                          (fd/solve [(OR (fd/bool :x) :y)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must appear at the top level"
+                          (fd/solve [(OR (fd/in :x 1 3) :y)])))))
+
+(deftest fd-stats-test
+  (testing "fd/stats matches solve metadata and reports variable, encoding, and constraint counts"
+    (let [cs [(fd/in-all [:a :b :c] 1 4)
+              (fd/bool :flag)
+              (fd/all-different [:a :b :c])
+              (IMP :flag (fd/< :a :b))]
+          st (fd/stats cs)
+          sol (fd/solve cs)
+          m (meta sol)]
+      (is (false? (:unsat? st)))
+      (is (= (:solver m) (:solver st) :sat))
+      (is (= (:sat-vars m) (:sat-vars st)))
+      (is (= (:clauses m) (:clauses st)))
+      (is (= (:card-constraints m) (:card-constraints st)))
+      (is (= (:pb-constraints m) (:pb-constraints st) 0))
+      (is (= (:total-constraints st)
+             (+ (:clauses st) (:card-constraints st) (:pb-constraints st))))
+      (is (= 3 (:fd-vars st)))
+      (is (= 0 (:aux-fd-vars st)))
+      (is (= 1 (:bool-vars st)))
+      (is (map? (:encodings st)))
+      (is (pos? (:clause-literals st)))
+      (is (number? (:compile-ms st))))
+
+    ;; Aux FD vars from hoisting + PB optimization stats
+    (let [cs [(fd/in-all [:x :y] 1 10)
+              (fd/<= (fd/+ (fd/abs (fd/- :x :y)) :x) 12)]
+          st-sat-opt (fd/stats cs {:minimize :x})
+          st-pb-opt  (fd/stats cs {:maximize (fd/+ :x :y)})]
+      (is (= 2 (:fd-vars st-sat-opt)))
+      (is (pos? (:aux-fd-vars st-sat-opt)))
+      (is (= :pb (:solver st-pb-opt)))
+      (is (contains? #{:pb-linear :pb-binary} (:opt-mode st-pb-opt)))
+      (is (pos? (:objective-terms st-pb-opt))))
+
+    ;; Pure-SAT single-var optimization mode (:sat-order and :sat-binary)
+    (let [st-ord (fd/stats [(fd/in :x 1 10) (fd/>= :x 3)] {:minimize :x})
+          st-bin (fd/stats [(fd/in :x 1 100 {:encoding :binary}) (fd/>= :x 3)] {:minimize :x})]
+      (is (= :sat (:solver st-ord)))
+      (is (= :sat-order (:opt-mode st-ord)))
+      (is (= :sat (:solver st-bin)))
+      (is (= :sat-binary (:opt-mode st-bin))))
+
+    ;; Lazy graph CEGAR reporting
+    (let [g [[:a :b] [:b :c] [:c :a]]
+          st (fd/stats [(fd/hcp g {:spanning true})] {:graph-encoding :lazy})]
+      (is (= 1 (:lazy-graphs st))))
+
+    ;; Compile-time UNSAT reporting
+    (let [st (fd/stats [(fd/in :x 1 3) (fd/> :x 5)])]
+      (is (true? (:unsat? st)))
+      (is (= :unsat (:solver st)))
+      (is (= 0 (:sat-vars st)))
+      (is (= 0 (:total-constraints st)))))
+
+  (testing ":timeout-on-conflicts works in fd/solve and rejects coexistence with :timeout"
+    (let [ta (atom false)
+          ;; Pairwise != on 9 variables in 1..8 forces Sat4j search conflicts
+          pigs (mapv #(keyword (str "p" %)) (range 9))
+          neqs (for [i (range 9) j (range (inc i) 9)] (fd/!= (pigs i) (pigs j)))]
+      (is (nil? (fd/solve (into [(fd/in-all pigs 1 8)] neqs)
+                          {:timeout-on-conflicts 1 :timeout-atom ta})))
+      (is (true? @ta)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :timeout and :timeout-on-conflicts"
+                          (fd/solve [(fd/in :x 1 3)] {:timeout 1000 :timeout-on-conflicts 50})))))

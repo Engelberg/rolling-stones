@@ -252,11 +252,28 @@
 ;; Internal SAT literal marker for bitvector variables
 (defrecord BVBitLit [var bit])
 
+(defn- reject-bv-expr-in-bool-pos! [x]
+  (throw (ex-info (str "Bitvector expression or declaration cannot be used directly as a Boolean constraint: "
+                       (pr-str x)
+                       " (did you forget a comparison like bv/=, bv/<, ...?)")
+                  {:expr x})))
+
 (extend-protocol pb/IBooleanFormula
   BVBitLit
   (post-formula [this ctx polarity]
     (pb/emit-clause! ctx [(if (clojure.core/= polarity :pos) this (sat/negate this))]))
-  (reify-formula [this _ctx _polarity] this))
+  (reify-formula [this _ctx _polarity] this)
+
+  BVDecl
+  (post-formula [this _ctx _polarity] (reject-bv-expr-in-bool-pos! this))
+  (reify-formula [this _ctx _polarity] (reject-bv-expr-in-bool-pos! this)))
+
+(doseq [cls [BVConst BVAnd BVOr BVXor BVNot BVAdd BVSub BVNeg
+             BVMul BVShift BVRotate BVConcat BVSlice]]
+  (extend cls
+    pb/IBooleanFormula
+    {:post-formula  (fn [this _ctx _polarity] (reject-bv-expr-in-bool-pos! this))
+     :reify-formula (fn [this _ctx _polarity] (reject-bv-expr-in-bool-pos! this))}))
 
 (defn decl?
   "Returns true if x is a bitvector declaration (created with `bv/in` or `bv/in-all`)."
@@ -706,15 +723,41 @@
                    user-bools)]
     (persistent! m2)))
 
+(defn stats
+  "Compile a collection of bitvector and Boolean constraints (without invoking Sat4j)
+   and return a map of bitvector and solver-expansion statistics."
+  ([constraints] (stats constraints nil))
+  ([constraints opts]
+   (let [t0 (System/nanoTime)
+         opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+         compiled (compile-bv-problem constraints opts)
+         compile-ms (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
+     (if (:unsat? compiled)
+       (assoc (pb/ir-stats {:unsat? true} opts)
+              :bv-vars (count (:widths compiled))
+              :bv-bits (long (reduce clojure.core/+ 0 (vals (:widths compiled))))
+              :bool-vars (count (set (:user-bools compiled)))
+              :aux-sat-vars 0
+              :compile-ms compile-ms)
+       (let [{:keys [ir vars widths user-bools int-obj]} compiled
+             base (pb/ir-stats ir (assoc opts :objective int-obj))]
+         (assoc base
+                :bv-vars (count widths)
+                :bv-bits (long (reduce clojure.core/+ 0 (vals widths)))
+                :bool-vars (count (set user-bools))
+                :aux-sat-vars (count (filter pb/aux-var? vars))
+                :compile-ms compile-ms))))))
+
 (defn solve
   "Solve a collection of bitvector and Boolean constraints.
-   Optional opts map supports :timeout, :timeout-atom, :minimize, :maximize,
-   :allow-suboptimal?, :solver-fn, :strategy.
+   Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
+   :minimize, :maximize, :allow-suboptimal?, :solver-fn, :strategy.
    Returns map {var-key unsigned-int-or-bool ...} with stats metadata, or nil."
   ([constraints] (solve constraints nil))
   ([constraints opts]
    (b/cond
      :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+           _ (pb/resolve-timeout-spec opts)
            compiled (compile-bv-problem constraints opts)]
      (:unsat? compiled) nil
      :when-let [res (pb/solve-ir (:ir compiled) (assoc opts :objective (:int-obj compiled)))]
@@ -729,6 +772,7 @@
   ([constraints opts]
    (b/cond
      :let [opts (cond (nil? opts) {} (integer? opts) {:timeout opts} :else opts)
+           _ (pb/resolve-timeout-spec opts)
            compiled (compile-bv-problem constraints opts)]
      (:unsat? compiled) ()
      :let [{:keys [ir widths user-bools sym->int int-obj]} compiled

@@ -139,11 +139,37 @@
        :imported-units (.getImportedUnits stats)})
     (into {} (for [[k v] (.getStat solver)] [(keyword k) v]))))
 
-(defn- configure-timeout! [^ISolver solver timeout]
-  (if timeout
-    (if sat/*timeout-on-conflicts*
-      (.setTimeoutOnConflicts solver (int timeout))
-      (.setTimeoutMs solver (long timeout)))
+(defn resolve-timeout-spec
+  "Validate and resolve :timeout / :timeout-on-conflicts options into
+   nil, {:mode :ms :limit n}, or {:mode :conflicts :limit n}.
+   Throws if both :timeout and :timeout-on-conflicts are specified."
+  [{:keys [timeout timeout-on-conflicts]}]
+  (when (and (some? timeout) (some? timeout-on-conflicts))
+    (throw (ex-info "Cannot specify both :timeout and :timeout-on-conflicts"
+                    {:timeout timeout :timeout-on-conflicts timeout-on-conflicts})))
+  (cond
+    (some? timeout-on-conflicts)
+    (do
+      (when-not (and (integer? timeout-on-conflicts) (pos? (long timeout-on-conflicts)))
+        (throw (ex-info ":timeout-on-conflicts must be a positive integer"
+                        {:timeout-on-conflicts timeout-on-conflicts})))
+      {:mode :conflicts :limit (long timeout-on-conflicts)})
+
+    (some? timeout)
+    (do
+      (when-not (and (integer? timeout) (pos? (long timeout)))
+        (throw (ex-info ":timeout must be a positive integer"
+                        {:timeout timeout})))
+      {:mode (if sat/*timeout-on-conflicts* :conflicts :ms)
+       :limit (long timeout)})
+
+    :else nil))
+
+(defn- configure-timeout! [^ISolver solver timeout-spec]
+  (if timeout-spec
+    (case (:mode timeout-spec)
+      :conflicts (.setTimeoutOnConflicts solver (int (:limit timeout-spec)))
+      :ms        (.setTimeoutMs solver (long (:limit timeout-spec))))
     (.setTimeoutOnConflicts solver Integer/MAX_VALUE)))
 
 (defn- set-timeout-atom! [timeout-atom]
@@ -1428,25 +1454,82 @@
                          :optimal? true
                          :lazy-cut-rounds @cut-rounds}))))))))))))
 
+(defn ir-stats
+  "Compute a map of compiled solver statistics for an integer-level IR without invoking Sat4j.
+   Optional opts map may contain :objective, :sat-opt, :opt-strategy, :solver-fn."
+  ([ir] (ir-stats ir nil))
+  ([ir opts]
+   (if (:unsat? ir)
+     {:unsat? true
+      :solver :unsat
+      :sat-vars 0
+      :clauses 0
+      :clause-literals 0
+      :card-constraints 0
+      :pb-constraints 0
+      :total-constraints 0}
+     (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
+           opt-mode (or opt-strategy :auto)
+           use-sat-opt? (and (some? sat-opt)
+                             (empty? (:pbs ir))
+                             (not= opt-mode :linear))
+           needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
+           clauses (:clauses ir)
+           n-clauses (count clauses)
+           n-cards (count (:cards ir))
+           n-pbs (count (:pbs ir))
+           clause-lits (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses))
+           base {:unsat? false
+                 :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                 :sat-vars (int (or (:num-vars ir) 0))
+                 :clauses n-clauses
+                 :clause-literals clause-lits
+                 :card-constraints n-cards
+                 :pb-constraints n-pbs
+                 :total-constraints (+ n-clauses n-cards n-pbs)}]
+       (if (or objective sat-opt)
+         (let [opt-method (cond
+                            use-sat-opt?
+                            (if (clojure.core/= (:kind sat-opt) :order) :sat-order :sat-binary)
+                            objective
+                            (let [norm-obj (normalize-objective objective)
+                                  terms (:terms norm-obj)
+                                  obj-span (reduce +' 0 (map first terms))]
+                              (cond
+                                (empty? terms) :const
+                                (or (clojure.core/= opt-mode :binary)
+                                    (and (clojure.core/= opt-mode :auto)
+                                         (clojure.core/> obj-span 64)))
+                                :pb-binary
+                                :else :pb-linear))
+                            :else nil)
+               obj-terms (if objective (count (:terms objective)) 0)]
+           (assoc base
+                  :opt-mode opt-method
+                  :objective-terms obj-terms))
+         base)))))
+
 (defn solve-ir
   "Solve a compiled integer-level IR:
    {:num-vars n :clauses [...] :cards [...] :pbs [...] :unsat? bool}
    Options map:
-     :timeout ms (or conflicts when sat/*timeout-on-conflicts* is true)
-     :timeout-atom atom
-     :objective {:sense :min|:max :terms [[coeff int-lit] ...] :offset n}
-     :sat-opt optional pure-SAT single-var optimization spec (:order or :binary)
-     :opt-strategy :auto (default) | :binary | :linear
-     :allow-suboptimal? bool
-     :solver-fn (fn [] ISolver)
-     :strategy :positive|:negative|:random|:rsat|:rsat-learned|:last-learned|:auto-erase or IPhaseSelectionStrategy
-     :lazy-cuts-fn (fn [raw-model] nil | {:clauses [...] :cards [...]})
+     :timeout              ms (or conflicts when sat/*timeout-on-conflicts* is true)
+     :timeout-on-conflicts conflict limit (mutually exclusive with :timeout)
+     :timeout-atom         atom reset to true on timeout
+     :objective            {:sense :min|:max :terms [[coeff int-lit] ...] :offset n}
+     :sat-opt              optional pure-SAT single-var optimization spec (:order or :binary)
+     :opt-strategy         :auto (default) | :binary | :linear
+     :allow-suboptimal?    bool
+     :solver-fn            (fn [] ISolver)
+     :strategy             :positive|:negative|:random|:rsat|:rsat-learned|:last-learned|:auto-erase or IPhaseSelectionStrategy
+     :lazy-cuts-fn         (fn [raw-model] nil | {:clauses [...] :cards [...]})
    Returns nil if UNSAT/timeout, or {:model [int...] :stats {...} :objective n :optimal? bool}."
   ([ir] (solve-ir ir nil))
   ([ir opts]
    (b/cond
+     :let [timeout-spec (resolve-timeout-spec opts)]
      (:unsat? ir) nil
-     :let [{:keys [timeout timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver-fn strategy lazy-cuts-fn]} opts
+     :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver-fn strategy lazy-cuts-fn]} opts
            opt-mode (or opt-strategy :auto)
            use-sat-opt? (and (some? sat-opt)
                              (empty? (:pbs ir))
@@ -1461,7 +1544,7 @@
      :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      use-sat-opt?
      (b/cond
-       :when-let [res (run-sat-var-optimization solver sat-opt num-vars timeout timeout-atom allow-suboptimal? lazy-cuts-fn)]
+       :when-let [res (run-sat-var-optimization solver sat-opt num-vars timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn)]
        (assoc res :stats (cond-> (merge (stats-map solver)
                                         encoding-stats
                                         {:objective (:objective res)
@@ -1478,15 +1561,15 @@
                                   (and (clojure.core/= opt-mode :auto)
                                        (clojure.core/> obj-span 64))))]
        :when-let [res (if use-bin-pb?
-                        (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars timeout timeout-atom allow-suboptimal? lazy-cuts-fn)
-                        (run-pb-optimization ^IPBSolver solver norm-obj timeout timeout-atom allow-suboptimal? lazy-cuts-fn))]
+                        (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn)
+                        (run-pb-optimization ^IPBSolver solver norm-obj timeout-spec timeout-atom allow-suboptimal? lazy-cuts-fn))]
        (assoc res :stats (cond-> (merge (stats-map solver)
                                         encoding-stats
                                         {:objective (:objective res)
                                          :optimal? (:optimal? res)})
                            (pos? (long (or (:lazy-cut-rounds res) 0)))
                            (assoc :lazy-cut-rounds (:lazy-cut-rounds res)))))
-     :do (configure-timeout! solver timeout)
+     :do (configure-timeout! solver timeout-spec)
      (loop [cut-rounds 0]
        (let [m (try (.findModel solver)
                     (catch TimeoutException _
@@ -1553,10 +1636,10 @@
         :else (update ir :pbs into norm)))))
 
 (defn- enumerate-ir-solutions
-  [ir opts ^VecInt initial-bc extra-stats]
+  [ir opts timeout-spec ^VecInt initial-bc extra-stats]
   (b/cond
     (:unsat? ir) nil
-    :let [{:keys [timeout timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
+    :let [{:keys [timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
           needs-pb? (boolean (seq (:pbs ir)))
           num-vars (int (or (:num-vars ir) 0))
           encoding-stats {:sat-vars num-vars
@@ -1569,7 +1652,7 @@
             (try (.addBlockingClause solver initial-bc) true
                  (catch ContradictionException _ false))
             true)
-    :do (configure-timeout! solver timeout)
+    :do (configure-timeout! solver timeout-spec)
     :let [block-var-vec (when block-vars (vec (distinct block-vars)))
           next-valid (fn []
                        (loop []
@@ -1615,8 +1698,9 @@
   ([ir] (solutions-ir ir nil))
   ([ir opts]
    (b/cond
+     :let [timeout-spec (resolve-timeout-spec opts)]
      (:unsat? ir) nil
-     :let [{:keys [objective sat-opt timeout timeout-atom block-vars opt-strategy]} opts]
+     :let [{:keys [objective sat-opt timeout-atom block-vars opt-strategy]} opts]
      (or objective sat-opt)
      (lazy-seq
        (let [start-ms (System/currentTimeMillis)
@@ -1628,12 +1712,13 @@
              (if (or (not opt?)
                      (and block-var-vec (empty? block-var-vec)))
                (list first-res)
-               (let [rem-timeout (when timeout
-                                   (if sat/*timeout-on-conflicts*
-                                     (let [used (long (or (:conflicts (:stats first-res)) 0))]
-                                       (- (long timeout) used))
-                                     (- (long timeout) (- (System/currentTimeMillis) start-ms))))]
-                 (if (and rem-timeout (clojure.core/<= (long rem-timeout) 0))
+               (let [rem-spec (when timeout-spec
+                                (let [rem (if (clojure.core/= (:mode timeout-spec) :conflicts)
+                                            (let [used (long (or (:conflicts (:stats first-res)) 0))]
+                                              (- (long (:limit timeout-spec)) used))
+                                            (- (long (:limit timeout-spec)) (- (System/currentTimeMillis) start-ms)))]
+                                  (assoc timeout-spec :limit rem)))]
+                 (if (and rem-spec (clojure.core/<= (long (:limit rem-spec)) 0))
                    (do (set-timeout-atom! timeout-atom)
                        (list first-res))
                    (let [use-sat-opt? (and (some? sat-opt)
@@ -1648,10 +1733,11 @@
                                  (when (pos? (.size first-bc))
                                    (enumerate-ir-solutions
                                      pinned-ir
-                                     (assoc opts :timeout rem-timeout)
+                                     opts
+                                     rem-spec
                                      first-bc
                                      {:objective best-val :optimal? true}))))))))))))))
-     (enumerate-ir-solutions ir opts nil nil))))
+     (enumerate-ir-solutions ir opts timeout-spec nil nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Integer-level PB API

@@ -188,7 +188,15 @@
                           #"width mismatch"
                           (bv/solve [(bv/in :x 4)
                                      (bv/in :y 8)
-                                     (bv/= :x :y)])))))
+                                     (bv/= :x :y)]))))
+
+  (testing "Bare BV expression or nested declaration in Boolean position throws clear exception"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be used directly as a Boolean constraint"
+                          (bv/solve [(bv/in :x 4) (bv/+ :x 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be used directly as a Boolean constraint"
+                          (bv/solve [(bv/in :x 4) (OR :p (bv/and :x 3))])))))
 
 (deftest bv-optimal-solutions-test
   (testing "bv/solutions enumerates all tied optimal bitvector solutions"
@@ -203,3 +211,19 @@
       (is (= #{{:x 0 :y 5} {:x 1 :y 4} {:x 4 :y 1} {:x 5 :y 0}} (set sols)))
       (is (every? #(= 5 (:objective (meta %))) sols))
       (is (every? #(true? (:optimal? (meta %))) sols)))))
+
+(deftest bv-stats-test
+  (testing "bv/stats reports bitvector and SAT expansion statistics matching bv/solve"
+    (let [cs [(bv/in-all [:x :y] 4)
+              (bv/= (bv/+ :x :y) 5)]
+          st (bv/stats cs)
+          m (meta (bv/solve cs))]
+      (is (false? (:unsat? st)))
+      (is (= :sat (:solver st) (:solver m)))
+      (is (= 2 (:bv-vars st)))
+      (is (= 8 (:bv-bits st)))
+      (is (= 0 (:bool-vars st)))
+      (is (= (:sat-vars m) (:sat-vars st)))
+      (is (= (:clauses m) (:clauses st)))
+      (is (pos? (:clause-literals st)))
+      (is (number? (:compile-ms st))))))

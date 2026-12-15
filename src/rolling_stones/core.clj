@@ -35,7 +35,7 @@
 (defclone iff? sat/iff?)
 (defclone NOR sat/NOR)
 (defclone NAND sat/NAND)
-(defclone IF sat/IF)
+(defclone IF-ELSE sat/IF-ELSE)
 (defclone COND sat/COND)
 
 (defclone temporary? sat/temporary?)
@@ -102,6 +102,7 @@
                     {:opt opt-key :objective obj}))))
 
 (defn- normalize-core-opts [opts int-mode?]
+  (pb/resolve-timeout-spec opts)
   (when (and (some? (:minimize opts)) (some? (:maximize opts)))
     (throw (ex-info "Cannot specify both :minimize and :maximize"
                     {:minimize (:minimize opts) :maximize (:maximize opts)})))

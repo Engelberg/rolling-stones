@@ -33,7 +33,16 @@
           ta (atom false)]
       (binding [sat/*timeout-on-conflicts* true]
         (is (nil? (core/solve cl 1 ta)))
-        (is (true? @ta))))))
+        (is (true? @ta)))
+
+      ;; :timeout-on-conflicts option works without dynamic binding
+      (let [ta2 (atom false)]
+        (is (nil? (core/solve cl {:timeout-on-conflicts 1 :timeout-atom ta2})))
+        (is (true? @ta2)))
+
+      ;; Specifying both :timeout and :timeout-on-conflicts throws
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot specify both :timeout and :timeout-on-conflicts"
+                            (core/solve [[1 2]] {:timeout 1000 :timeout-on-conflicts 10}))))))
 
 (deftest symbolic-cnf-and-pb-via-core-test
   (testing "Symbolic CNF with keywords and arbitrary Clojure data (vectors, maps, sets)"
