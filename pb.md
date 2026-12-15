@@ -6,7 +6,7 @@ Most users do not need to call `rolling-stones.pb` directly:
 - In `rolling-stones.core`, weighted maps on `at-most`, `at-least`, `exactly`, `:minimize`, and `:maximize` cover standard Pseudo-Boolean modeling with a cleaner Clojure interface.
 - In `rolling-stones.fd`, full finite-domain arithmetic and `fd/scalar-product` automatically lower linear expressions to PB (or pure SAT) behind the scenes.
 
-However, `rolling-stones.pb` is publicly available if you want direct access to `pb/<=`, `pb/>=`, `pb/=` with `[coeff lit]` pair vectors, objective constant offsets, custom Sat4j PB solver factories, or the compiler's integer-level IR and protocols (`IBooleanFormula`, `IGuardedPB`).
+However, `rolling-stones.pb` is publicly available if you want direct access to `pb/<=`, `pb/>=`, `pb/=` with `[coeff lit]` pair vectors, objective constant offsets, custom Sat4j PB solver factories, the [experimental compiler API](#experimental-compiler-api), or the protocols `IBooleanFormula` and `IGuardedPB`.
 
 ## Usage
 
@@ -94,12 +94,20 @@ You can pass `:solver-fn` (a 0-arg function returning a Sat4j `ISolver` / `IPBSo
 * High-Level PB Solvers
   + `solve-pb`, `solutions-pb` — integer-level CNF / cardinality / PB solving & optimization
   + `solve-symbolic-pb`, `solutions-symbolic-pb` — symbolic CNF / formula / cardinality / PB solving & optimization (accepts `:formula-mode? true|false`)
-* Lower-Level Compilation & IR API
+* Extensibility Protocols (used by `rolling-stones.fd` and `rolling-stones.bv`)
+  + `IBooleanFormula` (`post-formula`, `reify-formula`)
+  + `IGuardedPB` (`single-pb-ineq?`, `as-norm-ge`)
+
+### Experimental compiler API
+
+The functions below, the compilation context, and the symbolic and integer intermediate representations (IR) may change between minor releases. The constraint constructors and high-level solvers above remain stable.
+
+* Compilation and IR
   + `compile-symbolic-pb` — polarity-aware compilation of symbolic items into `{:clauses :cards :pbs :user-bools :unsat?}`
   + `compiled->int-ir` — maps compiled symbolic structures to an integer-level IR with `:sym->int` / `:int->lit` transforms
   + `solve-ir`, `solutions-ir` — execute Sat4j directly on an integer-level IR
   + `ir-stats` — compute compiled solver statistics from an IR without invoking Sat4j
-* Extensibility Protocols (used by `rolling-stones.fd` and `rolling-stones.bv`)
-  + `IBooleanFormula` (`post-formula`, `reify-formula`)
-  + `IGuardedPB` (`single-pb-ineq?`, `as-norm-ge`)
-  + Compilation context helpers: `make-compile-ctx`, `finalize-ctx`, `fresh-aux!`, `emit-clause!`, `emit-card!`, `emit-pb-ge!`, `emit-guarded-pb-ge!`, `reify-norm-pb-ge!`, `normalize-linear-expr`, `normalize-ge`, `normalize-le`, `normalize-pb-constraint`
+* Compilation context and helpers
+  + `make-compile-ctx`, `finalize-ctx`, `ctx-unsat!`, `ctx-unsat?`, `fresh-aux!`, `record-user-bool!`
+  + `emit-clause!`, `emit-card!`, `emit-pb-ge!`, `emit-guarded-pb-ge!`, `reify-norm-pb-ge!`
+  + `normalize-linear-expr`, `normalize-ge`, `normalize-le`, `normalize-pb-constraint`, `flip-polarity`

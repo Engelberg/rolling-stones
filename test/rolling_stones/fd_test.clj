@@ -2837,3 +2837,27 @@
       (let [c (fd/connected [[nil :b]] opts)
             sol (fd/solve [c])]
         (is (= [[nil :b]] (fd/subgraph-inits sol) (fd/subgraph-inits c sol)))))))
+
+(deftest singleton-argmin-argmax-test
+  (doseq [arg [fd/argmin fd/argmax]]
+    (testing "A singleton has a known index, but its operand must still be defined"
+      (let [domain (fd/in :x 0 1)]
+        (doseq [expr [(fd/quot 1 :x)
+                      (fd/nth [5] (fd/- 1 :x))
+                      (fd/+ 1 (fd/rem 2 :x))]]
+          (let [at-base (fd/= (arg [expr] {:base 1}) 1)]
+            (is (= #{{:x 1}} (set (fd/solutions [domain at-base]))))
+            (is (= #{{:x 0}} (set (fd/solutions [domain (NOT at-base)]))))
+            (is (= #{{:x 0} {:x 1}}
+                   (set (fd/solutions [domain (IMP (fd/!= :x 0) at-base)]))))))
+        (let [sols (vec (fd/solutions [domain] {:minimize (arg [(fd/quot 1 :x)])}))]
+          (is (= [{:x 1}] sols))
+          (is (= 0 (:objective (meta (first sols))))))))
+    (testing "Boolean variables in a folded operand remain visible"
+      (is (= #{{:flag true} {:flag false}}
+             (set (fd/solutions [(fd/= (arg [(fd/bool->int :flag)]) 0)])))))
+    (testing "A total singleton product needs no multiplier"
+      (let [vars [(fd/in-all [:x :y] 0 255)]
+            model (conj vars (fd/= (arg [(fd/* :x :y)]) 0))
+            size #(select-keys (fd/stats %) [:sat-vars :aux-fd-vars :total-constraints])]
+        (is (= (size vars) (size model)))))))

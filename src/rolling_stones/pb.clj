@@ -320,7 +320,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn normalize-linear-expr
-  "Normalize an expression `offset + sum(c_i * lit_i)` into strictly positive
+  "Experimental. Normalize an expression `offset + sum(c_i * lit_i)` into strictly positive
    integer weights over distinct variables.
    var-fn extracts the underlying variable from a literal,
    neg?-fn checks if a literal is negated,
@@ -376,7 +376,7 @@
           terms))
 
 (defn normalize-ge
-  "Normalize `sum(c_i * lit_i) >= rhs` to positive-coeff >= form.
+  "Experimental. Normalize `sum(c_i * lit_i) >= rhs` to positive-coeff >= form.
    Returns one of:
      {:status :tautology}
      {:status :contradiction}
@@ -399,14 +399,14 @@
      :weight-sum w'}))
 
 (defn normalize-le
-  "Normalize `sum(c_i * lit_i) <= rhs` to positive-coeff >= form."
+  "Experimental. Normalize `sum(c_i * lit_i) <= rhs` to positive-coeff >= form."
   [terms rhs var-fn neg?-fn negate-fn]
   (let [neg-terms (mapv (fn [[c l]] [(-' (->num c)) l]) terms)
         neg-rhs (-' (->num rhs))]
     (normalize-ge neg-terms neg-rhs var-fn neg?-fn negate-fn)))
 
 (defn normalize-pb-constraint
-  "Normalize a PBConstraint into a vector of positive-coeff >= specs,
+  "Experimental. Normalize a PBConstraint into a vector of positive-coeff >= specs,
    or :tautology / :contradiction."
   [^PBConstraint pbc var-fn neg?-fn negate-fn]
   (case (:op pbc)
@@ -450,14 +450,16 @@
 ;; Polarity-aware compilation context & protocol
 ;; ---------------------------------------------------------------------------
 
-(defn flip-polarity [pol]
+(defn flip-polarity
+  "Experimental. Swap :pos and :neg, preserving :both."
+  [pol]
   (case pol
     :pos :neg
     :neg :pos
     :both :both))
 
 (defn make-compile-ctx
-  "Create a fresh compilation context for polarity-aware lowering."
+  "Experimental. Create a fresh compilation context for polarity-aware lowering."
   ([] (make-compile-ctx nil))
   ([ext]
    {:clauses    (volatile! (transient []))
@@ -468,24 +470,32 @@
     :user-bools (volatile! (transient #{}))
     :ext        ext}))
 
-(defn ctx-unsat! [ctx]
+(defn ctx-unsat!
+  "Experimental. Mark the current compilation context as unsatisfiable."
+  [ctx]
   (vreset! (:unsat? ctx) true)
   nil)
 
-(defn ctx-unsat? [ctx]
+(defn ctx-unsat?
+  "Experimental. Return whether the compiler has detected a contradiction in this context."
+  [ctx]
   @(:unsat? ctx))
 
-(defn fresh-aux! [ctx]
+(defn fresh-aux!
+  "Experimental. Allocate a fresh auxiliary Boolean variable in this context."
+  [ctx]
   (->AuxVar (vswap! (:aux-ctr ctx) inc)))
 
-(defn record-user-bool! [ctx v]
+(defn record-user-bool!
+  "Experimental. Register a user Boolean variable for solution decoding."
+  [ctx v]
   (when (nil? v)
     (throw (ex-info "nil is not a valid Boolean variable" {:item nil})))
   (when-not (sat/internal-lit? v)
     (vswap! (:user-bools ctx) conj! v)))
 
 (defn emit-clause!
-  "Emit a symbolic CNF clause, performing boolean constant folding."
+  "Experimental. Emit a symbolic CNF clause, performing boolean constant folding."
   [ctx lits]
   (when-not @(:unsat? ctx)
     (loop [ls (seq lits)
@@ -505,13 +515,13 @@
             (vswap! (:clauses ctx) conj! cl)))))))
 
 (defn emit-card!
-  "Emit a native rolling-stones.core/Constraint over plain symbolic literals."
+  "Experimental. Emit a native rolling-stones.core/Constraint over plain symbolic literals."
   [ctx constraint]
   (when-not @(:unsat? ctx)
     (vswap! (:cards ctx) conj! constraint)))
 
 (defn emit-pb-ge!
-  "Emit a normalized positive-coeff PB inequality {:terms [[coeff lit] ...] :rhs k}."
+  "Experimental. Emit a normalized positive-coeff PB inequality {:terms [[coeff lit] ...] :rhs k}."
   [ctx norm]
   (b/cond
     @(:unsat? ctx) nil
@@ -529,7 +539,9 @@
         :else (emit-card! ctx (sat/at-least k lits))))
     (vswap! (:pbs ctx) conj! norm)))
 
-(defn finalize-ctx [ctx]
+(defn finalize-ctx
+  "Experimental. Consume the transient collections in ctx and return the compiled symbolic model."
+  [ctx]
   {:unsat?     @(:unsat? ctx)
    :clauses    (persistent! @(:clauses ctx))
    :cards      (persistent! @(:cards ctx))
@@ -549,7 +561,9 @@
 
 ;; Emit guarded PB constraint: (OR guard-lits (sum c_i * lit_i >= rhs))
 ;; i.e., rhs * g_1 + ... + rhs * g_m + sum c_i * lit_i >= rhs
-(defn emit-guarded-pb-ge! [ctx guard-lits norm]
+(defn emit-guarded-pb-ge!
+  "Experimental. Emit the disjunction of guard-lits and a normalized PB inequality."
+  [ctx guard-lits norm]
   (when-not @(:unsat? ctx)
     (case (:status norm)
       :tautology nil
@@ -561,7 +575,9 @@
         (emit-pb-ge! ctx combined)))))
 
 ;; Reify a normalized positive-coeff PB >= constraint under polarity (:pos, :neg, :both)
-(defn reify-norm-pb-ge! [ctx norm polarity]
+(defn reify-norm-pb-ge!
+  "Experimental. Return a literal or Boolean representing a normalized PB inequality under polarity."
+  [ctx norm polarity]
   (b/cond
     (clojure.core/= (:status norm) :tautology) true
     (clojure.core/= (:status norm) :contradiction) false
@@ -1722,7 +1738,7 @@
                          :lazy-cut-rounds @cut-rounds}))))))))))))
 
 (defn ir-stats
-  "Compute a map of compiled solver statistics for an integer-level IR without invoking Sat4j.
+  "Experimental. Compute a map of compiled solver statistics for an integer-level IR without invoking Sat4j.
    Optional opts map may contain :objective, :sat-opt, :opt-strategy, :solver-fn."
   ([ir] (ir-stats ir nil))
   ([ir opts]
@@ -1794,7 +1810,7 @@
         (vec (range 1 (inc max-id)))))))
 
 (defn solve-ir
-  "Solve a compiled integer-level IR:
+  "Experimental. Solve a compiled integer-level IR:
    {:num-vars n :clauses [...] :cards [...] :pbs [...] :unsat? bool}
    Options map:
      :timeout              ms (or conflicts when sat/*timeout-on-conflicts* is true)
@@ -1996,7 +2012,7 @@
         (assoc :model-vars mvs))))
 
 (defn solutions-ir
-  "Return a lazy sequence of {:model [int...] :stats {...}} for an integer-level IR.
+  "Experimental. Return a lazy sequence of {:model [int...] :stats {...}} for an integer-level IR.
    If :block-vars (collection of positive int var IDs) is given in opts, blocks only
    on those variables so auxiliary variables never cause duplicate user-level solutions.
    If :objective (and optionally :sat-opt) is given, finds the optimal objective value
@@ -2292,7 +2308,7 @@
     (persistent! (:order acc))))
 
 (defn compiled->int-ir
-  "Map a finalized symbolic compilation result (plus optional symbolic objective terms)
+  "Experimental. Map a finalized symbolic compilation result (plus optional symbolic objective terms)
    into an integer-level IR with bidirectional transforms."
   ([compiled] (compiled->int-ir compiled nil))
   ([compiled obj-spec]
@@ -2380,7 +2396,7 @@
       (recur (next xs) (inc idx)))))
 
 (defn compile-symbolic-pb
-  "Compile a collection of symbolic CNF clauses, cardinality constraints,
+  "Experimental. Compile a collection of symbolic CNF clauses, cardinality constraints,
    PBConstraints, and/or rolling-stones.sat formulas via polarity-aware post/reify.
    When :formula-mode? is true, top-level vectors are treated as symbolic variables
    (unit assertions) rather than CNF clauses."

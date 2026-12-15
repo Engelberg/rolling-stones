@@ -139,4 +139,10 @@ Both `bv/solve` and `bv/solutions` accept the same options map as `fd/solve` (`:
   + `solutions` — lazy sequence of distinct solutions (or all tied optimal solutions with `:minimize`/`:maximize`)
   + `stats` — compile-only report of bitvector and SAT variable/clause counts
 
-*(Note: `rolling-stones.bv` also exposes low-level Tseitin bit-circuit building blocks `lit-not`, `int->bits`, `bit-and!`, `bit-or!`, `bit-xor!`, `half-add!`, `full-add!`, `add-unsigned-bits!`, `mul-unsigned-bits!`, `ult-bits!`, and `eq-bits!`, which are shared internally with `rolling-stones.fd`.)*
+### Experimental bit-circuit helpers
+
+`rolling-stones.bv` and `rolling-stones.fd` share the low-level circuit helpers below. These functions may change between minor releases. The bitvector modeling and solving API above remains stable.
+
+* Literals and gates — `lit-not`, `int->bits`, `bit-and!`, `bit-or!`, `bit-xor!`
+* Arithmetic — `half-add!`, `full-add!`, `add-unsigned-bits!`, `mul-unsigned-bits!`
+* Comparisons — `ult-bits!`, `eq-bits!`

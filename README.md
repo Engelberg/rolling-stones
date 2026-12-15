@@ -390,7 +390,7 @@ As with the other rolling-stones functions, variables in `fd` can be represented
 
 To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which are rolling-stones' most sophisticated solvers. They process symbolic formulas similarly to `sat/solve-symbolic-formula` and `sat/solutions-symbolic-formula`, respectively, but they can handle constraints on integer variables as well as Booleans.
 
-When working with Boolean variables, you can just start using them in logical formulas because it is implicit from their usage that they were true/false variables. However, with integer variables, it is important for your declarative model to contain some information establishing the range of integers for each variable. Here are some ways to do that:
+When working with Boolean variables, you can just start using them in logical formulas because it is implicit from their usage that they were true/false variables. However, with integer variables, it is necessary for your declarative model to contain some information establishing the range of integers for each variable. Here are some ways to do that:
 
 - `(fd/in :x 1 5)` - declares :x as an integer variable ranging from 1 to 5.
 - `(fd/in :x #{2 3 5})` - :x must be either 2, 3, or 5

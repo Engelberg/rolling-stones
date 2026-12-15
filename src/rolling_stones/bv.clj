@@ -10,7 +10,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn lit-not
-  "Negate a symbolic literal or boolean constant."
+  "Experimental. Negate a symbolic literal or boolean constant."
   [l]
   (cond
     (true? l) false
@@ -18,7 +18,7 @@
     :else (sat/negate l)))
 
 (defn bit-and!
-  "Emit full Tseitin CNF for (a AND b) and return resulting literal/boolean."
+  "Experimental. Emit full Tseitin CNF for (a AND b) and return resulting literal/boolean."
   [ctx a b]
   (cond
     (clojure.core/or (false? a) (false? b)) false
@@ -34,7 +34,7 @@
       r)))
 
 (defn bit-or!
-  "Emit full Tseitin CNF for (a OR b) and return resulting literal/boolean."
+  "Experimental. Emit full Tseitin CNF for (a OR b) and return resulting literal/boolean."
   [ctx a b]
   (cond
     (clojure.core/or (true? a) (true? b)) true
@@ -50,7 +50,7 @@
       r)))
 
 (defn bit-xor!
-  "Emit full Tseitin CNF for (a XOR b) and return resulting literal/boolean."
+  "Experimental. Emit full Tseitin CNF for (a XOR b) and return resulting literal/boolean."
   [ctx a b]
   (cond
     (false? a) b
@@ -68,12 +68,12 @@
       r)))
 
 (defn half-add!
-  "Half-adder: returns [sum carry] for bits a and b."
+  "Experimental. Return [sum carry] for bits a and b."
   [ctx a b]
   [(bit-xor! ctx a b) (bit-and! ctx a b)])
 
 (defn full-add!
-  "Full-adder: returns [sum cout] for bits a, b, cin.
+  "Experimental. Return [sum cout] for bits a, b and cin.
    Uses direct 3-input XOR + majority clauses with zero intermediate aux vars."
   [ctx a b cin]
   (cond
@@ -107,7 +107,7 @@
       [s cout])))
 
 (defn add-unsigned-bits!
-  "Ripple-carry unsigned adder for LSB-first bit vectors xs and ys.
+  "Experimental. Ripple-carry unsigned adder for LSB-first bit vectors xs and ys.
    If max-width is provided, truncates output to max-width bits (modular addition);
    otherwise includes the final carry bit if non-false."
   ([ctx xs ys] (add-unsigned-bits! ctx xs ys nil))
@@ -129,7 +129,7 @@
            (persistent! res)))))))
 
 (defn mul-unsigned-bits!
-  "Shift-and-add unsigned multiplier for LSB-first bit vectors a-bits and b-bits.
+  "Experimental. Shift-and-add unsigned multiplier for LSB-first bit vectors a-bits and b-bits.
    Uses a balanced binary tree of ripple-carry adders.
    If max-width is provided, truncates to max-width bits (modular multiplication);
    otherwise returns exact product bitvector (up to |a| + |b| bits)."
@@ -176,7 +176,7 @@
              (recur next-rows))))))))
 
 (defn ult-bits!
-  "Emit unsigned less-than (xs < ys) for equal-width LSB-first bit vectors.
+  "Experimental. Emit unsigned less-than (xs < ys) for equal-width LSB-first bit vectors.
    Returns a symbolic literal / boolean representing (xs < ys)."
   [ctx xs ys]
   ;; Borrow chain from LSB to MSB:
@@ -212,7 +212,7 @@
         borrow))))
 
 (defn eq-bits!
-  "Emit (xs = ys) as a Boolean formula (or directly post it when posting)."
+  "Experimental. Emit (xs = ys) as a Boolean formula (or directly post it when posting)."
   [xs ys]
   (let [n (max (count xs) (count ys))]
     (apply sat/AND
@@ -494,7 +494,7 @@
       (throw (ex-info "Bitvector constraints must be solved with rolling-stones.bv/solve or rolling-stones.bv/solutions" {})))))
 
 (defn int->bits
-  "Convert integer `val` to an LSB-first vector of `width` booleans."
+  "Experimental. Convert integer `val` to an LSB-first vector of `width` booleans."
   [val width]
   (let [^java.math.BigInteger bi (pb/->bigint val)]
     (mapv (fn [j] (.testBit bi (int j))) (range (int width)))))

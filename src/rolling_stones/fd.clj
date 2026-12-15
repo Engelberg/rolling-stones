@@ -442,6 +442,7 @@
 
 (defn argmax
   "Expression-valued index of the first maximum element in `exprs`.
+   A singleton returns the base index when its operand is defined.
    Uses 0-based indexing by default (pass {:base 1} for 1-based indexing)."
   ([exprs] (argmax exprs nil))
   ([exprs opts]
@@ -449,12 +450,11 @@
          base (validate-index-base! opts "fd/argmax")]
      (when (empty? v)
        (throw (ex-info "argmax requires a non-empty collection of expressions" {})))
-     (if (clojure.core/= (clojure.core/count v) 1)
-       base
-       (->FDArgMax v base)))))
+     (->FDArgMax v base))))
 
 (defn argmin
   "Expression-valued index of the first minimum element in `exprs`.
+   A singleton returns the base index when its operand is defined.
    Uses 0-based indexing by default (pass {:base 1} for 1-based indexing)."
   ([exprs] (argmin exprs nil))
   ([exprs opts]
@@ -462,9 +462,7 @@
          base (validate-index-base! opts "fd/argmin")]
      (when (empty? v)
        (throw (ex-info "argmin requires a non-empty collection of expressions" {})))
-     (if (clojure.core/= (clojure.core/count v) 1)
-       base
-       (->FDArgMin v base)))))
+     (->FDArgMin v base))))
 
 ;; Relations (first-class IBooleanFormula records)
 (defrecord FDRel [op lhs rhs])
@@ -2750,12 +2748,19 @@
 
          (or (instance? FDArgMax node) (instance? FDArgMin node))
          (let [is-max? (instance? FDArgMax node)
-               [es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
+               es (:exprs node)
                base (long (:base node))
-               m (clojure.core/count es')]
+               m (clojure.core/count es)]
            (if (clojure.core/= m 1)
-             [base dm1 cs1 ds1]
-             (let [ck [(if is-max? :argmax :argmin)
+             ;; Variable collection has already seen the operand. Only partial
+             ;; expressions need constraints to establish when the index is defined.
+             (let [expr (first es)]
+               (if (contains-partial-expr? expr)
+                 (let [[_ dm1 cs1 ds1] (desugar-arith expr doms guarded?)]
+                   [base dm1 cs1 ds1])
+                 [base doms [] []]))
+             (let [[es' dm1 cs1 ds1] (desugar-arith-seq es doms guarded?)
+                   ck [(if is-max? :argmax :argmin)
                        (mapv #(flatten-linear-expr % dm1) es')
                        base]]
                (if-let [cached (cse-get ck)]
