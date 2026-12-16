@@ -342,12 +342,6 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
 
 ## SAT Solver API Summary
 
-* [Incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving)
-  + `open-session`, `open-symbolic-cnf-session`, `open-symbolic-formula-session`, `session?`, `stats`
-  + `query-session` accepts any session, a collection of temporary assumptions and an optional map of [report and timeout options](#solution-reports)
-  + [`backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) finds forced values under temporary assumptions on any session
-  + [`:return :unsat-core`, `label`, `#rs/track`, `#rs/model` and `print-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) explain contradictions
-
 * Integer Variables, Conjunctive Normal Form
   + [`solve`](#conjunctive-normal-form)
   + [`solutions`](#conjunctive-normal-form)
@@ -376,7 +370,15 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
   + [`true-symbolic-variables`](#symbolic-variable-solutions) builds a set of the true symbolic variables, i.e., any Clojure data that isn't a Not.
 * Retrieving statistics about the solving process
   + Call clojure.core's [`meta`](#conjunctive-normal-form) on any solution
+  + Call solver with `:return :solution-report`
+  + Call `stats` on the model for information model's variables and clauses
 * Return value of nil indicates no solution
+* [Incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving)
+  + `open-session`, `open-symbolic-cnf-session`, `open-symbolic-formula-session`, `session?`
+  + `query-session` accepts any session, a collection of temporary assumptions and an optional options map.
+  + [`backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) finds forced values under temporary assumptions on any session
+* [Debugging](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores)
+  + `:return :unsat-core/:unsat-core-all-constraints`, `label`, `#rs/track`, `#rs/model` and `print-core`
 
 # **v2.0:** Constraint Programming with rolling-stones
 
