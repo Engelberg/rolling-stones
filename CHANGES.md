@@ -2,6 +2,11 @@
 
 ## 2.0.0
 
+* Added [incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving) across the SAT, PB, FD and BV solvers. Use `rolling-stones.core/query-session` to test temporary assumptions. Single-solution calls support [`:return :solution-report`](README.md#solution-reports).
+* Added [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) to explain contradictions. Track a literal model vector with `#rs/model`, mark individual constraints with `#rs/track`, or name them with `rolling-stones.core/label`. Use `rolling-stones.core/print-core` to display a report. The core includes `:completed-shrinking?` to indicate whether shrinking finished before timeout.
+* Use `:return :unsat-core-all-constraints` to consider every top-level constraint during shrinking. Declarations stay fixed. Untagged constraints appear with their zero-based model index and evaluated value. Both core modes require a standalone feasibility solve. Sessions keep the compiled problem and discard the original model. Shrinking shares the solve's timeout.
+* Added [backbone functions](AdvancedTopicsTuningDebugging.md#forced-values-backbone) to find the assignments shared by every solution. Use `rolling-stones.core/backbone-session` with any open session. Backbone searches default to random branching. Optional `:vars` and `:sample` control which variables to check and how many extra samples to try first. Use `:return :solution-report` for a full solution and the forced assignments in `:fixed`.
+
 * Major upgrade adding finite-domain constraint programming (`rolling-stones.fd`), fixed-width bitvectors (`rolling-stones.bv`), and a Pseudo-Boolean compilation engine (`rolling-stones.pb`).
 * SAT solvers (`rolling-stones.core`) now support weighted maps on `at-most`, `at-least`, `exactly`, `:minimize`/`:maximize` optimization (including optimal solution enumeration), nested/reified cardinality and PB constraints, `IF-ELSE`/`COND` builders, `:timeout-on-conflicts`, `:allow-suboptimal?`, and phase selection `:strategy` options.
 * Much of the shared formula/constraint data model moved to `rolling-stones.sat`, while `rolling-stones.core` remains the primary API for SAT solving.

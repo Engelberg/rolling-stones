@@ -191,6 +191,83 @@
    (AuxVar, DirectLit, OrderLit, BitLit, BVBitLit)."
   (-internal-lit? [this]))
 
+(defprotocol IDeclaration
+  "Marker for variable declarations, which always belong to the background."
+  (-declaration? [this]))
+
+(defrecord Labeled [label constraint]
+  ILibraryNode
+  (-library-node? [_] true))
+
+(defrecord ^:no-doc Tracked [source constraint]
+  ILibraryNode
+  (-library-node? [_] true))
+
+(defn labeled? [x] (or (instance? Labeled x) (instance? Tracked x)))
+
+(defn label
+  "Give one top-level constraint a unique, non-nil label for reports requested
+   with :return :unsat-core or :return :unsat-core-all-constraints.
+   The constraint is enforced on every solve. Labels never become variables."
+  [id constraint]
+  (when (nil? id)
+    (throw (ex-info "A constraint label cannot be nil" {:label id})))
+  (when (or (labeled? constraint) (satisfies? IDeclaration constraint))
+    (throw (ex-info "Cannot label a declaration or another labeled constraint"
+                    {:label id :constraint constraint})))
+  (->Labeled id constraint))
+
+(defn ^:no-doc unlabel [seen item]
+  (cond
+    (instance? Tracked item) (:constraint item)
+    (instance? Labeled item)
+    (let [id (:label item)]
+      (when (contains? @seen id)
+        (throw (ex-info "Duplicate constraint label" {:label id})))
+      (vswap! seen conj id)
+      (:constraint item))
+    :else item))
+
+;; Reader tags expand to ordinary calls. The user's expression runs once,
+;; in its original lexical scope, even inside a loop or lazy comprehension.
+(defn ^:no-doc track [source constraint]
+  (if (or (labeled? constraint) (satisfies? IDeclaration constraint))
+    constraint
+    (->Tracked source constraint)))
+
+(defn ^:no-doc read-track [form]
+  (let [source (cond-> (assoc (select-keys (meta form) [:line :column]) :form form)
+                 (and *file* (not= *file* "NO_SOURCE_PATH")) (assoc :file *file*))]
+    (list 'rolling-stones.sat/track (list 'quote source) form)))
+
+(defn ^:no-doc read-model [forms]
+  (when-not (vector? forms)
+    (throw (ex-info "#rs/model expects a literal model vector. Use #rs/track on generated constraints."
+                    {:form forms})))
+  (with-meta (mapv read-track forms) (meta forms)))
+
+;; Render evaluated comparisons without requiring the FD or BV compilers in core.
+(defmulti ^:no-doc diagnostic-form class)
+(defmethod diagnostic-form :default [x] x)
+(defmethod diagnostic-form Not [x] (list 'sat/! (diagnostic-form (:literal x))))
+
+;; Untagged constraints have only their evaluated value to print.
+(doseq [[node op] [[And 'sat/AND] [Or 'sat/OR]]]
+  (defmethod diagnostic-form node [{:keys [literals]}]
+    (cons op (map diagnostic-form literals))))
+
+(doseq [[node op] [[Xor 'sat/XOR] [Imp 'sat/IMP] [Iff 'sat/IFF]]]
+  (defmethod diagnostic-form node [{:keys [literal1 literal2]}]
+    (list op (diagnostic-form literal1) (diagnostic-form literal2))))
+
+(defmethod diagnostic-form Constraint [{:keys [type n literals]}]
+  (list (symbol "sat" (name type)) n (mapv diagnostic-form literals)))
+
+(defmethod diagnostic-form PBConstraint [{:keys [op terms rhs]}]
+  (list (symbol "pb" (name op))
+        (mapv (fn [[weight lit]] [weight (diagnostic-form lit)]) terms)
+        rhs))
+
 (extend-protocol ILibraryNode
   nil          (-library-node? [_] false)
   Object       (-library-node? [_] false)

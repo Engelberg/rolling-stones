@@ -2,7 +2,8 @@
   (:refer-clojure :exclude [= != < <= > >= + - * and or not concat])
   (:require [better-cond.core :as b]
             [rolling-stones.sat :as sat]
-            [rolling-stones.pb :as pb]))
+            [rolling-stones.pb :as pb]
+            [rolling-stones.session :as session]))
 
 ;; ---------------------------------------------------------------------------
 ;; Low-level Tseitin bit-circuit primitives (operating on a pb compile ctx)
@@ -225,7 +226,8 @@
 ;; Public Bitvector AST & Constructors
 ;; ---------------------------------------------------------------------------
 
-(defrecord BVDecl [vars width])
+(defrecord BVDecl [vars width]
+  sat/IDeclaration (-declaration? [_] true))
 (defrecord BVConst [val width])
 (defrecord BVAnd [exprs])
 (defrecord BVOr [exprs])
@@ -248,6 +250,14 @@
 (defrecord BVUgt [lhs rhs])
 (defrecord BVUge [lhs rhs])
 (defrecord BVBit [expr idx])
+
+(doseq [[relation op] [[BVEq 'bv/=] [BVNe 'bv/!=] [BVUlt 'bv/<]
+                       [BVUle 'bv/<=] [BVUgt 'bv/>] [BVUge 'bv/>=]]]
+  (defmethod sat/diagnostic-form relation [{:keys [lhs rhs]}]
+    (list op lhs rhs)))
+
+(defmethod sat/diagnostic-form BVBit [{:keys [expr idx]}]
+  (list 'bv/bit expr idx))
 
 ;; Internal SAT literal marker for bitvector variables
 (defrecord BVBitLit [var bit])
@@ -822,12 +832,14 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- compile-bv-problem [raw-items opts]
-  (let [items (if (sequential? raw-items) raw-items [raw-items])
-        _ (loop [xs (seq items) idx 0]
-            (when (seq xs)
-              (when (nil? (first xs))
-                (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
-              (recur (next xs) (inc idx))))
+  (let [labels (volatile! #{})
+        items (mapv (fn [idx x]
+                      (let [item (sat/unlabel labels x)]
+                        (when (nil? item)
+                          (throw (ex-info (str "Invalid nil item at index " idx)
+                                          {:index idx :item nil})))
+                        item))
+                    (range) (if (sequential? raw-items) raw-items [raw-items]))
         widths (reduce (fn [m x]
                          (if (decl? x)
                            (let [w (validate-width! (:width x) {:decl x})]
@@ -847,6 +859,7 @@
                        items)
         constraints (filterv (complement decl?) items)
         ctx (pb/make-compile-ctx {:widths widths})
+        _ (doseq [v (::session/background-bools opts)] (pb/record-user-bool! ctx v))
         _ (doseq [c constraints]
             (pb/post-formula c ctx :pos))
         obj-sense (cond (some? (:minimize opts)) :min
@@ -898,45 +911,119 @@
                    user-bools)]
     (persistent! m2)))
 
+(defn- compiled-stats [compiled opts compile-ms]
+  (let [{:keys [ir vars widths user-bools int-obj]} compiled]
+    (assoc (pb/ir-stats ir (assoc opts :objective int-obj))
+           :bv-vars (count widths)
+           :bv-bits (long (reduce clojure.core/+ 0 (vals widths)))
+           :bool-vars (count user-bools)
+           :aux-sat-vars (count (filter pb/aux-var? vars))
+           :compile-ms compile-ms)))
+
 (defn stats
-  "Compile a collection of bitvector and Boolean constraints (without invoking Sat4j)
-   and return a map of bitvector and solver-expansion statistics."
+  "Return cached compilation statistics for a session, or compile a model
+   without invoking Sat4j to obtain its statistics."
   ([constraints] (stats constraints nil))
   ([constraints opts]
-   (let [t0 (System/nanoTime)
-         opts (pb/validate-solver-opts! opts)
-         compiled (compile-bv-problem constraints opts)
-         compile-ms (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
-     (if (:unsat? compiled)
-       (assoc (pb/ir-stats {:unsat? true} opts)
-              :bv-vars (count (:widths compiled))
-              :bv-bits (long (reduce clojure.core/+ 0 (vals (:widths compiled))))
-              :bool-vars (count (set (:user-bools compiled)))
-              :aux-sat-vars 0
-              :compile-ms compile-ms)
-       (let [{:keys [ir vars widths user-bools int-obj]} compiled
-             base (pb/ir-stats ir (assoc opts :objective int-obj))]
-         (assoc base
-                :bv-vars (count widths)
-                :bv-bits (long (reduce clojure.core/+ 0 (vals widths)))
-                :bool-vars (count (set user-bools))
-                :aux-sat-vars (count (filter pb/aux-var? vars))
-                :compile-ms compile-ms))))))
+   (if (session/session? constraints)
+     (do
+       (when (seq opts)
+         (throw (ex-info "Session statistics use the original compilation options" {:opts opts})))
+       (session/stats constraints))
+     (let [t0 (System/nanoTime)
+           opts (pb/validate-solver-opts! opts)
+           compiled (compile-bv-problem constraints opts)]
+       (compiled-stats compiled opts (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6))))))
+
+(def ^:private comparison-ops
+  {BVEq := BVNe :!= BVUlt :< BVUle :<= BVUgt :> BVUge :>=})
+
+(defn- unary-comparison [{:keys [widths]} a op]
+  (let [{:keys [lhs rhs]} a
+        [k op c] (if (contains? widths lhs)
+                   [lhs op rhs]
+                   [rhs (case op :< :> :<= :>= :> :< :>= :<= op) lhs])
+        w (get widths k)]
+    (when-not (clojure.core/and w (clojure.core/or (integer? c) (instance? BVConst c)))
+      (throw (ex-info "Expected a declared bitvector compared with a constant"
+                      {:option :assumptions :assumption a})))
+    (when (clojure.core/and (instance? BVConst c) (not= w (:width c)))
+      (throw (ex-info "Bitvector width mismatch" {:expected w :actual (:width c)})))
+    ;; Like an ordinary BV comparison, truncate the constant to the variable width.
+    [k op (mod (if (integer? c) c (:val c)) (pb/pow2 w))]))
+
+(defn- validate-assumption! [{:keys [widths] :as compiled} a]
+  (let [lit (if (sat/not? a) (:literal a) a)]
+    (cond
+      (contains? comparison-ops (class a)) (unary-comparison compiled a (comparison-ops (class a)))
+      (instance? BVBit lit)
+      (when-not (clojure.core/< (:idx lit) (get widths (:expr lit) 0))
+        (throw (ex-info "Expected an in-range bit of a declared bitvector"
+                        {:option :assumptions :assumption a})))
+      :else (session/validate-bool! compiled a))))
+
+(defn- bit-ids [{:keys [widths sym->int]} k]
+  (mapv #(sym->int (->BVBitLit k %)) (range (get widths k))))
+
+(defn- match-bits [compiled k v]
+  (let [bits (bit-ids compiled k)]
+    (mapv (fn [id b] (if b id (clojure.core/- id))) bits (int->bits v (count bits)))))
+
+(defn- assumption-lits [compiled search a]
+  (if-let [op (comparison-ops (class a))]
+    (let [[k op v] (unary-comparison compiled a op)]
+      (case op
+        := (match-bits compiled k v)
+        :!= [(clojure.core/- (pb/conjunction! search (match-bits compiled k v)))]
+        (let [threshold (if (#{:<= :>} op) (inc' v) v)
+              lit (pb/unsigned-lt! search (bit-ids compiled k) threshold)]
+          [(cond (#{:< :<=} op) lit
+                 (boolean? lit) (clojure.core/not lit)
+                 :else (clojure.core/- lit))])))
+    (let [b (if (sat/not? a) (:literal a) a)]
+      (if (instance? BVBit b)
+        (let [id ((:sym->int compiled) (->BVBitLit (:expr b) (:idx b)))]
+          [(if (sat/not? a) (clojure.core/- id) id)])
+        (session/bool-lits compiled search a)))))
+
+(def ^:private bv-adapter
+  {:items (fn [model _] (if (sequential? model) model [model]))
+   :compile #'compile-bv-problem
+   :stats compiled-stats
+   :variables (comp keys :widths)
+   :validate validate-assumption!
+   :translate assumption-lits
+   :decode decode-bv-solution
+   :match match-bits})
+
+(defn open-session
+  "Compile a bitvector model for rolling-stones.core/query-session.
+   Each query may assume Boolean literals, individual bits and comparisons of
+   declared variables with constants. Constants wrap to the variable width.
+   Use with-open. Set :strategy and :solver-fn here, timeouts on each query."
+  ([constraints] (open-session constraints nil))
+  ([constraints opts] (pb/open-model bv-adapter constraints (pb/validate-solver-opts! opts))))
+
+(defn backbone
+  "Return a map of whole bitvectors and Booleans fixed across solutions, or
+   nil if infeasible or interrupted. Use :vars to select keys, :sample n for
+   additional random solutions before exact checks, and :return :solution-report
+   for a full :solution and the forced values in :fixed. Branching defaults to
+   :random unless you supply :strategy or :solver-fn. Accepts the usual timeouts."
+  ([constraints] (backbone constraints nil))
+  ([constraints opts] (pb/backbone-model bv-adapter constraints (pb/validate-solver-opts! opts))))
 
 (defn solve
-  "Solve a collection of bitvector and Boolean constraints.
-   Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
-   :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
-   Returns map {var-key unsigned-int-or-bool ...} with stats metadata, or nil."
+  "Solve bitvector and Boolean constraints.
+   Use :return :solution-report for status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
+   Also accepts :timeout, :timeout-on-conflicts, :timeout-atom, :minimize,
+   :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
+   Defaults to a map {var-key unsigned-int-or-bool ...} with metadata or nil."
   ([constraints] (solve constraints nil))
-  ([constraints opts]
-   (b/cond
-     :let [opts (pb/validate-solver-opts! opts)
-           compiled (compile-bv-problem constraints opts)]
-     (:unsat? compiled) nil
-     :when-let [res (pb/solve-ir (:ir compiled) (assoc opts :objective (:int-obj compiled)))]
-     (with-meta (decode-bv-solution compiled (:model res))
-                (:stats res)))))
+  ([constraints opts] (pb/solve-model bv-adapter constraints (pb/validate-solver-opts! opts))))
 
 (defn solutions
   "Return lazy sequence of distinct solutions (maps with stats metadata) for
@@ -946,6 +1033,7 @@
    solution per combination of their values. [] yields at most one solution."
   ([constraints] (solutions constraints nil))
   ([constraints opts]
+   (session/validate-enumeration! constraints opts)
    (b/cond
      :let [opts (pb/validate-solver-opts! opts)
            {:keys [ir widths user-bools sym->int int-obj] :as compiled}

@@ -3,6 +3,7 @@
   (:require [better-cond.core :as b]
             [rolling-stones.sat :as sat]
             [rolling-stones.pb :as pb]
+            [rolling-stones.session :as session]
             [rolling-stones.bv :as bv]))
 
 ;; ---------------------------------------------------------------------------
@@ -131,10 +132,12 @@
 ;; Public Data Constructors (Domains, Expressions, Relations, Globals)
 ;; ---------------------------------------------------------------------------
 
-(defrecord DomainDecl [vars domain opts])
+(defrecord DomainDecl [vars domain opts]
+  sat/IDeclaration (-declaration? [_] true))
 (defn domain-decl? [x] (instance? DomainDecl x))
 
-(defrecord BoolDecl [vars])
+(defrecord BoolDecl [vars]
+  sat/IDeclaration (-declaration? [_] true))
 (defn bool-decl? [x] (instance? BoolDecl x))
 
 (def ^:private valid-fd-encodings #{:direct :order :binary})
@@ -478,6 +481,9 @@
 (defrecord FDRel [op lhs rhs])
 (defrecord FDMember [expr vals])
 
+(defmethod sat/diagnostic-form FDRel [{:keys [op lhs rhs]}]
+  (list (symbol "fd" (name op)) lhs rhs))
+
 (defn- chain-rel [op a b more]
   (if (empty? more)
     (->FDRel op a b)
@@ -525,6 +531,9 @@
 (defrecord FDGCC [exprs val-counts closed?])
 (defrecord FDElement [idx coll val base])
 (defrecord FDTable [exprs tuples positive?])
+
+(defmethod sat/diagnostic-form FDAllDifferent [{:keys [exprs except-zero?]}]
+  (list (if except-zero? 'fd/all-different-except-0 'fd/all-different) exprs))
 
 (defn all-different
   "Global constraint: all FD variables/expressions in exprs take pairwise distinct values."
@@ -1508,9 +1517,10 @@
                         (->FDRel :<= s hi)))))))
 
 (defn fd-constraint?
-  "Returns true if x is an FD relation or global constraint."
+  "Returns true if x is an FD relation, global constraint or labeled constraint."
   [x]
   (or (instance? FDRel x)
+      (sat/labeled? x)
       (instance? FDMember x)
       (instance? FDAllDifferent x)
       (instance? FDCount x)
@@ -1781,6 +1791,8 @@
             (cond
               (nil? x)
               (throw (ex-info "Invalid nil constraint in FD model" {:item nil}))
+              (sat/labeled? x)
+              (throw (ex-info "A label must wrap a top-level constraint" {:item x}))
               (sat/and? x) (mapcat step (:literals x))
               (and (sat/not? x) (sat/or? (:literal x)))
               (mapcat #(step (sat/NOT %)) (:literals (:literal x)))
@@ -1790,14 +1802,20 @@
               (and (sat/not? x) (sat/not? (:literal x)))
               (step (:literal (:literal x)))
               :else [x]))]
-    (loop [xs (seq items)
-           idx 0]
-      (when (seq xs)
-        (when (nil? (first xs))
-          (throw (ex-info (str "Invalid nil item in FD model at index " idx)
-                          {:index idx :item nil})))
-        (recur (next xs) (inc idx))))
-    (vec (mapcat step items))))
+    (loop [xs (seq items) idx 0 labels (volatile! #{}) flat (transient [])]
+      (if-let [xs (seq xs)]
+        (let [x (first xs)]
+          (when (nil? x)
+            (throw (ex-info (str "Invalid nil item in FD model at index " idx)
+                            {:index idx :item nil})))
+          (if (sat/labeled? x)
+            (let [label (:label x)
+                  parts (step (sat/unlabel labels x))]
+              (when (some #(or (domain-decl? %) (bool-decl? %)) parts)
+                (throw (ex-info "Cannot label declarations" {:label label})))
+              (recur (next xs) (inc idx) labels (reduce conj! flat parts)))
+            (recur (next xs) (inc idx) labels (reduce conj! flat (step x)))))
+        (persistent! flat)))))
 
 (defn- flip-rel-op [op]
   (case op
@@ -4547,7 +4565,9 @@
                   (doseq [v (:vars item)] (validate-fd-var-key! v))
                   (into acc (:vars item)))
                 acc))
-            #{}
+            ;; A removed labeled constraint may have introduced implicit Boolean
+            ;; keys that are still referenced by assumptions or arithmetic.
+            (or (::session/background-bools opts) #{})
             flat)
           constraints (filterv (fn [item] (and (not (domain-decl? item))
                                                (not (bool-decl? item))))
@@ -4555,10 +4575,10 @@
           _ (doseq [c constraints]
               (when (fd-expr? c)
                 (reject-fd-expr-in-bool-pos! c)))]
-    ;; An empty domain settles satisfiability immediately. Only :distinct-by
-    ;; still needs the full set of input keys for validation.
-    :let [empty-domain? (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)]
-    (and empty-domain? (nil? (:distinct-by opts))) {:unsat? true}
+    ;; Sessions and :distinct-by still validate keys on an infeasible model.
+    :let [empty-domain? (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)
+          keep-keys? (or (::session/open opts) (some? (:distinct-by opts)))]
+    (and empty-domain? (not keep-keys?)) {:unsat? true}
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
     :let [bool-vars (reduce #(collect-bool-vars-in-expr %2 %1)
@@ -4567,7 +4587,7 @@
                               declared-bool-vars)
                             constraints)
           unsat-result (cond-> {:unsat? true}
-                         (some? (:distinct-by opts))
+                         keep-keys?
                          (assoc :user-fd-vars (keys init-domains) :user-bools bool-vars))
           collisions (seq (filter #(contains? init-domains %) bool-vars))]
     empty-domain? unsat-result
@@ -7734,9 +7754,56 @@
         m (if (seq gs) (assoc stats :graphs gs) stats)]
     (with-meta sol-map m)))
 
+(defn- compiled-stats [compiled opts compile-ms]
+  (if (:unsat? compiled)
+    (let [plans (:plans compiled)
+          user-fd-vars (:user-fd-vars compiled)
+          n-user-fd (clojure.core/count user-fd-vars)
+          n-aux-fd (clojure.core/- (clojure.core/count plans) n-user-fd)]
+      (assoc (pb/ir-stats {:unsat? true} opts)
+             :fd-vars n-user-fd
+             :aux-fd-vars (max 0 n-aux-fd)
+             :bool-vars (clojure.core/count (set (:user-bools compiled)))
+             :aux-sat-vars 0
+             :encodings {}
+             :compile-ms compile-ms))
+    (let [{:keys [ir plans vars user-fd-vars user-bools int-obj sat-opt lazy-graphs]} compiled
+          base (pb/ir-stats ir (cond-> (assoc opts :objective int-obj)
+                                 sat-opt (assoc :sat-opt sat-opt)))
+          n-user-fd (clojure.core/count user-fd-vars)
+          n-total-fd (clojure.core/count plans)
+          n-aux-fd (clojure.core/- n-total-fd n-user-fd)
+          n-bool (clojure.core/count (set user-bools))
+          n-aux-sat (clojure.core/count (filter pb/aux-var? vars))
+          enc-counts (frequencies
+                       (map (fn [[_ plan]]
+                              (let [encs (:encodings plan)]
+                                (cond
+                                  (clojure.core/<= (clojure.core/count encs) 1) (:primary plan)
+                                  (and (contains? encs :direct) (contains? encs :order)) :direct+order
+                                  (and (contains? encs :direct) (contains? encs :binary)) :direct+binary
+                                  :else (:primary plan))))
+                            plans))
+          n-lazy (clojure.core/count lazy-graphs)]
+      (cond-> (assoc base
+                     :fd-vars n-user-fd
+                     :aux-fd-vars n-aux-fd
+                     :bool-vars n-bool
+                     :aux-sat-vars n-aux-sat
+                     :encodings enc-counts
+                     :compile-ms compile-ms)
+        (pos? n-lazy) (assoc :lazy-graphs n-lazy)))))
+
+(defn- compile-with-stats [constraints opts]
+  (let [t0 (System/nanoTime)
+        compiled (compile-fd-problem constraints opts)
+        elapsed (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
+    [compiled (compiled-stats compiled opts elapsed)]))
+
 (defn stats
   "Compile a collection of FD/PB/Boolean constraints (without invoking Sat4j) and return
-   a map of model and solver-expansion statistics:
+   a map of model and solver-expansion statistics. With a session, return the
+   cached statistics from compilation, excluding subsequent queries and cuts.
      :unsat?            true if proved unsatisfiable during compilation/preprocessing
      :solver            target solver engine (:sat, :pb, :custom, or :unsat)
      :fd-vars           number of user-declared FD integer variables
@@ -7755,51 +7822,129 @@
    When lazy graph cuts are active, also includes :lazy-graphs."
   ([constraints] (stats constraints nil))
   ([constraints opts]
-   (let [t0 (System/nanoTime)
-         opts (normalize-fd-opts opts)
-         compiled (compile-fd-problem constraints opts)
-         compile-ms (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
-     (if (:unsat? compiled)
-       (let [plans (:plans compiled)
-             user-fd-vars (:user-fd-vars compiled)
-             n-user-fd (clojure.core/count user-fd-vars)
-             n-aux-fd (clojure.core/- (clojure.core/count plans) n-user-fd)]
-         (assoc (pb/ir-stats {:unsat? true} opts)
-                :fd-vars n-user-fd
-                :aux-fd-vars (max 0 n-aux-fd)
-                :bool-vars (clojure.core/count (set (:user-bools compiled)))
-                :aux-sat-vars 0
-                :encodings {}
-                :compile-ms compile-ms))
-       (let [{:keys [ir plans vars user-fd-vars user-bools int-obj sat-opt lazy-graphs]} compiled
-             base (pb/ir-stats ir (cond-> (assoc opts :objective int-obj)
-                                    sat-opt (assoc :sat-opt sat-opt)))
-             n-user-fd (clojure.core/count user-fd-vars)
-             n-total-fd (clojure.core/count plans)
-             n-aux-fd (clojure.core/- n-total-fd n-user-fd)
-             n-bool (clojure.core/count (set user-bools))
-             n-aux-sat (clojure.core/count (filter pb/aux-var? vars))
-             enc-counts (frequencies
-                          (map (fn [[_ plan]]
-                                 (let [encs (:encodings plan)]
-                                   (cond
-                                     (clojure.core/<= (clojure.core/count encs) 1) (:primary plan)
-                                     (and (contains? encs :direct) (contains? encs :order)) :direct+order
-                                     (and (contains? encs :direct) (contains? encs :binary)) :direct+binary
-                                     :else (:primary plan))))
-                               plans))
-             n-lazy (clojure.core/count lazy-graphs)]
-         (cond-> (assoc base
-                        :fd-vars n-user-fd
-                        :aux-fd-vars n-aux-fd
-                        :bool-vars n-bool
-                        :aux-sat-vars n-aux-sat
-                        :encodings enc-counts
-                        :compile-ms compile-ms)
-           (pos? n-lazy) (assoc :lazy-graphs n-lazy)))))))
+   (if (session/session? constraints)
+     (do
+       (when (seq opts)
+         (throw (ex-info "Session statistics use the original compilation options" {:opts opts})))
+       (session/stats constraints))
+     (second (compile-with-stats constraints (normalize-fd-opts opts))))))
+
+;; ---------------------------------------------------------------------------
+;; Incremental feasibility queries
+;; ---------------------------------------------------------------------------
+
+(defn- unary-assumption [{:keys [op lhs rhs]}]
+  (cond
+    (integer? rhs) [lhs op rhs]
+    (integer? lhs) [rhs (case op :< :> :<= :>= :> :< :>= :<= op) lhs]))
+
+(defn- validate-assumption! [{:keys [user-keys user-bools] :as compiled} a]
+  (if (instance? FDRel a)
+    (let [[k op] (unary-assumption a)]
+      (when-not (and (contains? user-keys k) (not (contains? user-bools k))
+                     (#{:= :!= :< :<= :> :>=} op))
+        (throw (ex-info "Expected an assumption comparing a declared FD variable with an integer"
+                        {:option :assumptions :assumption a :key k}))))
+    (session/validate-bool! compiled a)))
+
+(defn- signed-id [sym->int lit]
+  (cond
+    (boolean? lit) lit
+    (sat/not? lit) (clojure.core/- (sym->int (:literal lit)))
+    :else (sym->int lit)))
+
+(defn- match-value [sym->int plan k]
+  (let [lits (cond
+               (clojure.core/= :const (:primary plan)) []
+               (contains? (:encodings plan) :direct) [(direct-eq-lit plan k)]
+               (contains? (:encodings plan) :order) [(order-ge-lit plan k) (order-le-lit plan k)]
+               :else (binary-bit-lits plan k))]
+    (into [] (comp (remove true?) (map #(signed-id sym->int %))) lits)))
+
+(defn- equality-assumption [search sym->int plan op k]
+  (if-not (dom-contains? (:dom plan) k)
+    [(clojure.core/= op :!=)]
+    (let [ids (match-value sym->int plan k)]
+      (if (clojure.core/= op :=)
+        ids
+        [(clojure.core/- (pb/conjunction! search ids))]))))
+
+(defn- bound-assumption [search sym->int plan op k]
+  ;; Normalize to x < threshold or its complement without overflowing at MIN/MAX.
+  (let [threshold (if (#{:<= :>} op) (inc' k) k)
+        lt? (boolean (#{:< :<=} op))
+        dom (:dom plan)]
+    (cond
+      (clojure.core/<= threshold (dom-min dom)) [(not lt?)]
+      (clojure.core/> threshold (dom-max dom)) [lt?]
+      (contains? (:encodings plan) :order)
+      [(signed-id sym->int ((if lt? order-lt-lit order-ge-lit) plan threshold))]
+
+      (contains? (:encodings plan) :direct)
+      ;; Exclude the disallowed values of an exactly-one domain.
+      (into [] (for [v (:vals plan)
+                     :when (not= lt? (clojure.core/< v threshold))]
+                 (signed-id sym->int (lit-not (direct-eq-lit plan v)))))
+
+      :else
+      (let [bits (mapv sym->int (binary-var-bits plan))
+            id (pb/unsigned-lt! search bits (-' threshold (:lo plan)))]
+        [(if lt? id (clojure.core/- id))]))))
+
+(defn- assumption-lits [{:keys [plans sym->int]} search form]
+  (if (instance? FDRel form)
+    (let [[k op val] (unary-assumption form)
+          plan (get plans k)]
+      (cond
+        (clojure.core/= (:primary plan) :const)
+        [(rel-eval-const (-' (dom-min (:dom plan)) val) op)]
+        (#{:= :!=} op) (equality-assumption search sym->int plan op val)
+        :else (bound-assumption search sym->int plan op val)))
+    [(signed-id sym->int form)]))
+
+(defn- embedded-declarations [item]
+  ;; A top-level conjunction can declare variables used by other constraints.
+  ;; Dropping it as one core candidate must leave those declarations in place.
+  (when (or (sat/and? item) (sat/not? item))
+    (when-let [decls (seq (filter #(satisfies? sat/IDeclaration %)
+                                  (flatten-top-level [item])))]
+      (apply sat/AND decls))))
+
+(def ^:private fd-adapter
+  {:items (fn [model _] (if (sequential? model) model [model]))
+   :embedded-declarations embedded-declarations
+   :compile #'compile-fd-problem
+   :stats compiled-stats
+   :variables :user-fd-vars
+   :validate validate-assumption!
+   :translate assumption-lits
+   :decode decode-solution-map
+   :match (fn [{:keys [plans sym->int]} k v]
+            (match-value sym->int (get plans k) v))})
+
+(defn open-session
+  "Compile a fixed FD model for rolling-stones.core/query-session.
+   Use with-open. Set :strategy, :solver-fn and :graph-encoding here.
+   Each query may assume Boolean literals or comparisons between a declared
+   FD variable and an integer constant in either order."
+  ([constraints] (open-session constraints nil))
+  ([constraints opts] (pb/open-model fd-adapter constraints (normalize-fd-opts opts))))
+
+(defn backbone
+  "Return a map of all integer and Boolean values fixed across solutions, or
+   nil if infeasible or interrupted. Use :vars to select keys, :sample n for
+   additional random solutions before exact checks, and :return :solution-report
+   for a full :solution and the forced values in :fixed. Branching defaults to
+   :random unless you supply :strategy or :solver-fn. Accepts the usual timeouts."
+  ([constraints] (backbone constraints nil))
+  ([constraints opts] (pb/backbone-model fd-adapter constraints (normalize-fd-opts opts))))
 
 (defn solve
   "Solve a collection of finite-domain, arithmetic, global, PB, and Boolean constraints.
+   :return :solution-report gives :status, :solution, :objective and :stats.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Optional opts map supports:
      :timeout              timeout in ms (or conflicts when sat/*timeout-on-conflicts* is true)
      :timeout-on-conflicts conflict-count timeout (mutually exclusive with :timeout)
@@ -7817,19 +7962,7 @@
    or nil if unsatisfiable (or timed out)."
   ([constraints] (solve constraints nil))
   ([constraints opts]
-   (b/cond
-     :let [opts (normalize-fd-opts opts)
-           compiled (compile-fd-problem constraints opts)]
-     (:unsat? compiled) nil
-     :when-let [res (pb/solve-ir (:ir compiled)
-                                 (cond-> (assoc opts :objective (:int-obj compiled))
-                                   (:sat-opt compiled)
-                                   (assoc :sat-opt (:sat-opt compiled))
-                                   (:lazy-cuts-fn compiled)
-                                   (assoc :lazy-cuts-fn (:lazy-cuts-fn compiled))))]
-     (attach-solution-meta compiled
-                           (decode-solution-map compiled (:model res))
-                           (:stats res)))))
+   (pb/solve-model fd-adapter constraints (normalize-fd-opts opts))))
 
 (defn solutions
   "Return a lazy sequence of all distinct solutions (as maps with stats metadata)
@@ -7841,6 +7974,7 @@
    produce duplicate user-level solutions."
   ([constraints] (solutions constraints nil))
   ([constraints opts]
+   (session/validate-enumeration! constraints opts)
    (b/cond
      :let [opts (normalize-fd-opts opts)
            {:keys [ir plans user-fd-vars user-bools sym->int lazy-cuts-fn int-obj sat-opt] :as compiled}

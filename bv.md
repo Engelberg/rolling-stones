@@ -71,6 +71,19 @@ Bit indexing is **0-based from the least significant bit (LSB)** (`0` = LSB).
 
 `(bv/bit expr idx)` returns a reifiable Boolean formula, so you can combine individual bits freely with `AND`, `OR`, `IMP`, `IF-ELSE`, `at-most`, etc. Likewise, all bitvector comparisons (`bv/=`, `bv/!=`, `bv/<`, `bv/<=`, `bv/>`, `bv/>=`) are reifiable and can be nested inside any `rolling-stones.core` Boolean formula.
 
+### Incremental solving and forced values
+
+Use `bv/open-session` to reuse one solver for repeated [feasibility queries](AdvancedTopicsTuningDebugging.md#incremental-solving). You can assume a Boolean literal, a bit of a declared variable or its negation, or a comparison of a variable and a constant in either order. The comparison uses the variable's width, so a four-bit constant of 17 has the same effect as 1.
+
+```clojure
+(with-open [s (bv/open-session [(bv/in :x 4) (bv/bit :x 3)])]
+  [(:varying (sat/backbone-session s [] {:return :solution-report}))
+   (sat/backbone-session s [(bv/< :x 9)])])
+;; => [#{:x} {:x 8}]
+```
+
+The high bit is always set, so `:x` can range from 8 through 15. The backbone classifies the whole variable as varying. Adding the temporary upper bound leaves only 8. Use `bv/backbone` directly on a model to get the same kind of map of forced values.
+
 ### Optimization & Enumerating Solutions
 
 Both `bv/solve` and `bv/solutions` accept the same options map as `fd/solve` (`:minimize`, `:maximize`, `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:allow-suboptimal?`, `:strategy`, `:solver-fn`). When `:minimize` or `:maximize` is passed to `bv/solutions`, it lazily enumerates all distinct optimal solutions:
@@ -136,6 +149,9 @@ Both `bv/solve` and `bv/solutions` accept the same options map as `fd/solve` (`:
   + `=`, `!=`, `<`, `<=`, `>`, `>=`
 * Solving & Diagnostics
   + `solve` — returns a `{var value ...}` solution map (or `nil`), with stats/objective in `meta`
+  + `open-session` — compile a model once for [repeated feasibility queries](AdvancedTopicsTuningDebugging.md#incremental-solving)
+  + [`backbone` and `sat/backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) find forced values
+  + [`:return :solution-report`](README.md#solution-reports) provides explicit status. Standalone feasibility solves also support [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) and `:return :unsat-core-all-constraints` to explain contradictions.
   + `solutions` — lazy sequence of distinct solutions (or all tied optimal solutions with `:minimize`/`:maximize`)
   + `stats` — compile-only report of bitvector and SAT variable/clause counts
 

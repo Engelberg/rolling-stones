@@ -76,6 +76,14 @@ Objectives in `pb/solve-pb` and `pb/solve-symbolic-pb` accept a weighted map `{l
 [[:rush (! :a) :b :c] {:objective 110, :optimal? true, :solver :pb}]
 ```
 
+### Incremental PB solving
+
+Use `pb/open-session` for integer clauses and `pb/open-symbolic-session` for symbolic clauses. For symbolic formulas, pass `{:formula-mode? true}` when opening the session. Call [`rolling-stones.core/query-session`](AdvancedTopicsTuningDebugging.md#incremental-solving) with the session, a collection of temporary assumptions (`[]` for the base model) and an optional options map.
+
+Use [`pb/backbone-pb` or `pb/backbone-symbolic-pb`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) to find the literals shared by every solution. For an open session, use `rolling-stones.core/backbone-session` with a collection of temporary assumptions. Both direct model solves and session queries support [solution reports](README.md#solution-reports).
+
+To explain a contradiction, pass the model to a standalone feasibility solve. Request [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) with `#rs/model`, `#rs/track` or `rolling-stones.core/label`, or use `:return :unsat-core-all-constraints` to consider every top-level constraint.
+
 ### Custom Sat4j Solvers (`:solver-fn`)
 
 By default, `rolling-stones.pb` auto-dispatches to Sat4j's MiniSat solver (`org.sat4j.minisat.SolverFactory/newDefault`) when no PB constraints or PB objective are present, and to `org.sat4j.pb.SolverFactory/newDefault` otherwise.

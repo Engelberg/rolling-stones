@@ -42,7 +42,7 @@ We can solve this as follows:
 ```
 
 This answer tells us that if variable 1 (p) is set to true and variables 2 and 3 (q and r) are set to false, the overall formula will be true.
-A variety of statistics about the solving process are attached as metadata to the solution:
+A variety of statistics about Sat4j's solving process are attached as metadata to the solution:
 
 ```clojure
 => (meta (sat/solve [[1] [1 2] [-1 2 -3]]))
@@ -151,7 +151,7 @@ Behind the scenes, Rolling Stones is simply translating each distinct Clojure va
 
 If you don't have your logical formula in conjunctive normal form, you can build it using the functions AND, OR, NOT (which is just an alias for !), XOR, IFF (if and only if, aka biconditional), IMP (for implies, aka conditional, e.g., P => Q), NOR, and NAND -- Rolling Stones will convert the formula to CNF for you.  These are Clojure functions, so we express our formulas with prefix notation.  AND, OR, NOR, and NAND take any number of inputs, NOT of course takes only one input, and the rest take exactly two inputs.
 
-**v2.0:** IF-ELSE, COND are formula builders for if-then with alternatives.
+**v2.0:** IF-ELSE and COND are formula builders for if-then with alternatives.
 
 - `(IMP p q)` - if p, then q
 - `(IF-ELSE p q r)` - if p, then q; if not p, then r.
@@ -306,14 +306,14 @@ false
 
 All solvers accept timeout controls in their options map:
 
-- `:timeout` — Wall-clock time limit in milliseconds. If a solve times out, it returns `nil` (or stops the lazy sequence in `solutions`). You can also pass an integer directly in place of the options map as a shorthand, e.g. `(fd/solve constraints 5000)`.
+- `:timeout` — Wall-clock time limit in milliseconds. If a solve times out, it returns `nil` (or stops the lazy sequence in `solutions`). You can also pass an integer directly in place of the options map as a shorthand, e.g. `(sat/solve constraints 5000)`.
 - `:timeout-on-conflicts` — Limit on the number of Sat4j search conflicts (mutually exclusive with `:timeout`). Conflict-based limits are reproducible across machines and avoid Sat4j's millisecond timer-thread GC caveat (where a solver with a millisecond timeout remains ineligible for garbage collection until the timeout duration elapses).
 - `:timeout-atom` — An atom that is reset to `true` if a timeout occurs, letting you distinguish a timeout from an unsatisfiable model (since both return `nil`).
 - `:allow-suboptimal?` — Relevant when optimizing with `:minimize` or `:maximize` under a timeout. By default (`false`), timing out before optimality is *proven* returns `nil`, even if valid solutions were already found. Setting `:allow-suboptimal? true` returns the **best solution found before the timeout** instead, with `:optimal? false` and `:objective <best-value-found>` in its metadata (and `:timeout-atom` still set to `true`). If optimality is proven before the timeout, `:optimal?` is `true`; if no feasible solution was found in time, it still returns `nil`.
 
 ```clojure
 (let [timed-out? (atom false)
-      sol (fd/solve constraints
+      sol (sat/solve constraints
                     {:minimize cost-expr
                      :timeout 5000
                      :timeout-atom timed-out?
@@ -328,30 +328,39 @@ Note that `solutions` returns a lazy sequence, so if you pass `:timeout` to `sol
 
 #### **v2.0:** Strategy selection
 
-When Sat4j branches on a Boolean variable during search, it has to decide whether to try setting that variable to `true` or `false` first. This choice is called the *phase selection strategy*. By default, Sat4j uses its built-in phase-saving heuristic (remembering the last polarity assigned to each variable before backtracking), which is a strong general-purpose default.
+When Sat4j branches on a Boolean variable during search, it has to decide whether to try setting that variable to `true` or `false` first. This choice is called the *phase selection strategy*. By default, Sat4j uses its built-in phase-saving heuristic (remembering the last polarity assigned to each variable before backtracking).
 
 You can override this behavior in the options map of any solver by passing `:strategy`. The most interesting alternative strategy to be aware of is `:random` which branches randomly:
 
 ```clojure
-(fd/solve constraints {:strategy :random})
+(sat/solve constraints {:strategy :random})
 ```
 
-The :random strategy implementation uses a fixed seed for the random number generator, so while repeated calls to the solver within a session will yield different results, when you start over in a new session, the same sequence of solver calls on the same model will repeat the same "random" choices. This ensures replicability.
+By default, Sat4j uses a fixed seed for the random number generator shared by `:random` searches. Restarting the JVM and repeating the same solver calls under the same conditions can reproduce the sequence of random choices.
 
-There are other strategy options, described in [Advanced Tuning Guide](AdvancedTuning.md).
+See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selection-strategy-strategy) for other options.
 
 ## SAT Solver API Summary
+
+* [Incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving)
+  + `open-session`, `open-symbolic-cnf-session`, `open-symbolic-formula-session`, `session?`, `stats`
+  + `query-session` accepts any session, a collection of temporary assumptions and an optional map of [report and timeout options](#solution-reports)
+  + [`backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) finds forced values under temporary assumptions on any session
+  + [`:return :unsat-core`, `label`, `#rs/track`, `#rs/model` and `print-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) explain contradictions
 
 * Integer Variables, Conjunctive Normal Form
   + [`solve`](#conjunctive-normal-form)
   + [`solutions`](#conjunctive-normal-form)
+  + [`backbone`](AdvancedTopicsTuningDebugging.md#forced-values-backbone)
 * Symbolic Variables, Conjunctive Normal Form
   + [`solve-symbolic-cnf`](#symbolic-conjunctive-normal-form)
   + [`solutions-symbolic-cnf`](#symbolic-conjunctive-normal-form)
+  + [`backbone-symbolic-cnf`](AdvancedTopicsTuningDebugging.md#forced-values-backbone)
   + [`!`](#symbolic-conjunctive-normal-form) to represent the Not of a variable
 * Symbolic Variables, any logic formula
   + [`solve-symbolic-formula`](#symbolic-formulas)
   + [`solutions-symbolic-formula`](#symbolic-formulas)
+  + [`backbone-symbolic-formula`](AdvancedTopicsTuningDebugging.md#forced-values-backbone)
   + [`NOT`](#symbolic-formulas) (same as `!`), [`AND`](#symbolic-formulas), [`OR`](#symbolic-formulas), [`XOR`](#symbolic-formulas), [`IFF`](#symbolic-formulas), [`IMP`](#symbolic-formulas), [`IF-ELSE`](#symbolic-formulas), [`COND`](#symbolic-formulas), [`NAND`](#symbolic-formulas), [`NOR`](#symbolic-formulas) to build formula
 * Constraints
   + [`exactly`](#conjunctive-normal-form), [`at-least`](#conjunctive-normal-form), [`at-most`](#conjunctive-normal-form)
@@ -570,6 +579,8 @@ This can be considerably more efficient than filtering the solutions yourself, b
 - Omitting `:distinct-by` or passing `nil` gives the usual behavior of enumerating all distinct solutions.
 
 When combined with `:minimize` or `:maximize`, the solver first finds the global optimum and then enumerates distinct solutions having that optimum, even if the objective depends on variables omitted from `:distinct-by`.
+
+
 
 ### Minimize/Maximize
 
@@ -1441,7 +1452,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 ## FD Solver API Summary
 
 * Declaring variables
-  + [`in`](#setting-up-the-bounds-for-your-variables), [`in-all`](#setting-up-the-bounds-for-your-variables) to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional [`{:encoding :direct|:order|:binary}`](AdvancedTuning.md#1-per-variable-encoding-hints-encoding) hint)
+  + [`in`](#setting-up-the-bounds-for-your-variables), [`in-all`](#setting-up-the-bounds-for-your-variables) to declare finite-domain integer variables (contiguous ranges `[lo hi]` or discrete collections, with optional [`{:encoding :direct|:order|:binary}`](AdvancedTopicsTuningDebugging.md#1-per-variable-encoding-hints-encoding) hint)
   + [`bool`](#booleans-as-integer-variables), [`bool-all`](#booleans-as-integer-variables) to declare Boolean variables usable directly in arithmetic and logic
   + [`bool->int`](#booleans-as-integer-variables) to coerce a Boolean variable or formula into a 0/1 integer expression
 * Arithmetic & Aggregation Expressions
@@ -1459,7 +1470,10 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
   + [Sequences & regular expressions](#sequences--regular-expressions): [`regular`](#regular-with-string-automaton--automaton-combinators), [`string->automaton`](#regular-with-string-automaton--automaton-combinators), [`automaton-cat`](#regular-with-string-automaton--automaton-combinators), [`automaton-union`](#regular-with-string-automaton--automaton-combinators), [`automaton-intersect`](#regular-with-string-automaton--automaton-combinators)
   + [Graphs, paths & circuits](#graphs-paths--circuits): [`connected`](#connected), [`acyclic`](#acyclic), [`tree`](#tree), [`path`](#path), [`hcp`](#hcp), [`circuit`](#circuit--subcircuit), [`subcircuit`](#circuit--subcircuit)
 * Solving & Diagnostics
-  + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTuning.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTuning.md#3-graph-connectivity--cycle-encoding-graph-encoding)
+  + [`open-session` and `sat/query-session`](AdvancedTopicsTuningDebugging.md#incremental-solving) support repeated feasibility queries against a fixed model
+  + [`backbone` and `sat/backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) find forced assignments
+  + [`:return :solution-report`](#solution-reports) provides explicit status and [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) also explains contradictions
+  + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTopicsTuningDebugging.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTopicsTuningDebugging.md#3-graph-connectivity--cycle-encoding-graph-encoding)
   + [`solutions`](#setting-up-the-bounds-for-your-variables) returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when [`:minimize`](#minimizemaximize) or [`:maximize`](#minimizemaximize) is given)
   + [`stats`](#stats) compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
   + Call `clojure.core/meta` on any solution to inspect solver statistics (plus `:objective` and `:optimal?` when optimizing)
@@ -1475,7 +1489,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 
 * [Fixed-Width Bitvectors (`rolling-stones.bv`)](bv.md) — unsigned modular arithmetic and bitwise constraints (`bv/and`, `bv/xor`, `bv/shl`, `bv/rol`, `bv/slice`, `bv/concat`, etc.)
 * [Pseudo-Boolean Engine (`rolling-stones.pb`)](pb.md) — lower-level `pb/<=`, `pb/>=`, `pb/=` (accepting weighted maps `{lit coeff}` or `[coeff lit]` pairs), `:minimize`/`:maximize` optimization, IR compilation, and custom Sat4j solver integration
-* [Advanced Tuning Guide](AdvancedTuning.md) — per-variable `:encoding` hints, `:opt-strategy`, `:graph-encoding`, custom Sat4j `:solver-fn` engines, and modeling tips
+* [Advanced Topics, Tuning, and Debugging](AdvancedTopicsTuningDebugging.md) — solver settings, modeling tips, incremental solving, forced values, and unsatisfiable cores
 
 ## AI Disclosure
 

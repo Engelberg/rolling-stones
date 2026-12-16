@@ -1,7 +1,8 @@
 (ns rolling-stones.pb
   (:refer-clojure :exclude [<= >= =])
   (:require [better-cond.core :as b]
-            [rolling-stones.sat :as sat])
+            [rolling-stones.sat :as sat]
+            [rolling-stones.session :as session])
   (:import [java.math BigInteger]
            [org.sat4j.core Vec VecInt]
            [org.sat4j.minisat.core ICDCL IPhaseSelectionStrategy]
@@ -281,6 +282,9 @@
             :else (throw (ex-info (str "Invalid solver options: " (pr-str opts)
                                        "; expected nil, a positive integer timeout, or an options map")
                                   {:opts opts})))]
+    (when (contains? m :assumptions)
+      (throw (ex-info "Pass assumptions as the second argument to rolling-stones.core/query-session or backbone-session"
+                      {:option :assumptions})))
     (resolve-timeout-spec m)
     (when (and (some? (:minimize m)) (some? (:maximize m)))
       (throw (ex-info "Cannot specify both :minimize and :maximize"
@@ -335,7 +339,9 @@
               true)))
 
       :conflicts
-      (let [used (clojure.core/+ (long (:used-conflicts budget)) (solver-conflicts solver))
+      (let [used (clojure.core/+ (long (:used-conflicts budget))
+                                 (clojure.core/- (solver-conflicts solver)
+                                                 (long (:start-conflicts budget 0))))
             rem (clojure.core/- (long (:limit budget)) used)]
         (if (clojure.core/<= rem 0)
           (do (set-timeout-atom! timeout-atom) false)
@@ -1293,7 +1299,9 @@
           (doseq [pb pbs]
             (add-norm-pb-to-solver! pb-solver pb))))
       solver
-      (catch ContradictionException _ nil))))
+      (catch ContradictionException _
+        (.reset solver)
+        nil))))
 
 (defn- normalize-objective
   "Normalize an optimization objective spec into:
@@ -1454,6 +1462,7 @@
   [^ISolver solver assumps lazy-cuts-fn budget timeout-atom cut-rounds-vol]
   (let [^IVecInt a-vec (when (seq assumps) (vec-int assumps))]
     (loop []
+      (init-solver-timeout! solver budget)
       (if-not (apply-remaining-timeout! solver budget timeout-atom)
         :timeout
         (let [res (try
@@ -1462,7 +1471,10 @@
                       [:unsat])
                     (catch TimeoutException _
                       (set-timeout-atom! timeout-atom)
-                      [:timeout]))]
+                      [:timeout])
+                    ;; Sat4j 2.3.6 can leave an unexpired conflict timer installed
+                    ;; even on success. Retire it before any retry or mode change.
+                    (finally (.expireTimeout solver)))]
           (case (first res)
             :timeout :timeout
             :unsat nil
@@ -1513,11 +1525,84 @@
               (recur (inc i) next-b))
             borrow))))))
 
+;; ---------------------------------------------------------------------------
+;; Reusable feasibility searches. Only permanent definitions and valid graph
+;; cuts go into the solver. All other restrictions are assumption literals.
+;; ---------------------------------------------------------------------------
+
+(defn ^:no-doc open-search [ir opts]
+  (when-not (:unsat? ir)
+    (when-let [solver (build-solver (assoc ir
+                                         :solver-fn (:solver-fn opts)
+                                         :strategy (:strategy opts)
+                                         :needs-pb? (boolean (seq (:pbs ir)))))]
+      {:solver solver :definitions (volatile! {})})))
+
+(defn ^:no-doc close-search! [{:keys [^ISolver solver]}]
+  (when solver
+    (try (.expireTimeout solver)
+         (finally (.reset solver)))))
+
+(defn- cached-literal! [{:keys [solver definitions]} k define]
+  (if-some [lit (get @definitions k)]
+    lit
+    (let [lit (define solver)]
+      (vswap! definitions assoc k lit)
+      lit)))
+
+(defn ^:no-doc unsigned-lt!
+  "A reusable literal for unsigned LSB-first bits < bound."
+  [search bits bound]
+  (cached-literal! search [:lt bits bound] #(emit-int-ult-const! % bits bound)))
+
+(defn ^:no-doc conjunction!
+  "Define a single literal for a conjunction when its negation is needed."
+  [search lits]
+  (if (clojure.core/= 1 (count lits))
+    (first lits)
+    (cached-literal! search [:and lits]
+      (fn [^ISolver solver]
+        (let [v (.nextFreeVarId solver true)]
+          (doseq [l lits] (.addClause solver (vec-int [(- v) l])))
+          (.addClause solver (vec-int (into [v] (map -) lits)))
+          v)))))
+
+(defn ^:no-doc query-budget [opts]
+  (volatile! (make-budget (resolve-timeout-spec opts))))
+
+(defn ^:no-doc query-expired? [budget timeout-atom]
+  (when (budget-exhausted? @budget)
+    (set-timeout-atom! timeout-atom)
+    true))
+
+(defn- counter-deltas [before after]
+  (reduce-kv (fn [m k v]
+               (if (and (number? v) (number? (get before k)))
+                 (assoc m k (- v (get before k)))
+                 m))
+             {} after))
+
+(defn ^:no-doc search!
+  "Run one assumption probe. A query can share its budget across probes on
+   different solvers. Each probe includes all retries after lazy graph cuts."
+  [{:keys [^ISolver solver]} lits lazy-cuts-fn budget timeout-atom]
+  (let [before (stats-map solver)
+        local (when-let [b @budget]
+                (assoc b :start-conflicts (get before :conflicts 0)))
+        rounds (volatile! 0)
+        model (find-valid-model-with-assumps! solver lits lazy-cuts-fn local timeout-atom rounds)
+        delta (counter-deltas before (stats-map solver))
+        stats (cond-> delta (pos? @rounds) (assoc :lazy-cut-rounds @rounds))]
+    (vswap! budget advance-conflict-budget (get delta :conflicts 0))
+    (cond
+      (clojure.core/= :timeout model) {:status :timeout :stats stats}
+      (some? model) {:status :sat :model model :stats stats}
+      :else {:status :unsat :stats stats})))
+
 (defn- run-sat-var-optimization
   "Pure-SAT binary-search optimization over a single :order or :binary FD variable
    (0 PB constraints, runs directly in MiniSat)."
   [^ISolver solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
-  (init-solver-timeout! solver budget)
   (let [cut-rounds (volatile! 0)
         {:keys [kind sense]} sat-opt
         min? (clojure.core/= sense :min)
@@ -1775,7 +1860,6 @@
 (defn- run-pb-binary-optimization
   "Assumption-guarded binary-search optimization over a normalized PB minimization objective."
   [^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
-  (init-solver-timeout! solver budget)
   (let [cut-rounds (volatile! 0)
         terms (:terms norm-obj)
         sum-c (reduce +' 0 (map first terms))
@@ -2232,6 +2316,7 @@
 
 (defn- integer-items->ir [items opts]
   (let [obj (parse-objective-opt opts)
+        labels (volatile! #{})
         bvars (validate-block-vars! (:block-vars opts))
         [init-mentioned init-max]
         (reduce (fn [[seen mv] [_ l]]
@@ -2254,7 +2339,7 @@
            mentioned init-mentioned
            max-var init-max]
       (if (seq xs)
-        (let [x (first xs)]
+        (let [x (sat/unlabel labels (first xs))]
           (cond
             (pb-constraint? x)
             (let [[seen' mv']
@@ -2380,21 +2465,180 @@
            :cards (persistent! cards)
            :pbs (persistent! pbs)})))))
 
+;; Shared entry points for the public solvers. An adapter supplies the input
+;; compiler, decoder and operations specific to its variable representation.
+(defn- change-literal! [search equal-lits]
+  ;; Only the implication is needed. The guard is assumed on this probe alone.
+  (if (clojure.core/= 1 (count equal-lits))
+    (- (first equal-lits))
+    (cached-literal! search [:change equal-lits]
+      (fn [^ISolver solver]
+        (let [gate (.nextFreeVarId solver true)]
+          (.addClause solver (vec-int (into [(- gate)] (map -) equal-lits)))
+          gate)))))
+
+(defn- with-random-phase [{:keys [solver]} f]
+  (when-not (instance? ICDCL solver)
+    (throw (ex-info "Random sampling requires a solver with phase selection"
+                    {:option :sample :solver-class (class solver)})))
+  (let [order (.getOrder ^ICDCL solver)
+        previous (.getPhaseSelectionStrategy order)]
+    (if (instance? RandomLiteralSelectionStrategy previous)
+      (f)
+      (try
+        (.setPhaseSelectionStrategy order (RandomLiteralSelectionStrategy.))
+        (f)
+        (finally (.setPhaseSelectionStrategy order previous))))))
+
+(defn- run-query [s assumptions opts operations]
+  (let [budget (query-budget opts)
+        ta (:timeout-atom opts)
+        run! (fn [compiled search lits equal-lits]
+               (if (and (some? equal-lits) (empty? equal-lits))
+                 {:status :unsat}
+                 (let [assumed (cond-> lits equal-lits (conj (change-literal! search equal-lits)))]
+                   (search! search assumed (:lazy-cuts-fn compiled) budget ta))))]
+    (session/query s assumptions opts
+                   (assoc operations :run! run! :expired? #(query-expired? budget ta)
+                          :with-random with-random-phase))))
+
+(defn ^:no-doc query-session [s assumptions opts]
+  (run-query s assumptions opts {}))
+
+(defn ^:no-doc backbone-session [s assumptions opts]
+  (session/check-backbone! opts)
+  (run-query s assumptions opts {:backbone? true}))
+
+(defn- model-stats [adapter compiled opts start]
+  (let [elapsed (/ (double (- (System/nanoTime) start)) 1e6)]
+    (if-let [statistics (:stats adapter)]
+      (statistics compiled opts elapsed)
+      (assoc (ir-stats (:ir compiled) (assoc opts :objective (:int-obj compiled)))
+             :compile-ms elapsed
+             :bool-vars (count (or (:user-bools compiled) (get-in compiled [:ir :model-vars])))))))
+
+(defn- open-items [adapter items opts]
+  (let [start (System/nanoTime)
+        compiled ((:compile adapter) items opts)
+        stats (model-stats adapter compiled opts start)
+        all (into (:user-bools compiled) ((:variables adapter) compiled))
+        ;; The rebuild closure must not retain the caller's whole options map.
+        search-opts (select-keys opts [:strategy :solver-fn])
+        build (fn [c] (when-not (:unsat? c) (open-search (:ir c) search-opts)))]
+    (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!)))
+
+(defn ^:no-doc open-model [adapter model opts]
+  (session/validate-open! model opts)
+  (open-items adapter ((:items adapter) model opts) (assoc opts ::session/open true)))
+
+(defn ^:no-doc backbone-model [adapter model opts]
+  (session/check-backbone! opts)
+  (with-open [^java.io.Closeable s (open-model adapter model (select-keys opts session/open-options))]
+    (run-query s [] (select-keys opts session/backbone-options) {:backbone? true})))
+
+(defn- solve-once [adapter model opts report?]
+  (let [start (when report? (System/nanoTime))
+        compiled ((:compile adapter) ((:items adapter) model opts) opts)
+        stats (when report? (model-stats adapter compiled opts start))
+        ;; A caller's timeout atom may already be true from an earlier call.
+        timed-out (when report? (atom false))
+        result (when-not (:unsat? compiled)
+                 (solve-ir (:ir compiled)
+                           (cond-> (assoc opts :objective (:int-obj compiled))
+                             (:sat-opt compiled) (assoc :sat-opt (:sat-opt compiled))
+                             (:lazy-cuts-fn compiled) (assoc :lazy-cuts-fn (:lazy-cuts-fn compiled))
+                             report? (assoc :timeout-atom timed-out))))
+        solution (when result
+                   (with-meta ((:decode adapter) compiled (:model result))
+                     (cond-> (:stats result)
+                       (seq (:graphs compiled)) (assoc :graphs (:graphs compiled)))))]
+    (if report?
+      (do
+        (when @timed-out (set-timeout-atom! (:timeout-atom opts)))
+        {:status (cond (nil? result) (if @timed-out :timeout :unsat)
+                       (:optimal? result) :optimal
+                       :else :feasible)
+         :solution solution :objective (:objective result)
+         :stats (or (:stats result) stats)})
+      solution)))
+
+(defn ^:no-doc solve-model [adapter model opts]
+  (when (session/session? model)
+    (throw (ex-info "Expected a model. Use rolling-stones.core/query-session for an open session"
+                    {:reason :expected-model})))
+  (session/check-return! opts)
+  (let [report? (not= :solution (get opts :return :solution))]
+    (cond
+      (or (some? (:minimize opts)) (some? (:maximize opts)))
+      (do
+        (when (session/core-return? (:return opts))
+          (throw (ex-info "Unsatisfiable cores require a feasibility query" {})))
+        (solve-once adapter model opts report?))
+      report?
+      (let [compile-opts (cond-> (assoc (select-keys opts session/open-options) ::session/open true)
+                           (:block-vars opts) (assoc ::free-ids (:block-vars opts)))
+            core? (session/core-return? (:return opts))
+            items (cond-> ((:items adapter) model compile-opts) core? vec)]
+        ;; Only this call can shrink the model. Pass its inputs on the stack
+        ;; so reusable sessions never own the original constraints.
+        (with-open [^java.io.Closeable s (open-items adapter items compile-opts)]
+          (run-query s [] (select-keys opts session/query-options)
+                     (if core? {:core-input {:items items :opts compile-opts}} {}))))
+      :else (solve-once adapter model opts false))))
+
+(defn- integer-compile [items opts]
+  (let [opts (cond-> opts
+               (::free-ids opts) (assoc :block-vars (::free-ids opts))
+               (::session/background-bools opts) (assoc :block-vars (::session/background-bools opts)))
+        ir (integer-items->ir items opts)]
+    {:ir ir :unsat? (:unsat? ir) :int-obj (parse-objective-opt opts)
+     :sym->int identity :user-bools (when (::session/open opts) (set (:model-vars ir)))}))
+
+(defn- validate-int-assumption! [{:keys [user-bools]} a]
+  (let [id (int-var-fn (validate-int-lit! a {:option :assumptions}))]
+    (when-not (contains? user-bools id)
+      (throw (ex-info "Unknown integer variable in session assumptions" {:key id :assumption a})))))
+
+(def ^:private integer-adapter
+  {:items (fn [items _] items)
+   :compile integer-compile
+   :variables (constantly nil)
+   :literal-key int-var-fn
+   :validate validate-int-assumption!
+   :translate (fn [_ _ a] [(int a)])
+   ;; solve-ir already completes one-shot models. Session searches return
+   ;; Sat4j's raw assignment, including possible gaps and auxiliary guards.
+   :decode (fn [compiled model]
+             (if (:user-bools compiled)
+               (complete-int-model model (get-in compiled [:ir :model-vars]))
+               model))
+   :as-map (fn [solution] (into {} (map (fn [l] [(int-var-fn l) (pos? l)])) solution))})
+
+(defn open-session
+  "Compile an integer CNF/cardinality/PB model for rolling-stones.core/query-session."
+  ([items] (open-session items nil))
+  ([items opts] (open-model integer-adapter items (normalize-opts opts))))
+
+(defn backbone-pb
+  "Return the signed integer literals shared by every solution of a CNF/PB
+   model, or nil on infeasibility or timeout. See rolling-stones.core/backbone."
+  ([items] (backbone-pb items nil))
+  ([items opts] (backbone-model integer-adapter items (normalize-opts opts))))
+
 (defn solve-pb
   "Solve integer-level clauses, cardinality constraints, and PBConstraints.
    Optional opts map supports :timeout, :timeout-on-conflicts, :timeout-atom,
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy.
    `:minimize` and `:maximize` accept a weighted map `{int-lit weight}`, a sequence
    of `[weight int-lit]` pairs, or `{:terms ... :offset n}`.
+   Use :return :solution-report for status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Returns vector of integer literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-pb items nil))
   ([items opts]
-   (b/cond
-     :let [opts (normalize-opts opts)
-           ir (integer-items->ir items opts)
-           obj (parse-objective-opt opts)]
-     :when-let [res (solve-ir ir (assoc opts :objective obj))]
-     (with-meta (:model res) (:stats res)))))
+   (solve-model integer-adapter items (normalize-opts opts))))
 
 (defn solutions-pb
   "Return lazy sequence of all solutions (or all optimal solutions when :minimize
@@ -2408,6 +2652,7 @@
   ([items] (solutions-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
+         _ (session/validate-enumeration! items opts)
          requested (:distinct-by opts)
          ;; Only the low-level :block-vars option can introduce free variables.
          ir (integer-items->ir items (if (some? requested) (dissoc opts :block-vars) opts))
@@ -2518,11 +2763,12 @@
     (plain-var? x)))
 
 (defn- post-symbolic-items! [ctx items formula-mode?]
-  (let [ub-vol (:user-bools ctx)]
+  (let [ub-vol (:user-bools ctx)
+        labels (volatile! #{})]
     (loop [xs (seq items)
            idx 0]
       (when (seq xs)
-        (let [item (first xs)]
+        (let [item (sat/unlabel labels (first xs))]
           (when (nil? item)
             (throw (ex-info (str "Invalid nil item at index " idx) {:index idx :item nil})))
           (cond
@@ -2618,10 +2864,42 @@
           vars)))
 
 (defn- normalize-symbolic-items [items formula-mode?]
-  (if (or (symbolic-pb-item? items)
+  (if (or (sat/labeled? items) (symbolic-pb-item? items)
           (and formula-mode? (not (sequential? items))))
     [items]
     items))
+
+(defn- symbolic-compile [items opts]
+  (let [ctx (make-compile-ctx)
+        _ (doseq [v (::session/background-bools opts)] (record-user-bool! ctx v))
+        _ (post-symbolic-items! ctx items (:formula-mode? opts))
+        obj (compile-symbolic-objective ctx (parse-objective-opt opts))
+        compiled (finalize-ctx ctx)
+        mapped (compiled->int-ir compiled obj)]
+    (assoc mapped :user-bools (:user-bools compiled) :unsat? (:unsat? (:ir mapped)))))
+
+(def ^:private symbolic-adapter
+  {:items (fn [items opts] (normalize-symbolic-items items (:formula-mode? opts)))
+   :compile symbolic-compile
+   :variables (constantly nil)
+   :literal-key (fn [l] (if (sat/not? l) (:literal l) l))
+   :validate session/validate-bool!
+   :translate session/bool-lits
+   :decode (fn [{:keys [vars sym->int]} model] (filter-user-model model vars sym->int))
+   :as-map (fn [solution]
+             (into {} (map #(if (sat/not? %) [(:literal %) false] [% true])) solution))})
+
+(defn open-symbolic-session
+  "Compile a symbolic PB model for rolling-stones.core/query-session. Use :formula-mode? true
+   for a model made up of symbolic formulas instead of CNF clauses."
+  ([items] (open-symbolic-session items nil))
+  ([items opts] (open-model symbolic-adapter items (normalize-opts opts))))
+
+(defn backbone-symbolic-pb
+  "Return the symbolic literals shared by every solution, or nil on infeasibility
+   or timeout. Set :formula-mode? true for formulas instead of CNF clauses."
+  ([items] (backbone-symbolic-pb items nil))
+  ([items opts] (backbone-model symbolic-adapter items (normalize-opts opts))))
 
 (defn solve-symbolic-pb
   "Solve symbolic CNF clauses, cardinality constraints, PBConstraints, and
@@ -2630,21 +2908,14 @@
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :formula-mode?, :solver-fn, :strategy.
    `:minimize` and `:maximize` accept a weighted map `{lit weight}`, a sequence of
    `[weight lit]` pairs, or `{:terms ... :offset n}`.
+   Use :return :solution-report for status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Returns vector of symbolic literals with stats metadata, or nil if UNSAT/timeout."
   ([items] (solve-symbolic-pb items nil))
   ([items opts]
-   (b/cond
-     :let [opts (normalize-opts opts)
-           formula-mode? (:formula-mode? opts)
-           items (normalize-symbolic-items items formula-mode?)
-           ctx (make-compile-ctx)]
-     :do (post-symbolic-items! ctx items formula-mode?)
-     :let [obj-spec (compile-symbolic-objective ctx (parse-objective-opt opts))
-           compiled (finalize-ctx ctx)
-           {:keys [ir vars sym->int int-obj]} (compiled->int-ir compiled obj-spec)]
-     :when-let [res (solve-ir ir (assoc opts :objective int-obj))]
-     (with-meta (filter-user-model (:model res) vars sym->int)
-                (:stats res)))))
+   (solve-model symbolic-adapter items (normalize-opts opts))))
 
 (defn solutions-symbolic-pb
   "Return a lazy sequence of distinct solutions to symbolic CNF/PB/cardinality/formula
@@ -2656,6 +2927,7 @@
   ([items] (solutions-symbolic-pb items nil))
   ([items opts]
    (let [opts (normalize-opts opts)
+         _ (session/validate-enumeration! items opts)
          formula-mode? (:formula-mode? opts)
          items (normalize-symbolic-items items formula-mode?)
          ctx (make-compile-ctx)

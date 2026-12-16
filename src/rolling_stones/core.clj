@@ -1,7 +1,8 @@
 (ns rolling-stones.core
   (:require [clojure.spec.alpha :as s]
             [rolling-stones.sat :as sat]
-            [rolling-stones.pb :as pb]))
+            [rolling-stones.pb :as pb]
+            [rolling-stones.session :as session]))
 
 (defmacro ^:private defclone
   "Clone a var from another namespace, preserving its metadata."
@@ -14,6 +15,7 @@
 ;; Cloned formula, constraint, and variable-manipulation API from rolling-stones.sat
 ;; ---------------------------------------------------------------------------
 
+(defclone label sat/label)
 (defclone at-most sat/at-most)
 (defclone at-least sat/at-least)
 (defclone exactly sat/exactly)
@@ -126,26 +128,192 @@
 ;; ---------------------------------------------------------------------------
 
 (s/def ::constraint sat/constraint?)
+(s/def ::solution-report
+  (s/and map? #(every? (partial contains? %) [:status :solution :objective :stats])))
 (s/def ::pb-constraint pb/pb-constraint?)
 (s/def ::numeric-clause (s/coll-of (s/and int? #(not= % 0))
                                    :into []))
 (s/def ::symbolic-clause (s/coll-of any? :into []))
+(s/def ::integer-model
+  (s/coll-of (s/or :labeled sat/labeled? :constraint ::constraint
+                   :pb-constraint ::pb-constraint :clause ::numeric-clause)))
+(s/def ::symbolic-model
+  (s/coll-of (s/or :labeled sat/labeled? :constraint ::constraint
+                   :pb-constraint ::pb-constraint :clause ::symbolic-clause)))
+(s/def ::single-result
+  (s/nilable (s/or :report ::solution-report :literals vector?)))
 (s/def ::symbolic-formula sat/formula?)
 (s/def ::timeout-or-opts (s/nilable (s/or :timeout pos-int? :opts map?)))
 (s/def ::timeout-atom (s/nilable #(instance? clojure.lang.IAtom %)))
+
+;; ---------------------------------------------------------------------------
+;; Sessions
+;; ---------------------------------------------------------------------------
+
+(defn session?
+  "True for a solver session, including a closed session."
+  [x] (session/session? x))
+
+(s/def ::formula-or-formulas
+  (s/or :single-formula (s/or :formula ::symbolic-formula
+                              :constraint ::constraint
+                              :pb-constraint ::pb-constraint
+                              :boolean boolean?
+                              :var #(not (or (sequential? %) (session? %))))
+        :multiple-formulas (s/coll-of any? :into ())))
+
+(defn stats
+  "Return the cached compilation statistics of a session from any solver."
+  [s] (session/stats s))
+
+(defn- print-tracked [{:keys [index file line column form constraint] :as entry} repeated?]
+  (let [location (cond
+                   (and file line) (str file ":" line)
+                   line (str "Line " line)
+                   :else file)
+        value (sat/diagnostic-form constraint)]
+    (println (str (when location (str location (when column (str ":" column)) "  "))
+                  "model[" index "]"))
+    (println "  " (pr-str (get entry :form value)))
+    (when (and (contains? entry :form) (not= form value) (or repeated? (not (record? value))))
+      (println "   =>" (pr-str value)))))
+
+(defn print-core
+  "Print an :unsat-core or :unsat-core-all-constraints report to *out*.
+   Shows constraints, labels, assumptions and whether shrinking finished.
+   Reader tags supply source forms. Other constraints show evaluated values.
+   Returns nil. Model indices are zero-based and include declarations."
+  [{:keys [status core]}]
+  (if core
+    (let [{:keys [constraints labels assumptions completed-shrinking?]} core
+          occurrences (frequencies (map :form constraints))]
+      (if (or (seq constraints) (seq labels) (seq assumptions))
+        (do
+          (println "These requirements cannot all hold under the background constraints.")
+          (doseq [entry constraints]
+            (println)
+            (print-tracked entry (> (occurrences (:form entry)) 1)))
+          (doseq [id labels] (println "  Label" (pr-str id)))
+          (doseq [a assumptions] (println "  Assumption" (pr-str (sat/diagnostic-form a))))
+          (println)
+          (if completed-shrinking?
+            (println "Removing any one listed requirement resolves this conflict.")
+            (println "Shrinking timed out. Some listed requirements may be unnecessary.")))
+        (println "The background constraints alone are inconsistent.")))
+    (println (case status
+               :unsat "To request a core, pass :return :unsat-core to a standalone feasibility solve."
+               :timeout "The search timed out before it could establish a contradiction."
+               (:sat :optimal :feasible) "The model is satisfiable."
+               "Expected a solution report."))))
+
+(defn open-session
+  "Compile an integer CNF, cardinality or PB model for query-session.
+   Use with-open. Supply :strategy and :solver-fn here, timeouts on each query."
+  ([clauses] (open-session clauses nil))
+  ([clauses opts] (pb/open-session clauses opts)))
+
+(defn open-symbolic-cnf-session
+  "Compile a symbolic CNF model for query-session."
+  ([clauses] (open-symbolic-cnf-session clauses nil))
+  ([clauses opts]
+   (pb/open-symbolic-session clauses (assoc (pb/validate-solver-opts! opts) :formula-mode? false))))
+
+(defn open-symbolic-formula-session
+  "Compile symbolic formulas for query-session."
+  ([formulas] (open-symbolic-formula-session formulas nil))
+  ([formulas opts]
+   (pb/open-symbolic-session formulas (assoc (pb/validate-solver-opts! opts) :formula-mode? true))))
+
+(s/fdef query-session
+        :args (s/cat :session session? :assumptions (s/or :sequence sequential? :set set?)
+                     :opts (s/? map?))
+        :ret (s/nilable (s/or :report ::solution-report :assignment map? :literals vector?)))
+
+(defn query-session
+  "Query a session from any solver under temporary assumptions.
+   Pass a sequence or set of conditions, or [] for the base model.
+   Integer SAT accepts signed literals. Symbolic models accept Boolean keys
+   or their negations. FD and BV also accept variable/constant comparisons
+   in either order. BV supports individual bits and their negations.
+
+   Returns the original solver's solution type or nil. Use :return :solution-report
+   for status, solution and statistics. Sessions keep the compiled problem.
+   To request an unsatisfiable core, pass the original model to a standalone solve.
+   Each call has its own :timeout or :timeout-on-conflicts
+   and optional :timeout-atom. Only one query may use a session at a time."
+  ([s assumptions] (query-session s assumptions {}))
+  ([s assumptions opts]
+   (when-not (map? opts)
+     (throw (ex-info "query-session expects an options map as its third argument" {:opts opts})))
+   (pb/query-session s assumptions (pb/validate-solver-opts! opts))))
+
+(s/fdef backbone-session
+        :args (s/cat :session session? :assumptions (s/or :sequence sequential? :set set?)
+                     :opts (s/? map?))
+        :ret (s/nilable (s/or :report ::solution-report :assignment map? :literals vector?)))
+
+(defn backbone-session
+  "Find forced assignments under temporary assumptions on any session.
+   Pass [] for the base model. Returns a vector of signed literals for SAT
+   and PB or a map of fixed values for FD and BV. Returns nil if infeasible
+   or interrupted. Use :return :solution-report to retain partial results.
+   Uses random branching for this call unless the session was opened with
+   an explicit :strategy or a custom :solver-fn.
+   Supports :vars, :sample and the per-query timeout options described by backbone."
+  ([s assumptions] (backbone-session s assumptions {}))
+  ([s assumptions opts]
+   (when-not (map? opts)
+     (throw (ex-info "backbone-session expects an options map as its third argument" {:opts opts})))
+   (pb/backbone-session s assumptions (pb/validate-solver-opts! opts))))
+
+(s/fdef backbone
+        :args (s/cat :clauses ::integer-model :opts (s/? ::timeout-or-opts))
+        :ret (s/nilable (s/or :report ::solution-report :literals ::numeric-clause)))
+
+(defn backbone
+  "Return a vector of signed integer literals true in every solution.
+   Negative literals denote variables forced false. An empty vector means
+   nothing is forced. Infeasibility or a timeout returns nil.
+   :vars selects positive variable IDs. :sample n tries up to n additional
+   random solutions before exact checks (default 0). Branching defaults
+   to :random unless you supply :strategy or :solver-fn. Timeout options
+   work as for solve. With :return :solution-report, :solution holds one
+   full solution. Once found, the report also includes :fixed, :varying,
+   :unknown and :complete? for the selected variables."
+  ([clauses] (backbone clauses nil))
+  ([clauses opts] (pb/backbone-pb clauses opts)))
+
+(s/fdef backbone-symbolic-cnf
+        :args (s/cat :clauses ::symbolic-model :opts (s/? ::timeout-or-opts))
+        :ret ::single-result)
+
+(defn backbone-symbolic-cnf
+  "Like backbone for symbolic CNF. Returns forced literals, with (! key)
+   for keys forced false. Select symbolic keys with :vars."
+  ([clauses] (backbone-symbolic-cnf clauses nil))
+  ([clauses opts]
+   (pb/backbone-symbolic-pb clauses (assoc (pb/validate-solver-opts! opts) :formula-mode? false))))
+
+(s/fdef backbone-symbolic-formula
+        :args (s/cat :formula-or-formulas ::formula-or-formulas :opts (s/? ::timeout-or-opts))
+        :ret ::single-result)
+
+(defn backbone-symbolic-formula
+  "Like backbone for symbolic formulas. Returns forced literals, with (! key)
+   for keys forced false. Select symbolic keys with :vars."
+  ([formulas] (backbone-symbolic-formula formulas nil))
+  ([formulas opts]
+   (pb/backbone-symbolic-pb formulas (assoc (pb/validate-solver-opts! opts) :formula-mode? true))))
 
 ;; ---------------------------------------------------------------------------
 ;; Integer CNF / PB solvers
 ;; ---------------------------------------------------------------------------
 
 (s/fdef solve
-        :args (s/cat :clauses (s/coll-of (s/or :constraint ::constraint
-                                               :pb-constraint ::pb-constraint
-                                               :clause ::numeric-clause)
-                                         :into ())
+        :args (s/cat :clauses ::integer-model
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
-        :ret (s/nilable ::numeric-clause))
+        :ret ::single-result)
 
 (defn solve
   "Takes a formula in integer CNF form (vector of clauses, cardinality constraints,
@@ -153,16 +321,17 @@
    :timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
    :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {int-lit weight} or a collection of int literals.
+   :return :solution-report includes status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Returns solution vector or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-pb clauses))
   ([clauses timeout-or-opts] (pb/solve-pb clauses (->opts timeout-or-opts true)))
   ([clauses timeout timeout-atom] (pb/solve-pb clauses (->opts timeout timeout-atom true))))
 
 (s/fdef solutions
-        :args (s/cat :clauses (s/coll-of (s/or :constraint ::constraint
-                                               :pb-constraint ::pb-constraint
-                                               :clause ::numeric-clause)
-                                         :into ())
+        :args (s/cat :clauses ::integer-model
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::numeric-clause))
@@ -186,13 +355,10 @@
 ;; ---------------------------------------------------------------------------
 
 (s/fdef solve-symbolic-cnf
-        :args (s/cat :clauses (s/coll-of (s/or :clause ::symbolic-clause
-                                               :constraint ::constraint
-                                               :pb-constraint ::pb-constraint)
-                                         :into ())
+        :args (s/cat :clauses ::symbolic-model
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
-        :ret (s/nilable ::symbolic-clause))
+        :ret ::single-result)
 
 (defn solve-symbolic-cnf
   "Takes a formula in symbolic CNF form (vector of clauses, cardinality constraints,
@@ -201,6 +367,10 @@
    :minimize, :maximize, :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy),
    or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {literal weight} or a collection of literals.
+   Use :return :solution-report for status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([clauses] (pb/solve-symbolic-pb clauses {:formula-mode? false}))
   ([clauses timeout-or-opts]
@@ -209,10 +379,7 @@
    (pb/solve-symbolic-pb clauses (assoc (->opts timeout timeout-atom false) :formula-mode? false))))
 
 (s/fdef solutions-symbolic-cnf
-        :args (s/cat :clauses (s/coll-of (s/or :clause ::symbolic-clause
-                                               :constraint ::constraint
-                                               :pb-constraint ::pb-constraint)
-                                         :into ())
+        :args (s/cat :clauses ::symbolic-model
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::symbolic-clause))
@@ -238,16 +405,10 @@
 ;; ---------------------------------------------------------------------------
 
 (s/fdef solve-symbolic-formula
-        :args (s/cat :formula-or-formulas
-                     (s/alt :single-formula (s/or :formula ::symbolic-formula
-                                                  :constraint ::constraint
-                                                  :pb-constraint ::pb-constraint
-                                                  :boolean boolean?
-                                                  :var (complement sequential?))
-                            :multiple-formulas (s/coll-of any? :into ()))
+        :args (s/cat :formula-or-formulas ::formula-or-formulas
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
-        :ret (s/nilable ::symbolic-clause))
+        :ret ::single-result)
 
 (defn solve-symbolic-formula
   "Takes a symbolic formula or collection of formulas, cardinality constraints,
@@ -257,6 +418,10 @@
    options map (:timeout, :timeout-on-conflicts, :timeout-atom, :minimize, :maximize,
    :allow-suboptimal?, :opt-strategy, :solver-fn, :strategy), or timeout + timeout-atom.
    :minimize and :maximize accept a weighted map {formula-or-literal weight} or a collection of literals/formulas.
+   Use :return :solution-report for status, solution, objective and statistics.
+   For feasibility queries, :return :unsat-core considers labeled and tracked
+   constraints. :return :unsat-core-all-constraints considers every top-level
+   constraint. Declarations stay fixed during shrinking.
    Returns solution or nil if no solution exists. Stats attached as metadata."
   ([wffs] (pb/solve-symbolic-pb wffs {:formula-mode? true}))
   ([wffs timeout-or-opts]
@@ -265,13 +430,7 @@
    (pb/solve-symbolic-pb wffs (assoc (->opts timeout timeout-atom false) :formula-mode? true))))
 
 (s/fdef solutions-symbolic-formula
-        :args (s/cat :formula-or-formulas
-                     (s/alt :single-formula (s/or :formula ::symbolic-formula
-                                                  :constraint ::constraint
-                                                  :pb-constraint ::pb-constraint
-                                                  :boolean boolean?
-                                                  :var (complement sequential?))
-                            :multiple-formulas (s/coll-of any? :into ()))
+        :args (s/cat :formula-or-formulas ::formula-or-formulas
                      :timeout-or-opts (s/? ::timeout-or-opts)
                      :timeout-atom (s/? ::timeout-atom))
         :ret (s/* ::symbolic-clause))
