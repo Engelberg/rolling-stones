@@ -368,6 +368,14 @@
       fixed)
     stats))
 
+(def ^:private initial-counters {:starts 0 :decisions 0 :propagations 0 :conflicts 0})
+
+(defn report-stats [stats counters]
+  (merge (if (:unsat? stats)
+           stats
+           (select-keys stats [:solver :sat-vars :clauses :card-constraints :pb-constraints]))
+         initial-counters counters))
+
 (defn- query!
   [{:keys [stats compiled adapter default-return core-input] :as ctx}
    forms {:keys [sample vars] :or {sample 0} :as opts}
@@ -382,7 +390,7 @@
         assumptions (query-forms :assumptions forms)
         _ (doseq [a assumptions] ((:validate adapter) compiled a))
         ks (when backbone? (selected-keys ctx vars))
-        counters (volatile! {:starts 0 :decisions 0 :propagations 0 :conflicts 0})
+        counters (volatile! {})
         search! (fn [problem search lits equal-lits]
                   (let [res (run! problem search lits equal-lits)]
                     (when-let [delta (:stats res)]
@@ -402,10 +410,7 @@
                ;; Only a standalone solve is finished with its original search.
                (when standalone? (release-search! ctx))
                (explain-unsat ctx assumptions all? search! expired?))
-        report-stats (merge (if (:unsat? stats)
-                              stats
-                              (select-keys stats [:solver :sat-vars :clauses :card-constraints :pb-constraints]))
-                            @counters)
+        report-stats (report-stats stats @counters)
         solution (when witness
                    (with-meta witness (cond-> report-stats
                                         (seq (:graphs compiled)) (assoc :graphs (:graphs compiled)))))

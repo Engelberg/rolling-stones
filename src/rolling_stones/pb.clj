@@ -15,6 +15,7 @@
                                      RandomLiteralSelectionStrategy]
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
            [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]
+           [org.sat4j.tools ManyCore]
            [rolling_stones.sat PBConstraint]))
 
 ;; ---------------------------------------------------------------------------
@@ -156,11 +157,19 @@
    "updateLBD"             :update-lbd
    "importedUnits"         :imported-units})
 
+(defn- solver-stats [^ISolver solver]
+  ;; ManyCore.getStat requires a winner, which may change between probes.
+  ;; Sum the workers' counters so both snapshots measure the same solvers.
+  (if (instance? ManyCore solver)
+    (reduce (fn [stats worker] (merge-with + stats (solver-stats worker)))
+            {} (.getSolvers ^ManyCore solver))
+    (.getStat solver)))
+
 (defn- stats-map [^ISolver solver]
   (into {}
         (map (fn [[k v]]
                [(get sat4j-stat-key-map k (keyword k)) v]))
-        (.getStat solver)))
+        (solver-stats solver)))
 
 (def ^:private valid-opt-strategies #{:auto :binary :linear})
 
@@ -312,7 +321,7 @@
        :used-conflicts 0})))
 
 (defn- solver-conflicts ^long [^ISolver solver]
-  (let [c (get (.getStat solver) "conflicts")]
+  (let [c (get (solver-stats solver) "conflicts")]
     (if (number? c) (long c) 0)))
 
 (defn- set-timeout-atom! [timeout-atom]
@@ -340,8 +349,8 @@
 
       :conflicts
       (let [used (clojure.core/+ (long (:used-conflicts budget))
-                                 (clojure.core/- (solver-conflicts solver)
-                                                 (long (:start-conflicts budget 0))))
+                                 (max 0 (clojure.core/- (solver-conflicts solver)
+                                                        (long (:start-conflicts budget 0)))))
             rem (clojure.core/- (long (:limit budget)) used)]
         (if (clojure.core/<= rem 0)
           (do (set-timeout-atom! timeout-atom) false)
@@ -1578,7 +1587,7 @@
 (defn- counter-deltas [before after]
   (reduce-kv (fn [m k v]
                (if (and (number? v) (number? (get before k)))
-                 (assoc m k (- v (get before k)))
+                 (assoc m k (max 0 (- v (get before k))))
                  m))
              {} after))
 
@@ -2035,6 +2044,9 @@
                            :pb-constraints (count (:pbs ir))
                            :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
      :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+     ;; solve-ir returns nil on failure. A one-shot report still needs the
+     ;; counters of this search, including any optimization probes.
+     :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
      use-sat-opt?
      (b/cond
        :when-let [res (run-sat-var-optimization solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)]
@@ -2572,12 +2584,13 @@
         stats (when report? (model-stats adapter compiled opts start))
         ;; A caller's timeout atom may already be true from an earlier call.
         timed-out (when report? (atom false))
+        report-solver (when report? (volatile! nil))
         result (when-not (:unsat? compiled)
                  (solve-ir (:ir compiled)
                            (cond-> (assoc opts :objective (:int-obj compiled))
                              (:sat-opt compiled) (assoc :sat-opt (:sat-opt compiled))
                              (:lazy-cuts-fn compiled) (assoc :lazy-cuts-fn (:lazy-cuts-fn compiled))
-                             report? (assoc :timeout-atom timed-out))))
+                             report? (assoc :timeout-atom timed-out ::report-solver report-solver))))
         solution (when result
                    (with-meta ((:decode adapter) compiled (:model result))
                      (cond-> (:stats result)
@@ -2589,7 +2602,8 @@
                        (:optimal? result) :optimal
                        :else :feasible)
          :solution solution :objective (:objective result)
-         :stats (or (:stats result) stats)})
+         :stats (or (:stats result)
+                    (session/report-stats stats (some-> @report-solver stats-map)))})
       solution)))
 
 (defn- solve-standalone [adapter model opts]

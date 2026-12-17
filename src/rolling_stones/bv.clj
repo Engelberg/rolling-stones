@@ -252,12 +252,36 @@
 (defrecord BVBit [expr idx])
 
 (doseq [[relation op] [[BVEq 'bv/=] [BVNe 'bv/!=] [BVUlt 'bv/<]
-                       [BVUle 'bv/<=] [BVUgt 'bv/>] [BVUge 'bv/>=]]]
+                       [BVUle 'bv/<=] [BVUgt 'bv/>] [BVUge 'bv/>=]
+                       [BVSub 'bv/-] [BVMul 'bv/*]]]
   (defmethod sat/diagnostic-form relation [{:keys [lhs rhs]}]
-    (list op lhs rhs)))
+    (list op (sat/diagnostic-form lhs) (sat/diagnostic-form rhs))))
+
+(doseq [[node op] [[BVAnd 'bv/and] [BVOr 'bv/or] [BVXor 'bv/xor] [BVAdd 'bv/+]]]
+  (defmethod sat/diagnostic-form node [{:keys [exprs]}]
+    (cons op (mapv sat/diagnostic-form exprs))))
+
+(doseq [[node op] [[BVNot 'bv/not] [BVNeg 'bv/-]]]
+  (defmethod sat/diagnostic-form node [{:keys [expr]}]
+    (list op (sat/diagnostic-form expr))))
+
+(defmethod sat/diagnostic-form BVConst [{:keys [val width]}]
+  (list 'bv/const val width))
+
+(defmethod sat/diagnostic-form BVShift [{:keys [expr shift]}]
+  (list 'bv/shift (sat/diagnostic-form expr) shift))
+
+(defmethod sat/diagnostic-form BVRotate [{:keys [expr shift]}]
+  (list 'bv/rol (sat/diagnostic-form expr) shift))
+
+(defmethod sat/diagnostic-form BVConcat [{:keys [hi lo]}]
+  (list 'bv/concat (sat/diagnostic-form hi) (sat/diagnostic-form lo)))
+
+(defmethod sat/diagnostic-form BVSlice [{:keys [expr lo hi]}]
+  (list 'bv/slice (sat/diagnostic-form expr) lo hi))
 
 (defmethod sat/diagnostic-form BVBit [{:keys [expr idx]}]
-  (list 'bv/bit expr idx))
+  (list 'bv/bit (sat/diagnostic-form expr) idx))
 
 ;; Internal SAT literal marker for bitvector variables
 (defrecord BVBitLit [var bit])
@@ -957,7 +981,9 @@
     (cond
       (contains? comparison-ops (class a)) (unary-comparison compiled a (comparison-ops (class a)))
       (instance? BVBit lit)
-      (when-not (clojure.core/< (:idx lit) (get widths (:expr lit) 0))
+      (when-not (clojure.core/and (integer? (:idx lit))
+                                  (clojure.core/<= 0 (:idx lit))
+                                  (clojure.core/< (:idx lit) (get widths (:expr lit) 0)))
         (throw (ex-info "Expected an in-range bit of a declared bitvector"
                         {:option :assumptions :assumption a})))
       :else (session/validate-bool! compiled a))))

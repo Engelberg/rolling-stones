@@ -482,7 +482,61 @@
 (defrecord FDMember [expr vals])
 
 (defmethod sat/diagnostic-form FDRel [{:keys [op lhs rhs]}]
-  (list (symbol "fd" (name op)) lhs rhs))
+  (list (symbol "fd" (name op)) (sat/diagnostic-form lhs) (sat/diagnostic-form rhs)))
+
+(defn- expression-forms [exprs]
+  (mapv sat/diagnostic-form exprs))
+
+(doseq [[node op] [[FDAdd 'fd/+] [FDMul 'fd/*] [FDMin 'fd/min-of] [FDMax 'fd/max-of]]]
+  (defmethod sat/diagnostic-form node [{:keys [exprs]}]
+    (cons op (expression-forms exprs))))
+
+(doseq [[node op] [[FDNeg 'fd/-] [FDAbs 'fd/abs] [FDBoolToInt 'fd/bool->int]]]
+  (defmethod sat/diagnostic-form node [{:keys [expr]}]
+    (list op (sat/diagnostic-form expr))))
+
+(doseq [[node op] [[FDQuot 'fd/quot] [FDRem 'fd/rem] [FDMod 'fd/mod]]]
+  (defmethod sat/diagnostic-form node [{:keys [lhs rhs]}]
+    (list op (sat/diagnostic-form lhs) (sat/diagnostic-form rhs))))
+
+(defmethod sat/diagnostic-form FDSub [{:keys [lhs rhs-exprs]}]
+  (list* 'fd/- (sat/diagnostic-form lhs) (expression-forms rhs-exprs)))
+
+(defmethod sat/diagnostic-form FDPow [{:keys [base exp]}]
+  (list 'fd/pow (sat/diagnostic-form base) (sat/diagnostic-form exp)))
+
+(defmethod sat/diagnostic-form FDScalarProd [{:keys [coeffs exprs]}]
+  (list 'fd/scalar-product coeffs (expression-forms exprs)))
+
+(defmethod sat/diagnostic-form FDIfElse [{:keys [test then-expr else-expr]}]
+  (list 'fd/if-else (sat/diagnostic-form test)
+        (sat/diagnostic-form then-expr) (sat/diagnostic-form else-expr)))
+
+(defmethod sat/diagnostic-form FDMember [{:keys [expr vals]}]
+  (list 'fd/member (sat/diagnostic-form expr) vals))
+
+(defn- indexed-form [op base & args]
+  (cons op (cond-> (vec args) (not (zero? base)) (conj {:base base}))))
+
+(defmethod sat/diagnostic-form FDNth [{:keys [coll idx base]}]
+  (indexed-form 'fd/nth base (expression-forms coll) (sat/diagnostic-form idx)))
+
+(doseq [[node op] [[FDArgMax 'fd/argmax] [FDArgMin 'fd/argmin]]]
+  (defmethod sat/diagnostic-form node [{:keys [exprs base]}]
+    (indexed-form op base (expression-forms exprs))))
+
+(defmethod sat/diagnostic-form DomainDecl [{:keys [vars domain opts]}]
+  (let [single? (clojure.core/= 1 (clojure.core/count vars))
+        args (if (clojure.core/= :range (:kind domain))
+               [(:lo domain) (:hi domain)]
+               [(vec (:vals domain))])]
+    (list* (if single? 'fd/in 'fd/in-all) (if single? (first vars) vars)
+           (cond-> args opts (conj opts)))))
+
+(defmethod sat/diagnostic-form BoolDecl [{:keys [vars]}]
+  (if (clojure.core/= 1 (clojure.core/count vars))
+    (list 'fd/bool (first vars))
+    (list 'fd/bool-all vars)))
 
 (defn- chain-rel [op a b more]
   (if (empty? more)
@@ -533,7 +587,19 @@
 (defrecord FDTable [exprs tuples positive?])
 
 (defmethod sat/diagnostic-form FDAllDifferent [{:keys [exprs except-zero?]}]
-  (list (if except-zero? 'fd/all-different-except-0 'fd/all-different) exprs))
+  (list (if except-zero? 'fd/all-different-except-0 'fd/all-different) (expression-forms exprs)))
+
+(defmethod sat/diagnostic-form FDCount [{:keys [exprs val cnt]}]
+  (list 'fd/count (expression-forms exprs) (sat/diagnostic-form val) (sat/diagnostic-form cnt)))
+
+(defmethod sat/diagnostic-form FDGCC [{:keys [exprs val-counts closed?]}]
+  (list 'fd/cardinality (expression-forms exprs) (mapv expression-forms val-counts) {:closed closed?}))
+
+(defmethod sat/diagnostic-form FDElement [{:keys [idx coll val base]}]
+  (indexed-form 'fd/element base (sat/diagnostic-form idx) (expression-forms coll) (sat/diagnostic-form val)))
+
+(defmethod sat/diagnostic-form FDTable [{:keys [exprs tuples positive?]}]
+  (list (if positive? 'fd/table-in 'fd/table-notin) (expression-forms exprs) tuples))
 
 (defn all-different
   "Global constraint: all FD variables/expressions in exprs take pairwise distinct values."
@@ -694,6 +760,34 @@
 (defrecord FDNValue [exprs cnt])
 (defrecord FDAssignment [xs ys base])
 (defrecord FDValuePrecede [s t exprs])
+
+(defmethod sat/diagnostic-form FDLex [{:keys [xs ys strict?]}]
+  (list (if strict? 'fd/lex< 'fd/lex<=) (expression-forms xs) (expression-forms ys)))
+
+(defmethod sat/diagnostic-form FDDisjunctive [{:keys [starts durations]}]
+  (list 'fd/disjunctive (expression-forms starts) (expression-forms durations)))
+
+(defmethod sat/diagnostic-form FDDiffn [{:keys [xs ys dxs dys]}]
+  (cons 'fd/diffn (mapv expression-forms [xs ys dxs dys])))
+
+(defmethod sat/diagnostic-form FDCumulative [{:keys [starts durations resources capacity]}]
+  (list 'fd/cumulative (expression-forms starts) (expression-forms durations)
+        (expression-forms resources) (sat/diagnostic-form capacity)))
+
+(defmethod sat/diagnostic-form FDCircuit [{:keys [succs base subcircuit?]}]
+  (indexed-form (if subcircuit? 'fd/subcircuit 'fd/circuit) base (expression-forms succs)))
+
+(defmethod sat/diagnostic-form FDRegular [{:keys [exprs] :as node}]
+  (list 'fd/regular (expression-forms exprs) (select-keys node [:start :accept :transitions])))
+
+(defmethod sat/diagnostic-form FDNValue [{:keys [exprs cnt]}]
+  (list 'fd/nvalue (expression-forms exprs) (sat/diagnostic-form cnt)))
+
+(defmethod sat/diagnostic-form FDAssignment [{:keys [xs ys base]}]
+  (indexed-form 'fd/assignment base (expression-forms xs) (expression-forms ys)))
+
+(defmethod sat/diagnostic-form FDValuePrecede [{:keys [s t exprs]}]
+  (list 'fd/value-precede s t (expression-forms exprs)))
 
 (defn- map-edge-init? [x]
   (and (map? x)
@@ -975,6 +1069,28 @@
   [^FDGraphConstraint c]
   {:nodes (node-vars c)
    :edges (edge-vars c)})
+
+(defmethod sat/diagnostic-form FDGraphConstraint
+  [{:keys [kind nodes edges directed? multigraph? required-nodes sources dests]}]
+  ;; Only the evaluated node and edge keys survive graph construction.
+  (let [incident (into #{} (mapcat (juxt :src :dest)) edges)
+        isolated (remove #(contains? incident %) (map :node nodes))
+        graph (into (mapv :init edges) isolated)
+        endpoint (fn [entries]
+                   (into {} (map (fn [{:keys [node cond]}] [node (sat/diagnostic-form cond)])) entries))
+        edge-key (if multigraph? default-multigraph-edge-var #(subvec % 0 2))
+        opts (cond-> {}
+               directed? (assoc :directed true)
+               multigraph? (assoc :multigraph true)
+               (seq required-nodes) (assoc :spanning required-nodes)
+               (some #(not= (:node %) (:var %)) nodes)
+               (assoc :node-var-fn (into {} (map (juxt :node :var)) nodes))
+               (some #(not= (edge-key (:desc %)) (:var %)) edges)
+               (assoc :edge-var-fn (into {} (map (juxt :desc :var)) edges)))]
+    (cons (symbol "fd" (name kind))
+          (cond-> [graph]
+            (clojure.core/= kind :path) (conj (endpoint sources) (endpoint dests))
+            (seq opts) (conj opts)))))
 
 (defn circuit
   "Hamiltonian circuit constraint over FD integer successor variables `succs`.
@@ -1811,7 +1927,9 @@
           (if (sat/labeled? x)
             (let [label (:label x)
                   parts (step (sat/unlabel labels x))]
-              (when (some #(or (domain-decl? %) (bool-decl? %)) parts)
+              ;; Reader tracking preserves the original top-level group.
+              ;; Explicit labels still cannot name declarations.
+              (when (and (some? label) (some #(or (domain-decl? %) (bool-decl? %)) parts))
                 (throw (ex-info "Cannot label declarations" {:label label})))
               (recur (next xs) (inc idx) labels (reduce conj! flat parts)))
             (recur (next xs) (inc idx) labels (reduce conj! flat (step x)))))
@@ -7908,10 +8026,11 @@
 (defn- embedded-declarations [item]
   ;; A top-level conjunction can declare variables used by other constraints.
   ;; Dropping it as one core candidate must leave those declarations in place.
-  (when (or (sat/and? item) (sat/not? item))
-    (when-let [decls (seq (filter #(satisfies? sat/IDeclaration %)
-                                  (flatten-top-level [item])))]
-      (apply sat/AND decls))))
+  (let [form (if (sat/labeled? item) (:constraint item) item)]
+    (when (or (sat/and? form) (sat/not? form))
+      (when-let [decls (seq (filter #(satisfies? sat/IDeclaration %)
+                                    (flatten-top-level [form])))]
+        (apply sat/AND decls)))))
 
 (defn- switchable-formula? [form]
   ;; Conjunctions and negations can hide declarations or globals that are

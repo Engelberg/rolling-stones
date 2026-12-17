@@ -236,7 +236,7 @@
 
 (s/fdef query-session
         :args (s/cat :session session? :assumptions (s/or :sequence sequential? :set set?)
-                     :opts (s/? map?))
+                     :opts (s/? (s/nilable map?)))
         :ret (s/nilable (s/or :report ::solution-report :assignment map? :literals vector?)))
 
 (defn query-session
@@ -259,13 +259,13 @@
    may use a session at a time."
   ([s assumptions] (query-session s assumptions {}))
   ([s assumptions opts]
-   (when-not (map? opts)
+   (when-not (or (nil? opts) (map? opts))
      (throw (ex-info "query-session expects an options map as its third argument" {:opts opts})))
    (pb/query-session s assumptions (pb/validate-solver-opts! opts))))
 
 (s/fdef backbone-session
         :args (s/cat :session session? :assumptions (s/or :sequence sequential? :set set?)
-                     :opts (s/? map?))
+                     :opts (s/? (s/nilable map?)))
         :ret (s/nilable (s/or :report ::solution-report :assignment map? :literals vector?)))
 
 (defn backbone-session
@@ -278,7 +278,7 @@
    Supports :vars, :sample and the per-query timeout options described by backbone."
   ([s assumptions] (backbone-session s assumptions {}))
   ([s assumptions opts]
-   (when-not (map? opts)
+   (when-not (or (nil? opts) (map? opts))
      (throw (ex-info "backbone-session expects an options map as its third argument" {:opts opts})))
    (pb/backbone-session s assumptions (pb/validate-solver-opts! opts))))
 

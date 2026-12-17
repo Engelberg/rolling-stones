@@ -4,6 +4,7 @@
             [rolling-stones.bv :as bv]
             [rolling-stones.fd :as fd]
             [rolling-stones.pb :as pb]
+            [rolling-stones.sat :as forms]
             [rolling-stones.session :as session])
   (:import [clojure.lang ExceptionInfo]
            [org.sat4j.minisat SolverFactory]
@@ -309,6 +310,43 @@
     (concat (for [p pigeons] (apply OR :escape (for [h (range holes)] [p h])))
             (for [h (range holes) p pigeons q (range p)]
               (OR :escape (! [p h]) (! [q h]))))))
+
+(deftest portfolio-search-test
+  (let [model [[1 2] (pb/>= [[2 1] [3 2]] 2)]
+        opts {:solver-fn #(org.sat4j.pb.SolverFactory/newBoth)}]
+    (is (= :sat (:status (pb/solve-pb model (merge opts report)))))
+    (is (seq (pb/solve-pb model (assoc opts :timeout-on-conflicts 100))))
+    (is (= [] (pb/backbone-pb model opts)))
+    (with-open [s (sat/open-session pb/solve-pb model opts)]
+      (doseq [lit [1 -1 -2 1]]
+        (let [r (sat/query-session s [lit] (assoc report :timeout-on-conflicts 100))]
+          (is (= :sat (:status r)))
+          (is (contains? (set (:solution r)) lit))
+          (is (every? #(<= 0 %) (vals (select-keys (:stats r) [:starts :decisions :propagations :conflicts]))))))
+      (is (= {:labels [] :assumptions [-1 -2] :completed-shrinking? true}
+             (:core (sat/query-session s [-1 -2] explain)))))
+    (testing "The first probe can time out before a portfolio member wins"
+      (let [hard (cons (! :escape) (gated-pigeons 6))]
+        (with-open [s (sat/open-session sat/solve-symbolic-formula hard opts)]
+          (let [r (sat/query-session s [] (assoc report :timeout-on-conflicts 1))]
+            (is (= :timeout (:status r)))
+            (is (pos? (get-in r [:stats :conflicts]))))
+          (is (= :unsat (:status (sat/query-session s [] report))))))))
+  (is (= {:conflicts 0 :starts 2}
+         (#'pb/counter-deltas {:conflicts 4 :starts 2} {:conflicts 1 :starts 4}))))
+
+(deftest optional-session-arguments-test
+  (with-open [s (sat/open-session sat/solve [[1] [2 3]] report)]
+    (is (= :sat (:status (sat/query-session s [2] nil))))
+    (is (= [1] (sat/backbone-session s [] nil)))
+    (is (= [1] (sat/backbone-session s [] {:return :solution})))
+    (doseq [query [sat/query-session sat/backbone-session]]
+      (is (thrown? ExceptionInfo (query s [] 1)))))
+  (testing "A shared options map may contain options for a different operation"
+    (let [opts {:vars [1] :sample 2}]
+      (is (= [1] (sat/solve [[1]] opts)))
+      (with-open [s (sat/open-session sat/solve [[1]] {:vars [1] :graph-encoding :unused})]
+        (is (= [1] (sat/query-session s [] opts)))))))
 
 (deftest independent-query-budgets-test
   (doseq [factory [#(SolverFactory/newDefault) #(org.sat4j.pb.SolverFactory/newDefault)]
@@ -617,6 +655,46 @@
     (let [model [(AND (fd/in :x 1 2) (fd/= :x 1)) (fd/= :x 2)]]
       (is (= [0 1] (mapv :index (get-in (fd/solve model explain-all) [:core :constraints])))))))
 
+(deftest tracked-declaration-groups-test
+  (doseq [model [#rs/model [(AND (fd/in :x 1 2) (fd/= :x 1)) (fd/= :x 2)]
+                 [#rs/track (AND (fd/in :x 1 2) (fd/= :x 1)) #rs/track (fd/= :x 2)]]
+          mode [explain explain-all]]
+    (let [r (fd/solve model mode)]
+      (is (= :unsat (:status r)))
+      (is (get-in r [:core :completed-shrinking?]))
+      (is (= [0 1] (mapv :index (get-in r [:core :constraints]))))
+      (is (not (re-find #"#rolling_stones" (with-out-str (sat/print-core r)))))))
+  (testing "Removing a redundant tracked group retains its declarations for other rules and assumptions"
+    (let [model #rs/model [(AND (fd/in :x 1 3) (fd/bool :b) (fd/<= :x 3))
+                           (fd/= :x (fd/bool->int :b))]]
+      (with-open [s (sat/open-session fd/solve model explain)]
+        (let [core (:core (sat/query-session s [(fd/= :x 2)]))]
+          (is (= [(fd/= :x 2)] (:assumptions core)))
+          (is (= [1] (mapv :index (:constraints core)))))
+        (is (= {:x 1 :b true} (:solution (sat/query-session s [])))))))
+  (is (thrown-with-msg? ExceptionInfo #"Cannot label declarations"
+                        (fd/solve [(sat/label :bad (AND (fd/in :x 1 3) (fd/= :x 1)))]))))
+
+(deftest compound-core-diagnostics-test
+  (is (= '(fd/connected [[:a :b] :c])
+         (forms/diagnostic-form (fd/connected [[:a :b] :c]))))
+  (is (= '(bv/= (bv/slice (bv/xor :x (bv/not :y)) 0 1) 2)
+         (forms/diagnostic-form (bv/= (bv/slice (bv/xor :x (bv/not :y)) 0 1) 2))))
+  (let [sum (fd/+ [:x 0] (fd/* :y 2))]
+    (is (= '(fd/all-different [(fd/+ [:x 0] (fd/* :y 2)) (fd/abs (fd/- :y))])
+           (forms/diagnostic-form (fd/all-different [sum (fd/abs (fd/- :y))]))))
+    (is (= '(fd/table-in [(fd/+ [:x 0] (fd/* :y 2))] [[3]])
+           (forms/diagnostic-form (fd/table-in [sum] [[3]]))))
+    (is (= '(fd/member (fd/if-else (fd/< :x 3) :y :z) #{1 3})
+           (forms/diagnostic-form (fd/member (fd/if-else (fd/< :x 3) :y :z) [1 3])))))
+  (doseq [[solve model expected]
+          [[fd/solve [(fd/in-all [:x :y] 1 2) (fd/= (fd/+ :x :y) 6)] "(fd/= (fd/+ :x :y) 6)"]
+           [bv/solve [(bv/in :x 4) (bv/= :x 0) (bv/bit (bv/+ :x (bv/const 1 4)) 1)]
+            "(bv/bit (bv/+ :x (bv/const 1 4)) 1)"]]]
+    (let [printed (with-out-str (sat/print-core (solve model explain-all)))]
+      (is (.contains printed expected))
+      (is (not (.contains printed "#rolling_stones"))))))
+
 (deftest all-constraints-model-test
   (testing "Concatenated inputs are realized once, with explicit and automatic diagnostics"
     (let [calls (atom 0)
@@ -700,6 +778,18 @@
         (when (= extra [b1])
           (is (= [:different :left 0] (:labels core))))))))
 
+(deftest unsuccessful-optimization-stats-test
+  (let [unsat [[1 2] [-1 2] [1 -2] [-1 -2]]
+        r (sat/solve unsat (assoc report :minimize {1 1}))]
+    (is (= :unsat (:status r)))
+    (is (pos? (get-in r [:stats :conflicts])))
+    (is (= 4 (get-in r [:stats :clauses])))
+    (is (not (contains? (:stats r) :unsat?))))
+  (doseq [model [[[1] [-1]] [[]]]]
+    (let [r (sat/solve model (assoc report :minimize {1 1}))]
+      (is (= :unsat (:status r)))
+      (is (= [0 0 0 0] (mapv (:stats r) [:starts :decisions :propagations :conflicts]))))))
+
 (deftest explicit-results-test
   (is (= {:status :sat :solution {} :objective nil}
          (dissoc (fd/solve [] {:return :solution-report}) :stats)))
@@ -719,6 +809,7 @@
             r (fd/solve prob {:return :solution-report :minimize :z :strategy :positive :timeout-on-conflicts 20
                                      :allow-suboptimal? allow? :timeout-atom ta})]
         (is @ta)
+        (is (pos? (get-in r [:stats :conflicts])))
         (is (= (if allow? :feasible :timeout) (:status r)))
         (is (= (when allow? 1) (:objective r) (:z (:solution r))))))))
 
@@ -984,6 +1075,15 @@
   (is (thrown? ExceptionInfo (fd/backbone [(fd/in :x 1 2)] {:vars :x})))
   (is (thrown? ExceptionInfo (fd/backbone [(fd/in :x 1 2)] {:maximize :x})))
   (is (thrown? ExceptionInfo (sat/label :x (bv/in :v 4)))))
+
+(deftest invalid-bit-index-test
+  (with-open [s (sat/open-session bv/solve [(bv/in :x 4)])]
+    (doseq [idx [-1 4 nil 0.5 :bad] wrap [identity !]]
+      (let [a (wrap (bv/->BVBit :x idx))]
+        (is (= {:option :assumptions :assumption a}
+               (try (sat/query-session s [a])
+                    (catch ExceptionInfo e (ex-data e)))))))
+    (is (= 8 (:x (sat/query-session s [(bv/bit :x 3) (bv/= :x 8)]))))))
 
 (deftest bitvector-assumptions-test
   (let [model [(bv/in-all [:x :y] 3) (bv/bit :y 1) (IFF :flag (bv/< :x 4))]
