@@ -27,22 +27,15 @@
       (nth s mid)
       (/ (+ (nth s (dec mid)) (nth s mid)) 2.0))))
 
-(defn- measure-symbolic-cnf
-  "Compile and solve raw symbolic CNF clauses with separate compile/search timings."
-  [clauses verify-fn]
+(defn- measure-cnf [compile-ir]
   (let [t0 (System/nanoTime)
-        compiled (pb/compile-symbolic-pb clauses)
-        mapped (pb/compiled->int-ir compiled)
+        ir (compile-ir)
         compile-ms (ms-since t0)
-        ir (:ir mapped)
         t1 (System/nanoTime)
         res (pb/solve-ir ir)
         search-ms (ms-since t1)]
-    (when-not res
+    (when-not (:model res)
       (throw (ex-info "Benchmark unexpectedly returned nil" {:ir-stats (pb/ir-stats ir)})))
-    (when verify-fn
-      (when-not (verify-fn res mapped)
-        (throw (ex-info "Benchmark verification failed" {}))))
     (let [st (:stats res)]
       {:compile-ms      compile-ms
        :search-ms       search-ms
@@ -96,21 +89,27 @@
          :objective       (:objective st)}))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Large Raw Symbolic CNF (159k vector-keyed 3-CNF clauses)
+;; 1. Large raw CNF (159k ternary clauses, symbolic and integer inputs)
 ;; ---------------------------------------------------------------------------
 
-(defn- make-raw-cnf-159k []
-  (let [vars (vec (for [r (range 15) c (range 15) k (range 15)] [:cell r c k]))
-        n (count vars)]
-    (vec (for [i (range 159000)]
-           [(! (vars (mod i n)))
-            (vars (mod (+ i 1) n))
-            (! (vars (mod (+ i 7) n)))]))))
+(defn- make-raw-cnf-159k
+  ([] (make-raw-cnf-159k (vec (for [r (range 15) c (range 15) k (range 15)] [:cell r c k])) !))
+  ([vars negate]
+   (let [n (count vars)]
+     (vec (for [i (range 159000)]
+            [(negate (vars (mod i n)))
+             (vars (mod (+ i 1) n))
+             (negate (vars (mod (+ i 7) n)))])))))
 
 (defn- bench-raw-cnf-159k []
   (let [clauses (make-raw-cnf-159k)]
     (fn []
-      (measure-symbolic-cnf clauses (fn [res _] (some? (:model res)))))))
+      (measure-cnf #(-> clauses pb/compile-symbolic-pb pb/compiled->int-ir :ir)))))
+
+(defn- bench-integer-cnf-159k []
+  (let [clauses (make-raw-cnf-159k (vec (range 1 3376)) -)]
+    (fn []
+      (measure-cnf #(#'pb/integer-items->ir clauses {})))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Flow Free (10x10, 9 colors — explicit levels vs fd/acyclic)
@@ -432,6 +431,7 @@
 
 (def benchmarks
   [{:name "raw-cnf-159k"          :builder bench-raw-cnf-159k}
+   {:name "integer-cnf-159k"      :builder bench-integer-cnf-159k}
    {:name "flow-10x10-levels"     :builder bench-flow-10x10-levels}
    {:name "flow-10x10-acyclic"    :builder bench-flow-10x10-acyclic}
    {:name "grid-180-acyclic-auto" :builder bench-grid-180-acyclic-auto}

@@ -23,6 +23,46 @@
                  [l true])))
         sol))
 
+(deftest integer-cnf-compilation-test
+  (testing "Plain integer vectors are reused and only mentioned IDs are returned"
+    ;; Check extreme IDs at compilation only, without allocating a Sat4j solver.
+    (let [clauses [[(int 7) -2 7] [5000000 -5000000] [-2147483647 1 2147483647]
+                   [4096 -4095] [70000 (int -70000)]]
+          ir (#'pb/integer-items->ir clauses {})]
+      (is (identical? clauses (:clauses ir)))
+      (is (= [1 2 7 4095 4096 70000 5000000 2147483647] (:model-vars ir)))
+      (is (= Integer/MAX_VALUE (:num-vars ir)))
+      (is (= ir (#'pb/integer-items->ir (seq clauses) {})))))
+  (testing "A late fallback preserves earlier clauses, indices, and variable IDs"
+    (let [prefix [[5 -2 5] [-9 9] [2]]]
+      (doseq [item [(at-most 1 [1 3]) (pb/>= [[2 1] [3 4]] 3)
+                    (core/label :last [1 3]) [] '(6 7) #{-1 4}
+                    [8 -3N (biginteger 6)] [(short 3) (byte -4)]]]
+        (let [items (conj prefix item [-7])]
+          (is (= (#'pb/integer-items->ir (seq items) {})
+                 (#'pb/integer-items->ir items {})))))
+      (doseq [lit [0 Integer/MIN_VALUE 2147483648 Long/MIN_VALUE 99999999999999999999N 2.5 :bad nil]
+              extra [[] [[]]]]
+        (let [clause [3 lit]
+              items (into prefix extra)]
+          (is (= {:index (count items) :item clause :literal lit}
+                 (try (core/solve (conj items clause))
+                      (catch clojure.lang.ExceptionInfo e (ex-data e)))))))))
+  (testing "A lazy outer input is consumed once"
+    (let [calls (atom 0)
+          items (map (fn [id] (swap! calls inc) [id]) [1 3 5])]
+      (is (= [1 3 5] (core/solve items)))
+      (is (= 3 @calls))))
+  (testing "Solver options and sessions retain their original variable sets"
+    (let [items [[1 1] [-4 4] [7 -7]]]
+      (is (= 2 (count (core/solutions items {:distinct-by [4]}))))
+      (is (= [1] (core/backbone items)))
+      (is (= [1 -3] (core/solve [[1]] {:minimize [3]})))
+      (is (= #{[1 3] [1 -3]} (set (pb/solutions-pb [[1]] {:block-vars [3]}))))
+      (with-open [s (core/open-session core/solve items)]
+        (is (= [1 -4 7] (core/query-session s [-4 7])))
+        (is (thrown? clojure.lang.ExceptionInfo (core/query-session s [3])))))))
+
 (deftest integer-pb-basic-test
   (testing "Integer-level PB <=, >=, =, negative coefficients, duplicates"
     ;; 3*x1 + 5*(~x2) + 2*x3 <= 6, with x1=1, x2=0 -> 3+5=8 > 6 (invalid)

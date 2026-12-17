@@ -3,7 +3,9 @@
   (:require [better-cond.core :as b]
             [rolling-stones.sat :as sat]
             [rolling-stones.session :as session])
-  (:import [java.math BigInteger]
+  (:import [clojure.lang IPersistentVector]
+           [java.math BigInteger]
+           [java.util BitSet TreeSet]
            [org.sat4j.core Vec VecInt]
            [org.sat4j.minisat.core ICDCL IPhaseSelectionStrategy]
            [org.sat4j.minisat.orders NegativeLiteralSelectionStrategy
@@ -2326,7 +2328,7 @@
           :else [clauses (conj! cards (sat/at-least k lits)) pbs]))
       [clauses cards (conj! pbs norm)])))
 
-(defn- integer-items->ir [items opts]
+(defn- general-integer-items->ir [items opts prefix prefix-ids]
   (let [obj (parse-objective-opt opts)
         labels (volatile! #{})
         bvars (validate-block-vars! (:block-vars opts))
@@ -2335,7 +2337,7 @@
                   (let [li (validate-int-lit! l {:objective obj})
                         v (int-var-fn li)]
                     [(conj! seen v) (max mv v)]))
-                [(transient #{}) 0]
+                [(transient (set prefix-ids)) (or (peek prefix-ids) 0)]
                 (:terms obj))
         [init-mentioned init-max]
         (reduce (fn [[seen mv] v]
@@ -2343,9 +2345,9 @@
                 [init-mentioned init-max]
                 bvars)]
     (loop [xs (seq items)
-           idx 0
+           idx (count prefix)
            unsat? false
-           clauses (transient [])
+           clauses (reduce conj! (transient []) prefix)
            cards (transient [])
            pbs (transient [])
            mentioned init-mentioned
@@ -2476,6 +2478,54 @@
            :clauses (persistent! clauses)
            :cards (persistent! cards)
            :pbs (persistent! pbs)})))))
+
+(defn- scan-integer-clause! [^IPersistentVector clause ^BitSet seen ^TreeSet overflow ^long limit]
+  ;; Only narrow after checking the signed range. Leave other numeric types
+  ;; and invalid literals to the general compiler for its indexed diagnostics.
+  (let [n (.count clause)]
+    (loop [i 0]
+      (if (< i n)
+        (let [lit (.nth clause (unchecked-int i))]
+          (when (or (instance? Long lit) (instance? Integer lit))
+            (let [v (.longValue ^Number lit)]
+              (when (and (not (zero? v)) (> v Integer/MIN_VALUE) (clojure.core/<= v Integer/MAX_VALUE))
+                (let [id (Math/abs (unchecked-int v))]
+                  (if (< id limit) (.set seen id) (.add overflow id)))
+                (recur (unchecked-inc i))))))
+        (pos? n)))))
+
+(defn- integer-vector->ir [^IPersistentVector items opts]
+  (let [n (.count items)
+        ;; Scale the dense range with the model so a few high IDs in a small
+        ;; input cannot force a large allocation. BitSet grows on demand.
+        limit (min 1048576 (max 4096 (* 16 n)))
+        seen (BitSet.)
+        overflow (TreeSet.)
+        end (loop [i 0]
+              (if (< i n)
+                (let [clause (.nth items (unchecked-int i))]
+                  (if (and (vector? clause) (scan-integer-clause! clause seen overflow limit))
+                    (recur (unchecked-inc i))
+                    i))
+                i))
+        ids (loop [id (.nextSetBit seen 0) acc (transient [])]
+              (if (neg? id)
+                (persistent! (reduce conj! acc overflow))
+                (recur (.nextSetBit seen (inc id)) (conj! acc (int id)))))]
+    (if (clojure.core/= end n)
+      {:unsat? false :num-vars (or (peek ids) 0) :model-vars ids
+       :clauses items :cards [] :pbs []}
+      ;; Resume at the first unsupported item. Any IDs already seen in a
+      ;; partially scanned clause are harmless when inserted into the set again.
+      (general-integer-items->ir (subvec items end) opts (subvec items 0 end) ids))))
+
+(defn- integer-items->ir [items opts]
+  ;; Plain vectors can go straight to vec-int at the Sat4j boundary. Objectives
+  ;; and blocking variables can introduce IDs absent from the clauses.
+  (if (and (vector? items) (vector? (first items))
+           (nil? (:minimize opts)) (nil? (:maximize opts)) (nil? (:block-vars opts)))
+    (integer-vector->ir items opts)
+    (general-integer-items->ir items opts nil nil)))
 
 ;; Shared entry points for the public solvers. An adapter supplies the input
 ;; compiler, decoder and operations specific to its variable representation.
