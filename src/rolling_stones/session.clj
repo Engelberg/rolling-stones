@@ -6,8 +6,9 @@
   (:import [java.io Closeable]))
 
 (def open-options [:strategy :solver-fn :graph-encoding :formula-mode?])
-(def query-options [:timeout :timeout-on-conflicts :timeout-atom :return])
-(def backbone-options [:timeout :timeout-on-conflicts :timeout-atom :return :sample :vars])
+(def ^:private timeout-options [:timeout :timeout-on-conflicts :timeout-atom])
+(def query-options (conj timeout-options :return))
+(def backbone-options (conj query-options :sample :vars))
 (def ^:private unsupported-options
   [:minimize :maximize :distinct-by :allow-suboptimal? :opt-strategy :block-vars])
 
@@ -18,19 +19,22 @@
 (defn core-return? [value]
   (contains? #{:unsat-core :unsat-core-all-constraints} value))
 
-(defn check-return! [opts]
-  (reject-options! opts [:backbone? :backbone-vars] "on a solve call. Use a backbone function")
-  (reject-options! opts [:unsat-core?] "on a solve call. Use :return :unsat-core")
+(defn- validate-return! [opts]
   (let [value (get opts :return :solution)]
     (when-not (or (#{:solution :solution-report} value) (core-return? value))
       (throw (ex-info "Expected :return :solution, :solution-report, :unsat-core or :unsat-core-all-constraints"
                       {:option :return :value value})))))
 
+(defn check-return! [opts]
+  (reject-options! opts [:backbone? :backbone-vars] "on a solve call. Use a backbone function")
+  (reject-options! opts [:unsat-core?] "on a solve call. Use :return :unsat-core")
+  (validate-return! opts))
+
 (defn check-backbone! [opts]
   (reject-options! opts (concat unsupported-options [:unsat-core? :backbone? :backbone-vars])
                    "for backbone extraction")
   (when (core-return? (:return opts))
-    (throw (ex-info "Unsatisfiable cores require a standalone feasibility solve" {:option :return})))
+    (throw (ex-info "Request an unsatisfiable core on a feasibility solve or query-session" {:option :return})))
   ;; Preserve the existing explicit request for just the forced assignments.
   (when-not (= :backbone (:return opts))
     (check-return! opts))
@@ -40,13 +44,8 @@
 
 (defn- check-query-return! [opts]
   (reject-options! opts [:backbone? :backbone-vars] "on a session query. Use backbone-session")
-  (reject-options! opts [:unsat-core?] "on a session query. Request cores on a standalone solve")
-  (let [value (get opts :return :solution)]
-    (when-not (#{:solution :solution-report} value)
-      (throw (ex-info (if (core-return? value)
-                        "Unsatisfiable cores require a standalone feasibility solve. Pass the model to solve."
-                        "Expected :return :solution or :solution-report on a session query")
-                      {:option :return :value value})))))
+  (reject-options! opts [:unsat-core?] "on a session query. Use :return :unsat-core")
+  (validate-return! opts))
 
 (defn- acquire! [state]
   (let [ctx @state]
@@ -89,8 +88,9 @@
 (defn validate-open! [model opts]
   (when (session? model)
     (throw (ex-info "Expected a model, got an existing session" {})))
-  (reject-options! opts (concat query-options unsupported-options [:backbone? :backbone-vars :sample :unsat-core?])
-                   "when opening a session"))
+  (reject-options! opts (concat timeout-options unsupported-options [:backbone? :backbone-vars :sample :unsat-core?])
+                   "when opening a session")
+  (validate-return! opts))
 
 (defn validate-enumeration! [model opts]
   (when (session? model)
@@ -98,16 +98,22 @@
   (reject-options! opts [:return :backbone? :backbone-vars :unsat-core?]
                    "on an enumeration call"))
 
-(defn open [adapter compiled stats opts build close!]
-  (->Session (atom {:compiled compiled :adapter adapter :stats stats
-                    :random-backbone? (and (nil? (:strategy opts)) (nil? (:solver-fn opts)))
-                    :build build :close! close!
-                    :search (volatile! (build compiled))})))
+(defn open [adapter compiled stats opts build close! core-input]
+  (->Session
+    (atom (cond-> {:compiled compiled :adapter adapter :stats stats
+                   :random-backbone? (and (nil? (:strategy opts)) (nil? (:solver-fn opts)))
+                   :build build :close! close!
+                   :search (volatile! (build compiled nil))}
+            (not= :solution (get opts :return :solution)) (assoc :default-return (:return opts))
+            core-input (assoc :core-input core-input)))))
 
 (defn- search-for! [{:keys [compiled search build]}]
   (if (= ::rebuild @search)
-    (vreset! search (build compiled))
+    (vreset! search (build compiled nil))
     @search))
+
+(defn- temporary-search [{:keys [build search]} problem]
+  (build problem (:solver @search)))
 
 (defn- query-forms [option xs]
   (when-not (or (sequential? xs) (set? xs))
@@ -192,7 +198,13 @@
     (let [gate (Object.)]
       {:assume gate :post [(sat/IMP gate form)]})))
 
-(defn- check-subset! [{:keys [adapter build close!]} items opts run! expired?]
+(defn- fixed-groups [{:keys [adapter fixed-assumptions]} problem search]
+  ;; Removing a constraint can change variable numbers, encodings, and even
+  ;; whether a comparison is constant. Translate anew for each compilation.
+  (let [translate (:translate adapter)]
+    (mapv #(translate problem search %) fixed-assumptions)))
+
+(defn- check-subset! [{:keys [adapter close!] :as ctx} items opts run! expired?]
   ;; Recompile from scratch to undo domain tightening. Keep implicit Boolean
   ;; keys available to arithmetic even when their defining formula is gone.
   (if (expired?)
@@ -200,8 +212,8 @@
     (let [other ((:compile adapter) items opts)]
       (if (expired?)
         :timeout
-        (if-let [search (build other)]
-          (try (:status (run! other search [] nil))
+        (if-let [search (temporary-search ctx other)]
+          (try (:status (probe-literals! other search (fixed-groups ctx other search) run! nil))
                (finally (close! search)))
           :unsat)))))
 
@@ -235,7 +247,7 @@
     (catch ArithmeticException _ nil)))
 
 (defn- shrink-switched
-  [{:keys [adapter build close!] :as ctx} items opts switches indices removed run! expired?]
+  [{:keys [adapter close!] :as ctx} items opts switches indices removed run! expired?]
   (let [timeout {:removed removed :complete? false}
         problem (when-not (expired?)
                   (compile-switched ctx
@@ -245,11 +257,12 @@
       (expired?) timeout
       (nil? problem) nil
       :else
-      (if-let [search (build problem)]
+      (if-let [search (temporary-search ctx problem)]
         (try
           ;; Translate once per occurrence. A single FD or BV comparison can
           ;; require several literals, and distinct occurrences can share them.
-          (let [translate (:translate adapter)
+          (let [fixed (fixed-groups ctx problem search)
+                translate (:translate adapter)
                 groups (into {} (for [[i {:keys [assume]}] switches :while (not (expired?))]
                                   [i (if (boolean? assume) [assume]
                                        (translate problem search assume))]))]
@@ -258,18 +271,14 @@
                       (if (expired?)
                         :timeout
                         (:status (probe-literals! problem search
-                                   (map groups (remove omit indices)) run! nil))))))
+                                   (concat fixed (map groups (remove omit indices))) run! nil))))))
           (finally (close! search)))
         ;; Even with every switch off the fixed background contradicts itself.
         {:removed (into removed indices) :complete? true}))))
 
-(defn- explain-unsat
-  "Only a standalone solve supplies the original items. Keep the last
-   proven inconsistent subset if a removal check times out."
-  [{:keys [adapter compiled] :as ctx} {:keys [items opts]} all? run! expired?]
-  ;; Positions distinguish equal constraints generated from the same form.
-  (let [candidate? (if all? #(not (satisfies? sat/IDeclaration %)) sat/labeled?)
-        indices (into [] (keep-indexed #(when (candidate? %2) %1)) items)
+(defn- shrink-model
+  [{:keys [adapter compiled core-input] :as ctx} indices run! expired?]
+  (let [{:keys [items opts]} core-input
         opts (assoc opts ::background-bools (:user-bools compiled))
         check! (fn [omit]
                  (check-subset! ctx (subset-items items omit nil (:embedded-declarations adapter))
@@ -280,20 +289,39 @@
                                     :let [x (nth items i)
                                           plan (switch (if (sat/labeled? x) (:constraint x) x))]
                                     :when plan]
-                                [i plan]))))
-        ;; Settle non-reifiable items first. Once removing one is SAT, removing
-        ;; more constraints cannot make it UNSAT. The survivors can stay fixed.
-        result (if (< (count switches) 2)
-                 (shrink indices #{} check!)
-                 (let [fixed (shrink (remove switches indices) #{} check!)
-                       remaining (filterv switches indices)]
-                   (if (:complete? fixed)
-                     (or (shrink-switched ctx items opts switches remaining (:removed fixed)
-                                          run! expired?)
-                         (shrink remaining (:removed fixed) check!))
-                     fixed)))]
+                                [i plan]))))]
+    ;; Settle non-reifiable items first. The survivors can stay fixed.
+    (if (< (count switches) 2)
+      (shrink indices #{} check!)
+      (let [fixed (shrink (remove switches indices) #{} check!)
+            remaining (filterv switches indices)]
+        (if (:complete? fixed)
+          (or (shrink-switched ctx items opts switches remaining (:removed fixed) run! expired?)
+              (shrink remaining (:removed fixed) check!))
+          fixed)))))
+
+(defn- explain-unsat
+  "Shrink assumptions on the live solver, then shrink retained model items
+   separately. If omitting a requirement was SAT, removing more requirements
+   cannot make that omission UNSAT. Keep the last proven conflict on timeout."
+  [{:keys [core-input] :as ctx} assumptions all? run! expired?]
+  (let [items (:items core-input)
+        candidate? (if all? #(not (satisfies? sat/IDeclaration %)) sat/labeled?)
+        ;; Positions distinguish equal constraints generated from the same form.
+        indices (into [] (keep-indexed #(when (candidate? %2) %1)) items)
+        ids (range (count assumptions))
+        keep-assumptions (fn [omit] (mapv assumptions (remove omit ids)))
+        tested (shrink ids #{}
+                       (fn [omit]
+                         (if (expired?)
+                           :timeout
+                           (:status (probe! ctx (keep-assumptions omit) run! nil)))))
+        fixed (keep-assumptions (:removed tested))
+        result (if (and (:complete? tested) (seq indices))
+                 (shrink-model (assoc ctx :fixed-assumptions fixed) indices run! expired?)
+                 {:removed #{} :complete? (:complete? tested)})]
     (describe-core items {:indices (filterv (complement (:removed result)) indices)
-                          :assumptions [] :completed-shrinking? (:complete? result)})))
+                          :assumptions fixed :completed-shrinking? (:complete? result)})))
 
 ;; Bound the size of each retained change clause when few values change at
 ;; once. A counterexample can still settle variables outside the batch.
@@ -341,10 +369,17 @@
     stats))
 
 (defn- query!
-  [{:keys [stats compiled adapter] :as ctx}
-   forms {:keys [return sample vars] :or {sample 0}}
-  {:keys [run! expired? with-random backbone? core-input]}]
-  (let [assumptions (query-forms :assumptions forms)
+  [{:keys [stats compiled adapter default-return core-input] :as ctx}
+   forms {:keys [sample vars] :or {sample 0} :as opts}
+   {:keys [run! expired? with-random backbone? standalone?]}]
+  (let [return (get opts :return (if backbone? :backbone (or default-return :solution)))
+        core? (core-return? return)
+        all? (= :unsat-core-all-constraints return)
+        _ (when (and all? (nil? core-input))
+            (throw (ex-info (str "This session did not retain the model. Call open-session with "
+                                 ":return :unsat-core or :unsat-core-all-constraints to include all constraints.")
+                            {:option :return :value return :reason :model-not-retained})))
+        assumptions (query-forms :assumptions forms)
         _ (doseq [a assumptions] ((:validate adapter) compiled a))
         ks (when backbone? (selected-keys ctx vars))
         counters (volatile! {:starts 0 :decisions 0 :propagations 0 :conflicts 0})
@@ -363,12 +398,10 @@
                  (backbone ctx witness ks sample
                            #(with-random @(:search ctx) (fn [] (probe nil)))
                            probe))
-        core (when (and core-input (= :unsat (:status initial)))
-               ;; This standalone solve will never query the original solver
-               ;; again. Release it before building the temporary one.
-               (release-search! ctx)
-               (explain-unsat ctx core-input (= :unsat-core-all-constraints return)
-                              search! expired?))
+        core (when (and core? (= :unsat (:status initial)))
+               ;; Only a standalone solve is finished with its original search.
+               (when standalone? (release-search! ctx))
+               (explain-unsat ctx assumptions all? search! expired?))
         report-stats (merge (if (:unsat? stats)
                               stats
                               (select-keys stats [:solver :sat-vars :clauses :card-constraints :pb-constraints]))
@@ -378,7 +411,7 @@
                                         (seq (:graphs compiled)) (assoc :graphs (:graphs compiled)))))
         fixed (when forced (fixed-values adapter solution (:fixed forced) report-stats))]
     (cond
-      (or core-input (= :solution-report return))
+      (or core? (= :solution-report return))
       (cond-> {:status (:status initial) :solution solution :objective nil :stats report-stats}
         core (assoc :core core)
         forced (merge (assoc forced :fixed fixed)))
@@ -388,7 +421,7 @@
 (defn query [s assumptions opts operations]
   (when-not (session? s)
     (throw (ex-info "Expected a solver session as the first argument" {})))
-  (when-not (or (:backbone? operations) (:core-input operations))
+  (when-not (or (:backbone? operations) (:standalone? operations))
     (check-query-return! opts))
   (reject-options! opts (concat open-options unsupported-options) "on a session query")
   (use-session s

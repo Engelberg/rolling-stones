@@ -7942,14 +7942,6 @@
    :match (fn [{:keys [plans sym->int]} k v]
             (match-value sym->int (get plans k) v))})
 
-(defn open-session
-  "Compile a fixed FD model for rolling-stones.core/query-session.
-   Use with-open. Set :strategy, :solver-fn and :graph-encoding here.
-   Each query may assume Boolean literals or comparisons between a declared
-   FD variable and an integer constant in either order."
-  ([constraints] (open-session constraints nil))
-  ([constraints opts] (pb/open-model fd-adapter constraints (normalize-fd-opts opts))))
-
 (defn backbone
   "Return a map of all integer and Boolean values fixed across solutions, or
    nil if infeasible or interrupted. Use :vars to select keys, :sample n for

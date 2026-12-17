@@ -1013,14 +1013,6 @@
    :decode decode-bv-solution
    :match match-bits})
 
-(defn open-session
-  "Compile a bitvector model for rolling-stones.core/query-session.
-   Each query may assume Boolean literals, individual bits and comparisons of
-   declared variables with constants. Constants wrap to the variable width.
-   Use with-open. Set :strategy and :solver-fn here, timeouts on each query."
-  ([constraints] (open-session constraints nil))
-  ([constraints opts] (pb/open-model bv-adapter constraints (pb/validate-solver-opts! opts))))
-
 (defn backbone
   "Return a map of whole bitvectors and Booleans fixed across solutions, or
    nil if infeasible or interrupted. Use :vars to select keys, :sample n for

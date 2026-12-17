@@ -373,8 +373,7 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
   + Call solver with `:return :solution-report`
 * Return value of nil indicates no solution
 * [Incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving)
-  + `open-session`, `open-symbolic-cnf-session`, `open-symbolic-formula-session`, `session?`
-  + `query-session` accepts any session, a collection of temporary assumptions and an optional options map.
+  + `open-session`, `session?`, `query-session`, `backbone-session`
   + [`backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) finds forced values under temporary assumptions on any session
 * [Debugging](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores)
   + `:return :unsat-core/:unsat-core-all-constraints`, `label`, `#rs/track`, `#rs/model` and `print-core`
@@ -1466,7 +1465,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 * Solving & Diagnostics
   + [`open-session` and `sat/query-session`](AdvancedTopicsTuningDebugging.md#incremental-solving) support repeated feasibility queries against a fixed model
   + [`backbone` and `sat/backbone-session`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) find forced assignments
-  + [`:return :solution-report`](#solution-reports) provides explicit status and [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) also explains contradictions
+  + [`:return :solution-report`](AdvancedTopicsTuningDebugging.md#solution-reports) provides explicit status and [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) also explains contradictions
   + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTopicsTuningDebugging.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTopicsTuningDebugging.md#3-graph-connectivity--cycle-encoding-graph-encoding)
   + [`solutions`](#setting-up-the-bounds-for-your-variables) returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when [`:minimize`](#minimizemaximize) or [`:maximize`](#minimizemaximize) is given)
   + [`stats`](#stats) compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts

@@ -13,6 +13,37 @@
 (def explain {:return :unsat-core})
 (def explain-all {:return :unsat-core-all-constraints})
 
+(deftest open-session-dispatch-test
+  (testing "The solve function determines whether a vector is a clause or a variable"
+    (let [model [[:x :y]]]
+      (with-open [cnf (sat/open-session sat/solve-symbolic-cnf model)
+                  formula (sat/open-session sat/solve-symbolic-formula model)
+                  pb-formula (sat/open-session pb/solve-symbolic-pb model {:formula-mode? true})]
+        (is (nil? (sat/query-session cnf [(! :x) (! :y)])))
+        (is (some? (sat/query-session cnf [(! :x)])))
+        (doseq [s [formula pb-formula]]
+          (is (= [[:x :y]] (sat/query-session s [])))
+          (is (nil? (sat/query-session s [(! [:x :y])])))))))
+  (testing "Opening a session compiles without searching or consuming the model twice"
+    (let [calls (atom 0)
+          model (map #(do (swap! calls inc) [%]) [1 2])
+          solve-fn (fn [items opts] (sat/solve items (assoc opts :strategy :negative)))]
+      (with-open [s (with-redefs [pb/search! (fn [& _] (throw (AssertionError.)))]
+                      (sat/open-session solve-fn model))]
+        (is (= 2 @calls))
+        (is (= [1 2] (sat/query-session s [])))
+        (is (= 2 @calls)))))
+  (testing "The selected solver validates its own options"
+    (is (thrown-with-msg? ExceptionInfo #"graph-encoding"
+                          (sat/open-session fd/solve [] {:graph-encoding :invalid})))
+    (is (thrown-with-msg? ExceptionInfo #"first argument" (sat/open-session [[1]] {})))
+    (is (thrown-with-msg? ExceptionInfo #"third argument" (sat/open-session sat/solve [[1]] 1)))
+    (doseq [f [(constantly nil) sat/solutions sat/backbone]]
+      (is (thrown-with-msg? ExceptionInfo #"single-solution" (sat/open-session f [[1]]))))
+    (with-open [s (sat/open-session #'sat/solve [[1]] nil)]
+      (is (thrown? ExceptionInfo (sat/open-session sat/solve s)))
+      (is (= [1] (sat/query-session s []))))))
+
 (deftest reusable-session-test
   (let [model [(fd/in-all [:a :b] 1 2) (fd/!= :a :b)]
         calls (atom 0)
@@ -23,7 +54,7 @@
     (with-redefs-fn {#'fd/compile-fd-problem
                      (fn [items opts] (swap! calls inc) (compile-model items opts))}
       (fn []
-        (with-open [s (fd/open-session model {:solver-fn factory :unrelated 42})]
+        (with-open [s (sat/open-session fd/solve model {:solver-fn factory :unrelated 42})]
           (let [st (fd/stats s)
                 queries [[[(fd/= :a 1) (fd/= :b 1)] :unsat]
                          [[(fd/= :b 1)] :sat]
@@ -46,23 +77,120 @@
 
 (deftest session-does-not-retain-model-test
   ;; Inspect the stored data directly so the test does not rely on GC timing.
-  (doseq [rule [(fd/= :x 1) #rs/track (fd/= :x 1) (sat/label :clue (fd/= :x 1))]]
+  (doseq [rule [(fd/= :x 1) #rs/track (fd/= :x 1) (sat/label :clue (fd/= :x 1))]
+          opts [{} {:return :solution} report]]
     (let [model [(fd/in :x 1 3) rule]]
-      (with-open [s (fd/open-session model {:unrelated model})]
+      (with-open [s (sat/open-session fd/solve model (assoc opts :unrelated model))]
         (is (not (#'session/use-session s
                    (fn [ctx]
                      (some #(or (identical? % model) (identical? % rule))
                            (tree-seq coll? seq ctx))))))
-        (doseq [opts [explain explain-all]]
-          (is (thrown-with-msg? ExceptionInfo #"standalone"
-                                (sat/query-session s [(fd/= :x 2)] opts))))
-        (is (= {:x 1} (sat/query-session s [])))))))
+        (is (= {:labels [] :assumptions [(fd/= :x 2)] :completed-shrinking? true}
+               (:core (sat/query-session s [(fd/= :x 2) (fd/<= :x 3)] explain))))
+        (is (nil? (#'session/use-session s :core-input)))
+        (is (thrown-with-msg? ExceptionInfo #"open-session" (sat/query-session s [] explain-all)))
+        (let [result (sat/query-session s [])]
+          (is (= {:x 1} (if (= opts report) (:solution result) result))))))))
+
+(defn- live-solver [s]
+  (#'session/use-session s (fn [ctx] (:solver @(:search ctx)))))
+
+(deftest session-core-defaults-test
+  (doseq [opening [explain explain-all]]
+    (let [calls (atom 0)
+          model (concat [(fd/in-all [:a :b] 1 3)
+                         (fd/all-different [:a :b])
+                         (sat/label :left (fd/= :a 1))]
+                        (for [k [:b]] (do (swap! calls inc) #rs/track (fd/<= k 2))))
+          move (fd/= :b 1)
+          assumptions [(fd/<= :a 2) move move]
+          tracked {:assumptions [move] :labels [:left] :completed-shrinking? true}
+          all (assoc tracked :constraints [{:index 1 :constraint (fd/all-different [:a :b])}])]
+      (with-open [s (sat/open-session fd/solve model opening)]
+        (let [original (live-solver s)
+              query #(sat/query-session s assumptions %)]
+          (is (= 1 @calls))
+          (is (= (if (= opening explain) tracked all) (:core (sat/query-session s assumptions))))
+          (is (= all (:core (query explain-all))))
+          (is (= tracked (:core (query explain))))
+          (is (nil? (query {:return :solution})))
+          (is (not (contains? (query report) :core)))
+          (is (= (if (= opening explain) tracked all) (:core (query {}))))
+          (is (= {:a 1 :b 2} (:solution (sat/query-session s []))))
+          (is (= {:a 1 :b 2} (sat/query-session s [] {:return :solution})))
+          (is (= {:a 1 :b 2} (sat/backbone-session s [])))
+          (is (identical? original (live-solver s)))
+          (is (= 1 @calls))))))
+  (testing "An inconsistent base needs no assumptions"
+    (with-open [s (sat/open-session sat/solve [[1] [-1] [2]])]
+      (is (= {:labels [] :assumptions [] :completed-shrinking? true}
+             (:core (sat/query-session s [2] explain))))))
+  (testing "Opposite assumptions can explain a contradiction without any model items"
+    (with-open [s (sat/open-session sat/solve [[1 2] [3 4]] explain-all)]
+      (is (= {:labels [] :assumptions [1 -1] :completed-shrinking? true}
+             (:core (sat/query-session s [1 3 -1]))))
+      (is (= :sat (:status (sat/query-session s [-1])))))))
+
+(deftest session-core-recompilation-test
+  (testing "Each temporary solver translates surviving assumptions using its own encoding"
+    (doseq [enc [:direct :order :binary]]
+      (let [model [(fd/in :x 0 31 {:encoding enc})
+                   (sat/label :upper (fd/<= :x 13)) (sat/label :exclude (fd/!= :x 9))
+                   (sat/label :lower (fd/> :x 2))]
+            move (fd/= :x 17)]
+        (with-open [s (sat/open-session fd/solve model explain)]
+          (is (= {:labels [:upper] :assumptions [move] :completed-shrinking? true}
+                 (:core (sat/query-session s [move (fd/!= :x 5)]))))
+          (is (= {:x 8} (:solution (sat/query-session s [(fd/= :x 8)]))))))))
+  (testing "A lazy graph constraint can be removed without affecting the live session"
+    (let [edges [[:a :b] [:b :c] [:c :a]]
+          model [(sat/label :forest (fd/acyclic edges)) (sat/label :extra :z)]]
+      (with-open [s (sat/open-session fd/solve model (assoc explain :graph-encoding :lazy))]
+        (is (= {:labels [:forest] :assumptions edges :completed-shrinking? true}
+               (:core (sat/query-session s edges))))
+        (is (= :sat (:status (sat/query-session s (rest edges)))))
+        (is (nil? (sat/query-session s edges {:return :solution}))))))
+  (testing "A singleton factory cannot overwrite or reset the active solver"
+    (let [solver (SolverFactory/newDefault)]
+      (with-open [s (sat/open-session sat/solve [(sat/label :unit [1])]
+                                      (assoc explain :solver-fn (constantly solver)))]
+        (is (thrown-with-msg? ExceptionInfo #"separate solver" (sat/query-session s [-1])))
+        (is (= [1] (:solution (sat/query-session s []))))
+        (is (nil? (sat/query-session s [-1] {:return :solution})))))))
+
+(deftest session-core-timeout-test
+  (doseq [phase [:initial :assumptions :model]]
+    (with-open [s (sat/open-session sat/solve [(sat/label :rule [1 2]) [3 -3]] explain)]
+      (let [original (live-solver s)
+            budgets (atom #{})
+            search! pb/search!
+            ta (atom false)
+            r (with-redefs [pb/search!
+                            (fn [search lits cuts budget timeout-atom]
+                              (swap! budgets conj budget)
+                              (if (case phase
+                                    :initial true
+                                    :assumptions (empty? lits)
+                                    :model (not (identical? original (:solver search))))
+                                (do (reset! timeout-atom true) {:status :timeout})
+                                (search! search lits cuts budget timeout-atom)))]
+                (sat/query-session s [3 -1 -2] {:timeout-on-conflicts 100 :timeout-atom ta}))]
+        (is @ta)
+        (is (= 1 (count @budgets)))
+        (if (= phase :initial)
+          (do (is (= :timeout (:status r)))
+              (is (not (contains? r :core))))
+          (do (is (= :unsat (:status r)))
+              (is (= {:labels [:rule] :assumptions [-1 -2] :completed-shrinking? false}
+                     (:core r)))))
+        (is (identical? original (live-solver s)))
+        (is (= :sat (:status (sat/query-session s [1]))))))))
 
 (deftest unary-assumptions-test
   (doseq [enc [:direct :order :binary]
           dom [[-4 0 2 8] [-1 1] [1] [Long/MIN_VALUE 1 Long/MAX_VALUE]]]
     (let [model [(fd/in :x dom {:encoding enc}) (fd/bool [0 1])]]
-      (with-open [s (fd/open-session model)]
+      (with-open [s (sat/open-session fd/solve model)]
         (doseq [[op pred] [[fd/= =] [fd/!= not=] [fd/< <] [fd/> >] [fd/<= <=] [fd/>= >=]]
                 k [-4 -1 0 1 2 7 10 Long/MIN_VALUE Long/MAX_VALUE]
                 rev? [false true]]
@@ -80,7 +208,7 @@
                    (fd/= (fd/+ :x :y) 13) (IFF :flag (fd/<= :x 1))]
             qs [[(fd/= :y 1)] [(fd/< 3 :y) (fd/!= :x 6)] [:flag (fd/> :x 1)]
                 [(! :flag) (fd/<= :x 2)] [(fd/< :x 7) (fd/>= :x 7)] []]]
-        (with-open [s (fd/open-session model)]
+        (with-open [s (sat/open-session fd/solve model)]
           (doseq [as (concat qs (reverse qs))]
             (let [all (set (fd/solutions (into model as)))
                   sol (sat/query-session s as)]
@@ -88,7 +216,7 @@
 
 (deftest pb-session-test
   (let [model [(pb/>= [[4 :a] [3 :b] [2 :c]] 5)]]
-    (with-open [s (fd/open-session model)]
+    (with-open [s (sat/open-session fd/solve model)]
       (is (= :pb (:solver (fd/stats s))))
       (doseq [as [[(! :a)] [(! :b) (! :c)] [(! :a) (! :c)] [:a :b] []]]
         (let [possible (set (fd/solutions (into model as)))
@@ -102,8 +230,8 @@
   (doseq [enc [:direct :order :binary]]
     (let [^ISolver solver (SolverFactory/newDefault)
           size #(vector (.nextFreeVarId solver false) (.nConstraints solver))]
-      (with-open [s (fd/open-session [(fd/in :x -3 10 {:encoding enc})]
-                                     {:solver-fn (constantly solver)})]
+      (with-open [s (sat/open-session fd/solve [(fd/in :x -3 10 {:encoding enc})]
+                                      {:solver-fn (constantly solver)})]
         (let [start (size)]
           (is (= 5 (:x (sat/query-session s [(fd/= :x 5)]))))
           (is (= start (size)))
@@ -117,7 +245,7 @@
 (deftest query-session-contract-test
   (let [model [(fd/in-all [:a :b] 1 2) (fd/!= :a :b)]]
     (is (thrown? ExceptionInfo (sat/query-session model [])))
-    (with-open [s (fd/open-session model)]
+    (with-open [s (sat/open-session fd/solve model)]
       (is (thrown? clojure.lang.ArityException (apply sat/query-session [s])))
       (is (thrown? ExceptionInfo (sat/query-session s [] 10)))
       (doseq [as [nil [] [(fd/= :a 1)]]]
@@ -134,12 +262,12 @@
   (let [model [(fd/in-all [:x :y] 1 3) (fd/bool [0 1]) (fd/bool :b)]]
     (doseq [bad [{:timeout 1} {:timeout-on-conflicts 2} {:timeout-atom (atom false)}
                  {:assumptions []} {:minimize :x} {:maximize :x} {:distinct-by []}]]
-      (is (thrown? ExceptionInfo (fd/open-session model bad))))
+      (is (thrown? ExceptionInfo (sat/open-session fd/solve model bad))))
     (doseq [bad [{:minimize :x} {:maximize :x} {:distinct-by []} {:strategy :negative}
                  {:graph-encoding :lazy} {:solver-fn #(SolverFactory/newDefault)}]]
-      (with-open [s (fd/open-session model)]
+      (with-open [s (sat/open-session fd/solve model)]
         (is (thrown? ExceptionInfo (sat/query-session s [] bad)))))
-    (let [s (fd/open-session model)]
+    (let [s (sat/open-session fd/solve model)]
       (doseq [bad [nil (fd/+ 1 :x) (fd/= :x :y) (fd/= :unknown 1) (fd/= :b 1)
                    (fd/> (fd/+ :x 1) 2) :x :unknown (! :x) (OR :b :b)]]
         (is (thrown? ExceptionInfo (sat/query-session s [(fd/= :x 8) bad]))))
@@ -157,13 +285,13 @@
   (testing "Already contradictory models retain type information"
     (doseq [model [[(fd/in :x 2 1) (fd/bool :b)]
                    [(fd/in :x 1 2) (fd/= :x 5) (fd/bool :b)]]]
-      (with-open [s (fd/open-session model {:solver-fn #(throw (AssertionError.))})]
+      (with-open [s (sat/open-session fd/solve model {:solver-fn #(throw (AssertionError.))})]
         (is (:unsat? (fd/stats s)))
         (is (= :unsat (:status (sat/query-session s [(fd/= :x 1) :b] report))))
         (is (thrown? ExceptionInfo (sat/query-session s [:missing])))
         (is (thrown? ExceptionInfo (sat/query-session s [:x]))))))
   (testing "Concurrent calls fail promptly. An exception cannot strand the session."
-    (with-open [s (fd/open-session [(fd/bool :b)])]
+    (with-open [s (sat/open-session fd/solve [(fd/bool :b)])]
       (let [started (promise) release (promise)
             work (future (sat/query-session s (lazy-seq (deliver started true) @release (list :b))))]
         (try
@@ -188,7 +316,7 @@
     (let [^ISolver solver (factory)
           before #(long (get (.getStat solver) "conflicts"))
           ta (atom false)]
-      (with-open [s (fd/open-session (gated-pigeons 5) {:solver-fn (constantly solver)})]
+      (with-open [s (sat/open-session fd/solve (gated-pigeons 5) {:solver-fn (constantly solver)})]
         ;; A successful call with an unused timer used to poison the next search.
         (is (= :sat (:status (sat/query-session s [:escape] (assoc report :timeout-on-conflicts 1)))))
         (let [n (before)
@@ -200,7 +328,7 @@
           (is (= :sat (:status r)))
           (is (false? @ta))
           (is (zero? (get-in r [:stats :conflicts])))))))
-  (with-open [s (fd/open-session (gated-pigeons 6))]
+  (with-open [s (sat/open-session fd/solve (gated-pigeons 6))]
     (let [ta (atom false)]
       (is (= :timeout (:status (sat/query-session s [(! :escape)] (assoc report :timeout-on-conflicts 1 :timeout-atom ta)))))
       (is @ta)
@@ -220,7 +348,7 @@
     (is (= {:labels [] :assumptions [] :completed-shrinking? true}
            (:core (fd/solve [false (sat/label :clue :x)] explain)))))
   (testing "Contradictory assumptions skip search and leave the session usable"
-    (with-open [s (fd/open-session [(OR :x :y) (fd/bool :z)])]
+    (with-open [s (sat/open-session fd/solve [(OR :x :y) (fd/bool :z)])]
       (with-redefs [pb/search! (fn [& _] (throw (AssertionError.)))]
         (is (nil? (sat/query-session s [(! :x) :x])))
         (is (= :unsat (:status (sat/query-session s [(! :x) :x :x :z] report)))))
@@ -237,7 +365,7 @@
       (is (= [:allow :forbid] (get-in r [:core :labels])))))
   (testing "Multi-literal assumptions still work in reports"
     (doseq [enc [:binary :order]]
-      (with-open [s (fd/open-session [(fd/in :x 0 31 {:encoding enc}) (fd/bool :z)])]
+      (with-open [s (sat/open-session fd/solve [(fd/in :x 0 31 {:encoding enc}) (fd/bool :z)])]
         (let [r (sat/query-session s [(fd/= :x 5) :z (fd/!= :x 5)] report)]
           (is (= :unsat (:status r)))
           (is (not (contains? r :core)))))))
@@ -405,27 +533,27 @@
   (is (thrown? ExceptionInfo (fd/solve #rs/model [(sat/label :a :x) (sat/label :a :y)]))))
 
 (deftest tracked-solvers-test
-  (doseq [[solve open model expected]
-          [[sat/solve sat/open-session #rs/model [[1] [-1] [3 4]] [0 1]]
-           [pb/solve-pb pb/open-session
+  (doseq [[solve model expected]
+          [[sat/solve #rs/model [[1] [-1] [3 4]] [0 1]]
+           [pb/solve-pb
             #rs/model [(pb/>= {1 4 2 3 3 2} 5) [-1] [-2] [5]] [0 1 2]]
-           [sat/solve-symbolic-cnf sat/open-symbolic-cnf-session
+           [sat/solve-symbolic-cnf
             #rs/model [[:x] [(! :x)] [:y :z]] [0 1]]
-           [pb/solve-symbolic-pb pb/open-symbolic-session
+           [pb/solve-symbolic-pb
             #rs/model [(pb/>= {:x 4 :y 3 :z 2} 5) [(! :x)] [(! :y)]] [0 1 2]]
-           [sat/solve-symbolic-formula sat/open-symbolic-formula-session
+           [sat/solve-symbolic-formula
             #rs/model [:x (! :x) (OR :y :z)] [0 1]]
-           [fd/solve fd/open-session
+           [fd/solve
             #rs/model [(fd/in :x 1 3) (fd/= :x 1) (fd/= :x 2)] [1 2]]
-           [bv/solve bv/open-session
+           [bv/solve
             #rs/model [(bv/in :x 3) (bv/= :x 1) (bv/> :x 2)] [1 2]]]]
     (let [r (solve model explain)]
       (is (nil? (solve model)))
       (is (= :unsat (:status r)))
       (is (= expected (mapv :index (get-in r [:core :constraints]))))
-      (with-open [s (open model)]
-        (doseq [opts [explain explain-all]]
-          (is (thrown-with-msg? ExceptionInfo #"standalone" (sat/query-session s [] opts))))
+      (with-open [s (sat/open-session solve model explain)]
+        (is (= (:core r) (:core (sat/query-session s []))))
+        (is (= (:core r) (:core (sat/query-session s [] explain-all))))
         (is (= :unsat (:status (sat/query-session s [] report)))))))
   (testing "Tracking has no effect on satisfiable models, enumeration or backbone"
     (let [model #rs/model [(fd/in-all [:x :y] 1 2) (fd/= :x 1)]]
@@ -448,19 +576,19 @@
       (is (.contains printed "(fd/= :y 1)")))))
 
 (deftest all-constraints-solvers-test
-  (doseq [[solve open model expected]
-          [[sat/solve sat/open-session [[1] [-1] [3 4]] [0 1]]
-           [pb/solve-pb pb/open-session
+  (doseq [[solve model expected]
+          [[sat/solve [[1] [-1] [3 4]] [0 1]]
+           [pb/solve-pb
             [(pb/>= {1 4 2 3 3 2} 5) [-1] [-2] [5]] [0 1 2]]
-           [sat/solve-symbolic-cnf sat/open-symbolic-cnf-session
+           [sat/solve-symbolic-cnf
             [[:x] [(! :x)] [:y :z]] [0 1]]
-           [pb/solve-symbolic-pb pb/open-symbolic-session
+           [pb/solve-symbolic-pb
             [(pb/>= {:x 4 :y 3 :z 2} 5) [(! :x)] [(! :y)]] [0 1 2]]
-           [sat/solve-symbolic-formula sat/open-symbolic-formula-session
+           [sat/solve-symbolic-formula
             [(OR :x :y) (! :x) (! :y) :z] [0 1 2]]
-           [fd/solve fd/open-session
+           [fd/solve
             [(fd/in :x 1 3) (fd/bool :flag) (fd/= :x 1) (fd/= :x 2) :flag] [2 3]]
-           [bv/solve bv/open-session
+           [bv/solve
             [(bv/in :x 3) (bv/= :x 1) (bv/> :x 2)] [1 2]]]]
     (testing (str solve)
       (let [r (solve model explain-all)
@@ -469,9 +597,10 @@
         (is (= {:labels [] :assumptions [] :completed-shrinking? true
                 :constraints (mapv (fn [i] {:index i :constraint (model i)}) expected)}
                core))
-        (with-open [s (open model)]
-          (doseq [opts [explain explain-all]]
-            (is (thrown-with-msg? ExceptionInfo #"standalone" (sat/query-session s [] opts))))
+        (with-open [s (sat/open-session solve model explain-all)]
+          (is (= core (:core (sat/query-session s []))))
+          (is (= {:labels [] :assumptions [] :completed-shrinking? true}
+                 (:core (sat/query-session s [] explain))))
           (is (= :unsat (:status (sat/query-session s [] report))))))))
   (testing "Equal occurrences have independent indices"
     (let [r (sat/solve [[1] [1] [-1]] explain-all)]
@@ -521,7 +650,7 @@
       (is (thrown? ExceptionInfo (fd/solve m (assoc explain-all :maximize :x))))
       (is (thrown? ExceptionInfo (fd/backbone m explain-all)))
       (is (thrown? ExceptionInfo (fd/solutions m explain-all)))
-      (with-open [s (fd/open-session m)]
+      (with-open [s (sat/open-session fd/solve m)]
         (is (thrown? ExceptionInfo (sat/backbone-session s [] explain-all)))
         (is (not (contains? (sat/query-session s [] report) :core)))))))
 
@@ -603,7 +732,7 @@
                              [(fd/hcp edges) (take 6 edges)]
                              [(fd/path edges :a :c {:spanning true})
                               [[:a :b] [:b :c] [:d :e] [:e :f] [:f :d]]]]]
-      (with-open [s (fd/open-session [graph] {:graph-encoding :lazy})]
+      (with-open [s (sat/open-session fd/solve [graph] {:graph-encoding :lazy})]
         (is (nil? (sat/query-session s invalid)))
         (doseq [as [[] [[:a :b]] [(! [:a :b])] []]]
           (let [sol (sat/query-session s as)
@@ -619,8 +748,8 @@
         cycles (mapv fd/= xs [1 0 3 2])
         tour (mapv fd/= xs [1 2 3 0])]
     (doseq [circuit [fd/circuit fd/subcircuit] enc [:direct :binary]]
-      (with-open [s (fd/open-session [(fd/in-all xs 0 3 {:encoding enc}) (circuit xs)]
-                                     {:graph-encoding :lazy})]
+      (with-open [s (sat/open-session fd/solve [(fd/in-all xs 0 3 {:encoding enc}) (circuit xs)]
+                                      {:graph-encoding :lazy})]
         (let [bad (sat/query-session s cycles report)]
           (is (= :unsat (:status bad)))
           (is (pos? (get-in bad [:stats :lazy-cut-rounds] 0))))
@@ -649,17 +778,17 @@
   (let [cnf [(sat/label :yes [:a]) [(! :b)] [:c [:d 1]]]
         formula [(sat/label :yes :a) (! :b) (OR :c [:d 1])]
         raw [(sat/label :yes [2]) [-5] [8 11]]]
-    (doseq [[open solve solutions backbone model as-map forced free extra]
-            [[sat/open-session sat/solve sat/solutions sat/backbone raw int-map 2 8 -2]
-             [pb/open-session pb/solve-pb pb/solutions-pb pb/backbone-pb raw int-map 2 8 -2]
-             [sat/open-symbolic-cnf-session sat/solve-symbolic-cnf sat/solutions-symbolic-cnf
+    (doseq [[solve solutions backbone model as-map forced free extra]
+            [[sat/solve sat/solutions sat/backbone raw int-map 2 8 -2]
+             [pb/solve-pb pb/solutions-pb pb/backbone-pb raw int-map 2 8 -2]
+             [sat/solve-symbolic-cnf sat/solutions-symbolic-cnf
               sat/backbone-symbolic-cnf cnf symbolic-map :a [:d 1] (! :a)]
-             [pb/open-symbolic-session pb/solve-symbolic-pb pb/solutions-symbolic-pb
+             [pb/solve-symbolic-pb pb/solutions-symbolic-pb
               pb/backbone-symbolic-pb cnf symbolic-map :a [:d 1] (! :a)]
-             [sat/open-symbolic-formula-session sat/solve-symbolic-formula sat/solutions-symbolic-formula
+             [sat/solve-symbolic-formula sat/solutions-symbolic-formula
               sat/backbone-symbolic-formula formula symbolic-map :a [:d 1] (! :a)]
-             [fd/open-session fd/solve fd/solutions fd/backbone formula identity :a [:d 1] (! :a)]
-             [bv/open-session bv/solve bv/solutions bv/backbone formula identity :a [:d 1] (! :a)]]]
+             [fd/solve fd/solutions fd/backbone formula identity :a [:d 1] (! :a)]
+             [bv/solve bv/solutions bv/backbone formula identity :a [:d 1] (! :a)]]]
       (let [all (set (map as-map (solutions model)))
             expected (exhaustive-backbone all)
             result (backbone model)
@@ -677,8 +806,12 @@
           (is (= (set (keys plain)) (set (keys (dissoc r :fixed :varying :unknown :complete?)))))
           (is (contains? all (as-map (:solution r))))
           (is (= expected (update (analysis r) :fixed as-map))))
-        (is (thrown? ExceptionInfo (open model {:return :solution-report})))
-        (with-open [s (open model {:solver-fn #(do (swap! calls inc) (SolverFactory/newDefault))})]
+        (is (thrown? ExceptionInfo (sat/open-session solve model {:return :results})))
+        (with-open [s (sat/open-session solve model report)]
+          (is (= :sat (:status (sat/query-session s []))))
+          (is (contains? all (as-map (sat/query-session s [] {:return :solution}))))
+          (is (= result (sat/backbone-session s []))))
+        (with-open [s (sat/open-session solve model {:solver-fn #(do (swap! calls inc) (SolverFactory/newDefault))})]
           (is (sat/session? s))
           (is (= :custom (:solver (sat/stats s))))
           (is (contains? all (as-map (sat/query-session s []))))
@@ -698,8 +831,9 @@
           (is (= {:status :unsat :solution nil :objective nil}
                  (dissoc (sat/backbone-session s [extra] report) :stats)))
           (is (= 1 @calls))
-          (doseq [opts [explain explain-all]]
-            (is (thrown-with-msg? ExceptionInfo #"standalone" (sat/query-session s [extra free] opts))))
+          (is (= {:labels [] :assumptions [extra] :completed-shrinking? true}
+                 (:core (sat/query-session s [extra free] explain))))
+          (is (thrown-with-msg? ExceptionInfo #"open-session" (sat/query-session s [extra free] explain-all)))
           (let [r (sat/query-session s [extra free] report)]
             (is (= :unsat (:status r)))
             (is (nil? (:solution r)))
@@ -750,7 +884,7 @@
       (is (= [1 -2] (:fixed (sat/backbone model (assoc report :strategy :positive)))))
       (is (every? #(instance? org.sat4j.minisat.orders.PositiveLiteralSelectionStrategy %) @phases))
       (doseq [opts [{} {:strategy :negative} {:solver-fn #(SolverFactory/newDefault)}]]
-        (with-open [s (sat/open-session model opts)]
+        (with-open [s (sat/open-session sat/solve model opts)]
           (reset! phases [])
           (is (some? (sat/query-session s [])))
           (is (= [1 -2] (sat/backbone-session s [] {:vars [1 2]})))
@@ -764,7 +898,7 @@
                   (is (random? initial)))
               (is (identical? before initial)))))))
     (testing "An interrupted backbone query restores the previous strategy"
-      (with-open [s (sat/open-session model)]
+      (with-open [s (sat/open-session sat/solve model)]
         (let [original (atom nil)]
           (with-redefs [pb/search! (fn [search & args]
                                      (let [phase (phase-of search)]
@@ -785,7 +919,7 @@
   (doseq [n [-1 0.5 "1" nil]]
     (is (thrown? ExceptionInfo (sat/backbone [[1]] {:sample n}))))
   (doseq [solver [(SolverFactory/newDefault) (org.sat4j.pb.SolverFactory/newDefault)]]
-    (with-open [s (sat/open-session [[1] [2 3]] {:strategy :positive :solver-fn (constantly solver)})]
+    (with-open [s (sat/open-session sat/solve [[1] [2 3]] {:strategy :positive :solver-fn (constantly solver)})]
       (let [order (.getOrder ^org.sat4j.minisat.core.ICDCL solver)
             original (.getPhaseSelectionStrategy order)
             phases (atom [])
@@ -813,7 +947,7 @@
                (fd/all-different [:a :b :c])
                (IFF :small? (fd/< :c 3))]
         base {:fixed {:c 3 :small? false} :varying #{:a :b} :unknown #{} :complete? true}]
-    (with-open [s (fd/open-session model)]
+    (with-open [s (sat/open-session fd/solve model)]
       (is (= base (analysis (sat/backbone-session s [] report))))
       (let [r (sat/backbone-session s [(fd/= :a 1)] report)]
         (is (= (:solution r) (:fixed r))))
@@ -822,7 +956,7 @@
     (let [model [(fd/in [:y 0] [-1 2 6] {:encoding enc})
                  (fd/in :free [-5 0 1] {:encoding enc})
                  (fd/in :fixed 2 2) (fd/bool :bool) (fd/!= [:y 0] :free)]]
-      (with-open [s (fd/open-session model)]
+      (with-open [s (sat/open-session fd/solve model)]
         (doseq [as [[] [(fd/!= :free 0)] [(fd/= [:y 0] 2) (! :bool)] [(fd/> :free -3)] []]]
           (is (= (exhaustive-backbone (fd/solutions (into model as)))
                  (analysis (sat/backbone-session s as report))))))))
@@ -854,7 +988,7 @@
 (deftest bitvector-assumptions-test
   (let [model [(bv/in-all [:x :y] 3) (bv/bit :y 1) (IFF :flag (bv/< :x 4))]
         all (set (bv/solutions model))]
-    (with-open [s (bv/open-session model)]
+    (with-open [s (sat/open-session bv/solve model)]
       (is (= 6 (:bv-bits (bv/stats s))))
       (is (= (sat/stats s) (bv/stats s)))
       (is (= #{:x :y :flag} (:varying (sat/backbone-session s [] report))))
@@ -875,7 +1009,7 @@
         (is (thrown? ExceptionInfo (sat/query-session s [bad]))))
       (is (contains? all (sat/query-session s [])))))
   (let [v (bigint (.shiftLeft java.math.BigInteger/ONE 75))
-        r (with-open [s (bv/open-session [(bv/in :wide 80)])]
+        r (with-open [s (sat/open-session bv/solve [(bv/in :wide 80)])]
             (sat/backbone-session s [(bv/= :wide v)] report))]
     (is (= {:wide v} (:fixed r)))))
 
@@ -895,7 +1029,7 @@
   (testing "A timeout during sampling restores the session strategy and yields no default result"
     (let [solver (SolverFactory/newDefault)
           real-search pb/search!]
-      (with-open [s (sat/open-session [[1] [2 3]] {:strategy :negative :solver-fn (constantly solver)})]
+      (with-open [s (sat/open-session sat/solve [[1] [2 3]] {:strategy :negative :solver-fn (constantly solver)})]
         (let [order (.getOrder ^org.sat4j.minisat.core.ICDCL solver)
               previous (.getPhaseSelectionStrategy order)]
           (with-redefs [pb/search! (fn [& args]
@@ -906,7 +1040,7 @@
             (is (identical? previous (.getPhaseSelectionStrategy order))))
           (is (= [1] (sat/backbone-session s [])))))))
   (let [escape-only (assoc report :vars [:escape] :timeout-on-conflicts 1)]
-    (with-open [s (sat/open-symbolic-formula-session (gated-pigeons 6) {:strategy :positive})]
+    (with-open [s (sat/open-session sat/solve-symbolic-formula (gated-pigeons 6) {:strategy :positive})]
       (let [ta (atom false)
             r (sat/backbone-session s [] (assoc escape-only :timeout-atom ta))]
         (is @ta)
@@ -927,7 +1061,7 @@
           ta (atom false)
           calls (atom 0)
           real-search pb/search!]
-      (with-open [s (sat/open-symbolic-cnf-session model)]
+      (with-open [s (sat/open-session sat/solve-symbolic-cnf model)]
         (with-redefs [pb/search! (fn [& args]
                                    (if (= 3 (swap! calls inc))
                                      (do (reset! ta true) {:status :timeout})
@@ -941,7 +1075,7 @@
 (deftest backbone-lazy-graph-test
   (let [xs [:s0 :s1 :s2 :s3]
         model [(fd/in-all xs 0 3 {:encoding :binary}) (fd/circuit xs)]]
-    (with-open [s (fd/open-session model {:graph-encoding :lazy})]
+    (with-open [s (sat/open-session fd/solve model {:graph-encoding :lazy})]
       (doseq [as [[] [(fd/= :s0 1)] [(fd/= :s0 2) (fd/= :s2 3)] []]]
         (let [all (set (fd/solutions (into model as) {:graph-encoding :eager}))
               r (sat/backbone-session s as report)]

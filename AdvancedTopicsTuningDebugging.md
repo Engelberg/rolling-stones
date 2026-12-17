@@ -42,7 +42,7 @@ Every report contains `:status`, `:solution`, `:objective` and `:stats`. The sol
 
 A common situation: You've just written a complex model with many constraints, you invoke the solver on a simple test case that you know is solvable and the solver comes back with `nil`. You know your model has a flaw, but it's unclear where the problem is. This is where the notion of *unsatisfiable core* comes in. Similar to the way automated property testing is done, we want a way to automatically shrink the problem until we are down to a small set of constraints that are mutually conflicting and responsible for preventing the model from being solved (called an *unsatisfiable core*).
 
-If you invoke the solver with `{:return :unsat-core}`, the solver will do exaxctly that if it fails to find a solution. It will shrink the failing constraints until it can't shrink it any more, and then return an extra map inside the standard solution-report under the key `:core`, carrying additional information about the unsatisfiable core of contradictory constraints that it found.
+If you invoke the solver with `{:return :unsat-core}`, the solver will do exactly that if it fails to find a solution. It will shrink the failing constraints until it can't shrink it any more, and then return an extra map inside the standard solution-report under the key `:core`, carrying additional information about the unsatisfiable core of contradictory constraints that it found.
 
 However, a model can potentially have a lot of constraints, so the solver needs to know which ones you actually care about investigating. rolling-stones contains two reader tags to help mark formulas and constraints as relevant to the debugging/shrinking process.
 
@@ -115,25 +115,13 @@ All three ways of marking constraints work with SAT, PB, FD and BV models. Load 
 
 Here both constraints come from the same expression. When tracked constraints contribute to the conflict, the report includes them in `[:core :constraints]`. Each entry has the original `:form`, the evaluated `:constraint`, a zero-based `:index` in the model (including declarations), and `:file`, `:line` and `:column` when available. The printer can show both the source form and the values that caused the conflict.
 
-#### Explaining a move in a session
+#### Session support
 
-```clojure
-(let [model [(fd/in-all [:a :b] 1 3)
-             (sat/label :different (fd/all-different [:a :b]))
-             (sat/label :left (fd/= :a 1))
-             (sat/label :extra (fd/<= :b 2))]]
-  (with-open [s (fd/open-session model)]
-    (:core (sat/query-session s [(fd/= :b 1)] {:return :unsat-core}))))
-;; => {:labels [:different :left]
-;;     :assumptions [(fd/= :b 1)]
-;;     :completed-shrinking? true}
-```
-
-The assumption that `:b` is 1 conflicts with two named clues. If you leave `all-different` in the model without a label, that rule still applies, and only `:left` appears in `:labels`.
+You can also find unsatisfiable cores within a session, but there are some subtleties which I'll explain further after [explaining what sessions are](#incremental-solving).
 
 #### How shrinking works
 
-The solver enforces every constraint when it checks the original model. If the result is `:unsat`, it tries removing assumptions and marked constraints one at a time. It discards a candidate only when it proves the remaining requirements still conflict. Unmarked constraints and declarations stay in the **background** throughout. An empty core means there was no conflict found in the marked constraints and the background itself was inconsistent.
+The solver enforces every constraint when it checks the original model. If the result is `:unsat`, it tries removing assumptions and marked constraints. It discards a candidate only when it proves the remaining requirements still conflict. Unmarked constraints and declarations stay in the **background** throughout. An empty core means there was no conflict found in the marked constraints and the background itself was inconsistent.
 
 - `:completed-shrinking? true` means removing any one member from this core makes the rest satisfiable with the background. A different conflict might involve fewer members.
 - `:completed-shrinking? false` means the search ran out of time while shrinking. The returned requirements still conflict, but some may be unnecessary. The report keeps `:status :unsat` and sets a supplied `:timeout-atom` to true.
@@ -276,8 +264,9 @@ So, sessions allow you to compile a fixed model once and ask repeated feasibilit
 Before continuing with the explanation, a quick example:
 
 ```clojure
-(with-open [s (fd/open-session [(fd/in-all [:a :b] 1 2)
-                                (fd/!= :a :b)])] ;; precompiles these constraints and freezes the state
+(with-open [s (sat/open-session fd/solve
+                 [(fd/in-all [:a :b] 1 2)
+                  (fd/!= :a :b)])] ;; precompiles these constraints and freezes the state
   [(sat/query-session s [(fd/= :a 1)]) ;; what happens if we set :a to 1
    (sat/query-session s [(fd/= :b 1)]) ;; what happens if instead we set :b to 1
    (:status (sat/query-session s [(fd/= :a 1) (fd/= :b 1)] ;; can we set both :a and :b to 1?
@@ -286,23 +275,92 @@ Before continuing with the explanation, a quick example:
 ;; => [{:a 1 :b 2} {:a 2 :b 1} :unsat :sat]
 ```
 
-There are different `open-session` functions depending on which solver you want the session to use.
+The `open-session` function is accessible from the core namespace, and its first input is one of the rolling-stones (single-solution) solver functions.
 
-| Model | Open a session | Solve a model directly |
-| --- | --- | --- |
-| Integer CNF | `sat/open-session` | `sat/solve` |
-| Symbolic CNF | `sat/open-symbolic-cnf-session` | `sat/solve-symbolic-cnf` |
-| Symbolic formulas | `sat/open-symbolic-formula-session` | `sat/solve-symbolic-formula` |
-| Finite domains | `fd/open-session` | `fd/solve` |
-| Bitvectors | `bv/open-session` | `bv/solve` |
+Similarly, the `query-session` function lives in the core namespace. This works because the session has already frozen the notion of which solver is being used for that session. So use `(sat/query-session session assumptions)` or `(sat/query-session session assumptions opts)` with **any** session. The session remembers how to interpret assumptions and decode the solution. The second argument is required. Pass `[]` to query the base model.
 
-Although you have to pick the correct `open-session` from the right namespace to suit your solving needs, there is only one `query-session` function and it lives in the core namespace. This works because the session has already frozen the notion of which solver is being used for that session. So use `(sat/query-session session assumptions)` or `(sat/query-session session assumptions opts)` with **any** session. The session remembers how to interpret assumptions and decode the solution. The second argument is required. Pass `[]` to query the base model.
-
-Each query uses only its own assumptions. In the example, the second query can set `:b` to 1 because the first query's restriction on `:a` has expired. Supply a sequence or set of conditions that must all hold
+Each query uses only its own assumptions. In the example, the second query can set `:b` to 1 because the first query's restriction on `:a` has expired. Supply a sequence or set of conditions that must all hold.
 
 Set `:strategy`, `:solver-fn` and, for FD, `:graph-encoding` if you wish when opening the session. Supply `:timeout` or `:timeout-on-conflicts` and an optional `:timeout-atom` on each query. In addition to saving time by retaining the compiled state of the model, Sat4j can also reuse learned clauses and valid graph cuts which may save time as well on repeated queries. `(sat/stats session)` returns cached compilation statistics for the session. Search counters in the report and solution metadata cover just that call, including any graph refinements and proof checks.
 
 It is good practice to use open-session within `with-open` to make sure the session is appropriately released. Sessions do not support optimization (:minimize/:maximize) or the ability to generate more than one solution.
+
+#### What assumptions are allowed in a query?
+
+#### What can I use as an assumption?
+
+One important limitation of incremental solving is that you can't pass arbitrary new constraints to `query-session`. The model has already been compiled, and assumptions work by temporarily assigning truth values to variables in the underlying SAT problem. Consequently, the kinds of assumptions you can make depend on which solver you used to open the session.
+
+| Solver | Permitted assumptions |
+|---|---|
+| Integer SAT/PB | Signed integer literals, e.g. `3` or `-3` |
+| Symbolic SAT/PB | Boolean variables and their negations, e.g. `:a` or `(sat/! :a)` |
+| FD | Boolean literals and comparisons between an FD variable and an integer constant |
+| BV | Boolean literals, individual bits (or their negations), and comparisons between a bitvector variable and a constant |
+
+All variables referenced in assumptions must already exist in the original model.
+
+The FD solver supports all six comparison operators (`fd/=`, `fd/!=`, `fd/<`, `fd/<=`, `fd/>`, `fd/>=`), with the variable and constant in either order.
+
+```clojure
+;; Valid assumptions
+(fd/= :a 1)
+(fd/!= :a 3)
+(fd/< :b 5)
+(fd/<= 2 :b)
+
+;; Invalid assumptions
+(fd/= :a :b)
+(fd/< :a (fd/+ :b 1))
+(fd/= (fd/+ :a :b) 5)
+(fd/all-different [:a :b :c])
+```
+
+Fortunately, if you know in advance that you're going to want to experiment with turning a particular constraint on and off, there's a handy trick you can use. Include the constraint in the original model, but make it conditional on a Boolean variable using `sat/IMP`.
+
+```clojure
+(with-open [s (sat/open-session fd/solve
+                [(fd/in-all [:a :b] 1 3)
+                 (sat/IMP :same (fd/= :a :b))])]
+  [(sat/query-session s [:same (fd/= :a 1)])
+   (sat/query-session s [(fd/= :a 1) (fd/= :b 2)])])
+;; => [{:a 1 :b 1 :same true}
+;;     {:a 1 :b 2 :same false}]
+```
+
+Now you can enforce the equality constraint whenever you like by including `:same` among your assumptions. Leaving it out allows the solver to choose whether to enforce the equality. Explicitly assuming `(sat/! :same)` disables the constraint altogether.
+
+If you want `(sat/! :same)` to actually enforce *inequality*, use `sat/IFF` instead of `sat/IMP`.
+
+This trick works with any [reifiable constraint](README.md#negating-and-reifying-fd-constraints).
+
+The same rules about permitted assumptions apply to `backbone-session`.
+
+#### Shrinking the unsatisfiable core in a session
+
+`query-session` supports the option `{:return :unsat-core}` which will search for contradictory constraints *among the assumptions* passed into the query. There is no need to mark the assumptions with a label or a reader tag indicating tracking, they will automatically be considered for the unsatisfiable core. When you use this option on `query-session`, it will never report on constraints from the base model which are frozen in the session, labeled or not, because those constraints have already been precompiled and the debugger does not have access to the "source map" for the constraints.
+
+If you specifically want constraints from the base model of your session to show up in the :unsat-core report, you need to pass the `{:return :unsat-core}` (or `{:return :unsat-core-all-constraints}`) option at the time you open the session with `open-session`. The :return option on open-session establishes the default return behavior for all subsequent calls to query-session. There's one additional effect of choosing either of the unsatisfiable core options when opening a session: it tells rolling-stones to save a copy of the original model's source so that its constraints can participate in shrinking. There's some overhead associated with doing that, which is why it only happens if you specifically request unsat-core at the time you open the session. As you'd expect, :unsat-core on the open-session only tracks labeled/tracked constraints from the base model, while :unsat-core-all-constraints tracks the whole shebang.
+
+Once you have set the :return type of the open-session to be one of the :unsat-core options, there is no need to pass it again to the individual queries. The queries will automatically preserve the session preference for an unsat-core report unless you explicitly override it with a different option. Queries always consider their *assumptions* when computing the unsatisfiable core.
+
+It doesn't make much sense to ask for `{:return :unsat-core-all-constraints}` at the query level if you haven't preserved the entire model by passing that option to open-session, so doing that will throw an exception.
+
+Aside from its utility for debugging, unsatisfiable core reports can be very useful in applications where you want to explain to a user why a certain thing they tried was incompatible with existing rules and report the specific violation. Let's take a look at an example that also demonstrates unsatisfiable cores on sessions:
+
+```clojure
+(let [model [(fd/in-all [:a :b] 1 3)
+             (sat/label :different (fd/all-different [:a :b]))
+             (sat/label :left (fd/= :a 1))
+             (sat/label :extra (fd/<= :b 2))]]
+  (with-open [s (sat/open-session fd/solve model {:return :unsat-core})]
+    (:core (sat/query-session s [(fd/= :b 1)]))))
+;; => {:labels [:different :left]
+;;     :assumptions [(fd/= :b 1)]
+;;     :completed-shrinking? true}
+```
+
+The assumption that `:b` is 1 conflicts with two named clues. If you leave `all-different` in the model without a label, that rule still applies, and only `:left` appears in `:labels`.
 
 ### Forced values (backbone)
 
@@ -336,12 +394,12 @@ Negative literals such as `-2` and `(sat/! :b)` mean the variable is always fals
 ;; => {:c 3 :small? false}
 ```
 
-Here `:a` and `:b` can swap, leaving only 3 for `:c`. 
+Here `:a` and `:b` can swap, leaving only 3 for `:c`.
 
 If you already have a session of **any** kind, you can use `sat/backbone-session` with temporary assumptions, just like `sat/query-session`.
 
 ```clojure
-(with-open [s (fd/open-session [(fd/in-all [:a :b] 1 2) (fd/!= :a :b)])]
+(with-open [s (sat/open-session fd/solve [(fd/in-all [:a :b] 1 2) (fd/!= :a :b)])]
   [(sat/backbone-session s [])
    (sat/backbone-session s [(fd/= :a 1)])
    (sat/backbone-session s [] {:vars [:a]})])
@@ -355,9 +413,9 @@ Backbone searches default to `:strategy :random`. To override it, supply `:strat
 All backbone functions accept an optional final options map.
 
 - `:vars` limits the check to a sequence or set of variable keys, using the same conventions as [`:distinct-by`](README.md#distinct-solutions). For integer SAT, use positive IDs. For FD and BV, each key represents a whole variable. The default is all user variables. An empty selection still checks feasibility.
-- `:sample n` tries up to `n` searches with random branching before beginning to look for the backbone (default 0). The random branching means that most of the variables which are not part of the backbone will take on different values during these sampling solves and can be eliminated from consideration for the backbone, so the backbone algorithm begins its process with a much smaller set of candidate variables. The sample option usually isn't necessary if you allow the backbone function to use its default random branching strategy, but if you've set your solver or session to use a non-random strategy, a sampling of about 10 random solves is a great way to inject some randomness before the backbone algorithm starts.Custom solvers need Sat4j's `ICDCL` phase selection support for sampling.
+- `:sample n` tries up to `n` searches with random branching before beginning to look for the backbone (default 0). The random branching means that most of the variables which are not part of the backbone will take on different values during these sampling solves and can be eliminated from consideration for the backbone, so the backbone algorithm begins its process with a much smaller set of candidate variables. The sample option usually isn't necessary if you allow the backbone function to use its default random branching strategy, but if you've set your solver or session to use a non-random strategy, a sampling of about 10 random solves is a great way to inject some randomness before the backbone algorithm starts. Custom solvers need Sat4j's `ICDCL` phase selection support for sampling.
 - `:timeout` or `:timeout-on-conflicts` sets a single budget for the first solution, samples and exact checks. A supplied `:timeout-atom` is set to true on timeout.
-- [`:return :solution-report`](README.md#solution-reports) keeps one full solution in `:solution` and the proven forced assignments in `:fixed`. The forced assignments are limited by `:vars`. The report also includes `:status`, `:stats` and `:objective nil`.
+- [`:return :solution-report`](#solution-reports) keeps one full solution in `:solution` and the proven forced assignments in `:fixed`. The forced assignments are limited by `:vars`. The report also includes `:status`, `:stats` and `:objective nil`.
 
 ```clojure
 (select-keys (sat/backbone [[1] [-2] [3 5] [4]]

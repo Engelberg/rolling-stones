@@ -2517,19 +2517,49 @@
              :compile-ms elapsed
              :bool-vars (count (or (:user-bools compiled) (get-in compiled [:ir :model-vars])))))))
 
-(defn- open-items [adapter items opts]
-  (let [start (System/nanoTime)
-        compiled ((:compile adapter) items opts)
-        stats (model-stats adapter compiled opts start)
-        all (into (:user-bools compiled) ((:variables adapter) compiled))
-        ;; The rebuild closure must not retain the caller's whole options map.
-        search-opts (select-keys opts [:strategy :solver-fn])
-        build (fn [c] (when-not (:unsat? c) (open-search (:ir c) search-opts)))]
-    (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!)))
+(defn- build-search [opts problem live-solver]
+  (when-not (:unsat? problem)
+    ;; A factory that always returns the same instance would overwrite the
+    ;; live session before the first removal check, then reset it on close.
+    (if-let [factory (and live-solver (:solver-fn opts))]
+      (let [solver (factory)]
+        (when (identical? solver live-solver)
+          (throw (ex-info "Core shrinking requires :solver-fn to create a separate solver"
+                          {:option :solver-fn})))
+        (open-search (:ir problem) (assoc opts :solver-fn (constantly solver))))
+      (open-search (:ir problem) opts))))
 
-(defn ^:no-doc open-model [adapter model opts]
+;; Send a private request through the solver's ordinary option normalization.
+;; This keeps dispatch local to the chosen solver, including symbolic CNF vs
+;; formula mode, without a registry of function identities or a dependency on FD.
+(deftype ^:private SessionRequest [default-return])
+
+(defn ^:no-doc open-with [solve-fn model opts]
+  (let [request (SessionRequest. (get opts :return :solution))
+        s (try
+            (solve-fn model (assoc opts :return request))
+            (catch clojure.lang.ExceptionInfo e
+              ;; Enumeration and backbone reject the private return value.
+              ;; Keep genuine validation errors from the chosen solver intact.
+              (when-not (identical? request (:value (ex-data e)))
+                (throw e))))]
+    (when-not (session/session? s)
+      (throw (ex-info "open-session requires a rolling-stones single-solution function" {})))
+    s))
+
+(defn- open-model [adapter model opts]
   (session/validate-open! model opts)
-  (open-items adapter ((:items adapter) model opts) (assoc opts ::session/open true)))
+  (let [start (System/nanoTime)
+        retain? (session/core-return? (:return opts))
+        compile-opts (assoc (select-keys opts (conj session/open-options ::free-ids)) ::session/open true)
+        items (cond-> ((:items adapter) model compile-opts) retain? vec)
+        compiled ((:compile adapter) items compile-opts)
+        stats (model-stats adapter compiled compile-opts start)
+        all (into (:user-bools compiled) ((:variables adapter) compiled))
+        ;; Keep arbitrary caller options and lazy model inputs out of ordinary sessions.
+        build (partial build-search (select-keys opts [:strategy :solver-fn]))]
+    (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!
+                  (when retain? {:items items :opts compile-opts}))))
 
 (defn ^:no-doc backbone-model [adapter model opts]
   (session/check-backbone! opts)
@@ -2562,7 +2592,7 @@
          :stats (or (:stats result) stats)})
       solution)))
 
-(defn ^:no-doc solve-model [adapter model opts]
+(defn- solve-standalone [adapter model opts]
   (when (session/session? model)
     (throw (ex-info "Expected a model. Use rolling-stones.core/query-session for an open session"
                     {:reason :expected-model})))
@@ -2575,16 +2605,17 @@
           (throw (ex-info "Unsatisfiable cores require a feasibility query" {})))
         (solve-once adapter model opts report?))
       report?
-      (let [compile-opts (cond-> (assoc (select-keys opts session/open-options) ::session/open true)
-                           (:block-vars opts) (assoc ::free-ids (:block-vars opts)))
-            core? (session/core-return? (:return opts))
-            items (cond-> ((:items adapter) model compile-opts) core? vec)]
-        ;; Only this call can shrink the model. Pass its inputs on the stack
-        ;; so reusable sessions never own the original constraints.
-        (with-open [^java.io.Closeable s (open-items adapter items compile-opts)]
-          (run-query s [] (select-keys opts session/query-options)
-                     (if core? {:core-input {:items items :opts compile-opts}} {}))))
+      (let [open-opts (cond-> (select-keys opts (conj session/open-options :return))
+                        (:block-vars opts) (assoc ::free-ids (:block-vars opts)))]
+        (with-open [^java.io.Closeable s (open-model adapter model open-opts)]
+          (run-query s [] (select-keys opts session/query-options) {:standalone? true})))
       :else (solve-once adapter model opts false))))
+
+(defn ^:no-doc solve-model [adapter model opts]
+  (let [request (:return opts)]
+    (if (instance? SessionRequest request)
+      (open-model adapter model (assoc opts :return (.-default-return ^SessionRequest request)))
+      (solve-standalone adapter model opts))))
 
 (defn- integer-compile [items opts]
   (let [opts (cond-> opts
@@ -2642,11 +2673,6 @@
                (complete-int-model model (get-in compiled [:ir :model-vars]))
                model))
    :as-map (fn [solution] (into {} (map (fn [l] [(int-var-fn l) (pos? l)])) solution))})
-
-(defn open-session
-  "Compile an integer CNF/cardinality/PB model for rolling-stones.core/query-session."
-  ([items] (open-session items nil))
-  ([items opts] (open-model integer-adapter items (normalize-opts opts))))
 
 (defn backbone-pb
   "Return the signed integer literals shared by every solution of a CNF/PB
@@ -2928,12 +2954,6 @@
    :decode (fn [{:keys [vars sym->int]} model] (filter-user-model model vars sym->int))
    :as-map (fn [solution]
              (into {} (map #(if (sat/not? %) [(:literal %) false] [% true])) solution))})
-
-(defn open-symbolic-session
-  "Compile a symbolic PB model for rolling-stones.core/query-session. Use :formula-mode? true
-   for a model made up of symbolic formulas instead of CNF clauses."
-  ([items] (open-symbolic-session items nil))
-  ([items opts] (open-model symbolic-adapter items (normalize-opts opts))))
 
 (defn backbone-symbolic-pb
   "Return the symbolic literals shared by every solution, or nil on infeasibility

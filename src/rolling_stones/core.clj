@@ -201,28 +201,38 @@
             (println "Shrinking timed out. Some listed requirements may be unnecessary.")))
         (println "The background constraints alone are inconsistent.")))
     (println (case status
-               :unsat "To request a core, pass :return :unsat-core to a standalone feasibility solve."
+               :unsat "To request a core, pass :return :unsat-core to a feasibility solve or query-session."
                :timeout "The search timed out before it could establish a contradiction."
                (:sat :optimal :feasible) "The model is satisfiable."
                "Expected a solution report."))))
 
+(s/fdef open-session
+        :args (s/cat :solve-fn (s/or :fn fn? :var var?) :model any? :opts (s/? (s/nilable map?)))
+        :ret session?)
+
 (defn open-session
-  "Compile an integer CNF, cardinality or PB model for query-session.
-   Use with-open. Supply :strategy and :solver-fn here, timeouts on each query."
-  ([clauses] (open-session clauses nil))
-  ([clauses opts] (pb/open-session clauses opts)))
+  "Compile model once using a rolling-stones single-solution function.
+   Pass solve, solve-symbolic-cnf, solve-symbolic-formula, fd/solve, bv/solve,
+   pb/solve-pb or pb/solve-symbolic-pb. The chosen function determines how
+   to interpret the model, assumptions and solutions. Opening runs no search.
 
-(defn open-symbolic-cnf-session
-  "Compile a symbolic CNF model for query-session."
-  ([clauses] (open-symbolic-cnf-session clauses nil))
-  ([clauses opts]
-   (pb/open-symbolic-session clauses (assoc (pb/validate-solver-opts! opts) :formula-mode? false))))
+   Use with-open. Supply :strategy, :solver-fn and FD :graph-encoding here.
+   Supply timeouts on individual calls to query-session or backbone-session.
 
-(defn open-symbolic-formula-session
-  "Compile symbolic formulas for query-session."
-  ([formulas] (open-symbolic-formula-session formulas nil))
-  ([formulas opts]
-   (pb/open-symbolic-session formulas (assoc (pb/validate-solver-opts! opts) :formula-mode? true))))
+   :return sets the default for query-session only. Choose :solution (default),
+   :solution-report, :unsat-core or :unsat-core-all-constraints. Only the two
+   core modes retain the model for shrinking. A custom :solver-fn must supply
+   a separate solver for temporary model checks.
+
+   (with-open [s (open-session solve [[1 2] [-1 3]])]
+     (query-session s [-2]))"
+  ([solve-fn model] (open-session solve-fn model {}))
+  ([solve-fn model opts]
+   (when-not (or (fn? solve-fn) (var? solve-fn))
+     (throw (ex-info "open-session expects a rolling-stones solve function as its first argument" {})))
+   (when-not (or (nil? opts) (map? opts))
+     (throw (ex-info "open-session expects an options map as its third argument" {:opts opts})))
+   (pb/open-with solve-fn model opts)))
 
 (s/fdef query-session
         :args (s/cat :session session? :assumptions (s/or :sequence sequential? :set set?)
@@ -236,11 +246,17 @@
    or their negations. FD and BV also accept variable/constant comparisons
    in either order. BV supports individual bits and their negations.
 
-   Returns the original solver's solution type or nil. Use :return :solution-report
-   for status, solution and statistics. Sessions keep the compiled problem.
-   To request an unsatisfiable core, pass the original model to a standalone solve.
+   Override the session's :return for this query with :solution (assignment or
+   nil), :solution-report (status, solution and statistics), or a core mode.
+   :unsat-core shrinks the assumptions. If the session was opened with either
+   core mode, it also shrinks labeled and tracked constraints. Otherwise the
+   entire model stays fixed and an empty core means the model itself is UNSAT.
+   :unsat-core-all-constraints requires a session opened with either core mode
+   and also considers unmarked constraints. Declarations always stay fixed.
+
    Each call has its own :timeout or :timeout-on-conflicts
-   and optional :timeout-atom. Only one query may use a session at a time."
+   and optional :timeout-atom. Shrinking shares that budget. Only one query
+   may use a session at a time."
   ([s assumptions] (query-session s assumptions {}))
   ([s assumptions opts]
    (when-not (map? opts)
