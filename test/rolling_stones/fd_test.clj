@@ -308,6 +308,14 @@
       (is (= 2 (count sols)))
       (is (= expected (set sols)))))
 
+  (testing "Repeated columns intersect their domains after filtering constants"
+    (let [model (fn [tuples]
+                  [(fd/in :x 1 3) (fd/in :free 0 1)
+                   (fd/table-in [:x 0 :x] tuples)])]
+      (is (nil? (fd/solve (model [[1 0 2] [3 1 3]]))))
+      (is (= #{{:x 2 :free 0} {:x 2 :free 1}}
+             (set (fd/solutions (model [[1 0 2] [2 0 2] [3 1 3]])))))))
+
   (testing "table-notin and negated table-in"
     (let [forbidden [[1 1] [2 2] [1 2]]
           sols (fd/solutions [(fd/in-all [:a :b] 1 2)

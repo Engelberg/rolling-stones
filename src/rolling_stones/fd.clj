@@ -2294,16 +2294,21 @@
                              (range k)))
                    tuples)]
     (empty? valid-tuples) {:status :unsat}
+    ;; Only projected columns can change. A repeated variable can have
+    ;; disjoint projections even when individual tuples passed the filter.
     :let [doms' (reduce
                   (fn [dm j]
                     (let [e (clojure.core/nth exprs j)]
-                      (if (contains? dm e)
-                        (let [col-dom (dom-from-coll (map #(clojure.core/nth % j) valid-tuples))]
-                          (assoc-in dm [e :dom] (dom-intersect (:dom (get dm e)) col-dom)))
+                      (if-let [entry (get dm e)]
+                        (let [col-dom (dom-from-coll (map #(clojure.core/nth % j) valid-tuples))
+                              nd (dom-intersect (:dom entry) col-dom)]
+                          (if (dom-empty? nd)
+                            (reduced nil)
+                            (assoc dm e (assoc entry :dom nd))))
                         dm)))
                   doms
                   (range k))]
-    (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) doms') {:status :unsat}
+    (nil? doms') {:status :unsat}
     {:status :ok :domains doms' :constraint (assoc c :tuples valid-tuples)}))
 
 (defn- exact-pow

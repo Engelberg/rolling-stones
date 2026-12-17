@@ -10,7 +10,8 @@
      clojure.main -m rolling-stones.perf raw-cnf-159k  ; filter by benchmark name(s)"
   (:require [rolling-stones.core :as sat :refer [! NOT OR IMP exactly]]
             [rolling-stones.fd :as fd]
-            [rolling-stones.pb :as pb]))
+            [rolling-stones.pb :as pb]
+            [rolling-stones.puzzle-benchmarks :as puzzles]))
 
 ;; ---------------------------------------------------------------------------
 ;; Timing & Measurement Harness
@@ -27,15 +28,22 @@
       (nth s mid)
       (/ (+ (nth s (dec mid)) (nth s mid)) 2.0))))
 
-(defn- measure-cnf [compile-ir]
+(defn- measure-sat [compile-model verify-fn]
   (let [t0 (System/nanoTime)
-        ir (compile-ir)
+        {:keys [ir int->lit]} (compile-model)
         compile-ms (ms-since t0)
         t1 (System/nanoTime)
         res (pb/solve-ir ir)
         search-ms (ms-since t1)]
     (when-not (:model res)
       (throw (ex-info "Benchmark unexpectedly returned nil" {:ir-stats (pb/ir-stats ir)})))
+    (when verify-fn
+      (let [positive (filter pos? (:model res))
+            chosen (if int->lit
+                     (into #{} (comp (map int->lit) (remove sat/temporary?)) positive)
+                     (set positive))]
+        (when-not (verify-fn chosen)
+          (throw (ex-info "Benchmark verification failed" {:stats (:stats res)})))))
     (let [st (:stats res)]
       {:compile-ms      compile-ms
        :search-ms       search-ms
@@ -104,12 +112,15 @@
 (defn- bench-raw-cnf-159k []
   (let [clauses (make-raw-cnf-159k)]
     (fn []
-      (measure-cnf #(-> clauses pb/compile-symbolic-pb pb/compiled->int-ir :ir)))))
+      (measure-sat #(-> clauses pb/compile-symbolic-pb pb/compiled->int-ir) nil))))
+
+(defn- measure-integer-cnf [clauses verify-fn]
+  (measure-sat (fn [] {:ir (#'pb/integer-items->ir clauses {})}) verify-fn))
 
 (defn- bench-integer-cnf-159k []
   (let [clauses (make-raw-cnf-159k (vec (range 1 3376)) -)]
     (fn []
-      (measure-cnf #(#'pb/integer-items->ir clauses {})))))
+      (measure-integer-cnf clauses nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Flow Free (10x10, 9 colors — explicit levels vs fd/acyclic)
@@ -426,6 +437,18 @@
                            (true? (:optimal? (meta sol))))))))))
 
 ;; ---------------------------------------------------------------------------
+;; 8. Puzzle models. Construct each instance once, outside the timed region.
+;; ---------------------------------------------------------------------------
+
+(defn- puzzle-builder [kind build]
+  (fn []
+    (let [{:keys [model verify]} (build)]
+      (case kind
+        :integer (fn [] (measure-integer-cnf model verify))
+        :formula (fn [] (measure-sat #(#'pb/symbolic-compile model {:formula-mode? true}) verify))
+        :fd      (fn [] (measure-fd model nil verify))))))
+
+;; ---------------------------------------------------------------------------
 ;; Suite Registry & CLI Runner
 ;; ---------------------------------------------------------------------------
 
@@ -440,7 +463,12 @@
    {:name "tree-200-lazy"         :builder bench-tree-200}
    {:name "sched-jobshop-4x4"     :builder bench-sched-jobshop-4x4}
    {:name "sched-cumulative-long" :builder bench-sched-cumulative-long}
-   {:name "opt-pb-knapsack-22"    :builder bench-opt-pb-knapsack}])
+   {:name "opt-pb-knapsack-22"    :builder bench-opt-pb-knapsack}
+   {:name "dominosa-13x14"        :builder (puzzle-builder :integer puzzles/dominosa)}
+   {:name "lights-out-6x10"       :builder (puzzle-builder :formula puzzles/lights-out)}
+   {:name "nonogram-15x15"        :builder (puzzle-builder :fd puzzles/nonogram)}
+   {:name "mastermind-8x6"        :builder (puzzle-builder :fd puzzles/mastermind)}
+   {:name "binairo-12x12"         :builder (puzzle-builder :fd puzzles/binairo)}])
 
 (defn run-benchmark [{:keys [name builder]} runs]
   (let [f (builder)
