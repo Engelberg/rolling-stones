@@ -7838,13 +7838,16 @@
     (integer? rhs) [lhs op rhs]
     (integer? lhs) [rhs (case op :< :> :<= :>= :> :< :>= :<= op) lhs]))
 
-(defn- validate-assumption! [{:keys [user-keys user-bools] :as compiled} a]
+(defn- unary-assumption? [{:keys [user-keys user-bools]} form]
+  (let [[k op] (unary-assumption form)]
+    (and (contains? user-keys k) (not (contains? user-bools k))
+         (#{:= :!= :< :<= :> :>=} op))))
+
+(defn- validate-assumption! [compiled a]
   (if (instance? FDRel a)
-    (let [[k op] (unary-assumption a)]
-      (when-not (and (contains? user-keys k) (not (contains? user-bools k))
-                     (#{:= :!= :< :<= :> :>=} op))
-        (throw (ex-info "Expected an assumption comparing a declared FD variable with an integer"
-                        {:option :assumptions :assumption a :key k}))))
+    (when-not (unary-assumption? compiled a)
+      (throw (ex-info "Expected an assumption comparing a declared FD variable with an integer"
+                      {:option :assumptions :assumption a :key (first (unary-assumption a))})))
     (session/validate-bool! compiled a)))
 
 (defn- signed-id [sym->int lit]
@@ -7910,8 +7913,25 @@
                                   (flatten-top-level [item])))]
       (apply sat/AND decls))))
 
+(defn- switchable-formula? [form]
+  ;; Conjunctions and negations can hide declarations or globals that are
+  ;; legal at the top level but cannot appear inside an implication.
+  (cond
+    (sat/not? form) (recur (:literal form))
+    (or (sat/and? form) (sat/or? form)) (every? switchable-formula? (:literals form))
+    (sat/imp? form) (and (switchable-formula? (:literal1 form))
+                         (switchable-formula? (:literal2 form)))
+    :else (or (reifiable-formula? form) (not (sat/library-node? form)))))
+
+(defn- fd-core-switch [compiled _]
+  (fn [form]
+    (cond
+      (and (instance? FDRel form) (unary-assumption? compiled form)) {:assume form}
+      (switchable-formula? form) (session/formula-switch compiled form))))
+
 (def ^:private fd-adapter
   {:items (fn [model _] (if (sequential? model) model [model]))
+   :core-switch fd-core-switch
    :embedded-declarations embedded-declarations
    :compile #'compile-fd-problem
    :stats compiled-stats

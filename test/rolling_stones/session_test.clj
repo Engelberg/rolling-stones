@@ -247,6 +247,103 @@
   (is (thrown? ExceptionInfo (fd/solve [(OR (sat/label :a :x) :b)])))
   (is (thrown? ExceptionInfo (fd/solve [(AND (sat/label :a :x) :b)]))))
 
+(deftest incremental-core-shrinking-test
+  (let [base [(fd/in-all [:a :b :c] 1 3) (fd/all-different [:a :b :c])]
+        clues [(fd/= :a 1) (fd/= :b 1) (fd/= :c 3)]
+        compile-model @#'fd/compile-fd-problem
+        search! pb/search!
+        close! pb/close-search!]
+    (doseq [[model opts expected-compiles expected-core]
+            [[(into base (rest clues)) explain-all 1 nil]
+             [(into base (map-indexed sat/label clues)) explain 2 [0 1]]
+             ;; Only the all-different removal needs its own compilation.
+             [(into base clues) explain-all 3 [1 2 3]]
+             [[(first base) (fd/<= :a :b) (fd/> :a :b) (fd/!= :b :c)] explain-all 2 [1 2]]]]
+      (let [compiles (atom 0)
+            probes (atom [])
+            closed (atom #{})
+            r (with-redefs-fn
+                {#'fd/compile-fd-problem
+                 (fn [items options] (swap! compiles inc) (compile-model items options))
+                 #'pb/search!
+                 (fn [s lits & args]
+                   (when (seq lits) (swap! probes conj (:solver s)))
+                   (apply search! s lits args))
+                 #'pb/close-search!
+                 (fn [s] (swap! closed conj (:solver s)) (close! s))}
+                #(fd/solve model opts))]
+        (is (= expected-compiles @compiles))
+        (if expected-core
+          (do
+            (is (= :unsat (:status r)))
+            (is (get-in r [:core :completed-shrinking?]))
+            (is (= expected-core (if (= explain opts)
+                                   (get-in r [:core :labels])
+                                   (mapv :index (get-in r [:core :constraints])))))
+            (is (= 3 (count @probes)))
+            (is (= 1 (count (distinct @probes))))
+            (is (contains? @closed (first @probes))))
+          (do (is (= :sat (:status r)))
+              (is (empty? @probes))))))))
+
+(deftest core-batch-test
+  (let [model (into (mapv #(vector % (inc %)) (range 3 35)) [[1 2] [-1] [-2]])
+        search! pb/search!
+        calls (atom 0)
+        r (with-redefs [pb/search! (fn [s lits & args]
+                                    (swap! calls inc)
+                                    (apply search! s lits args))]
+            (sat/solve model explain-all))]
+    (is (get-in r [:core :completed-shrinking?]))
+    (is (= [32 33 34] (mapv :index (get-in r [:core :constraints]))))
+    (is (< 0 @calls (count model))))
+  (testing "A timeout during a batch preserves every unproven deletion and closes the solver"
+    (let [model [[3] [4] [5] [1 2] [-1] [-2]]
+          search! pb/search!
+          close! pb/close-search!
+          closed (atom #{})
+          timed-out (atom nil)
+          r (with-redefs [pb/search! (fn [s lits & args]
+                                       (if (= 3 (count lits))
+                                         (do (reset! timed-out (:solver s)) {:status :timeout})
+                                         (apply search! s lits args)))
+                          pb/close-search! (fn [s] (swap! closed conj (:solver s)) (close! s))]
+              (sat/solve model explain-all))]
+      (is (= :unsat (:status r)))
+      (is (false? (get-in r [:core :completed-shrinking?])))
+      (is (= [1 2 3 4 5] (mapv :index (get-in r [:core :constraints]))))
+      (is (contains? @closed @timed-out)))))
+
+(deftest core-switches-test
+  (testing "Several literals or bounds can implement one removable constraint"
+    (doseq [[solve model expected]
+            (concat
+              (for [enc [:direct :order :binary]]
+                [fd/solve [(fd/in :x 0 31 {:encoding enc})
+                           (fd/= :x 5) (fd/!= :x 5) (fd/< 0 :x)] [1 2]])
+              (for [unit [[-1] [2]]]
+                [pb/solve-pb [(pb/= {1 -2 -2 3} 1) unit [8]] [0 1]])
+              [[fd/solve [(fd/in :x 0 1) (fd/= (fd/quot 1 :x) 1) (fd/= :x 0) :extra] [1 2]]
+               [bv/solve [(bv/in :v 4) (bv/bit :v 2) (bv/<= :v 3) (bv/!= :v 2)] [1 2]]
+               [sat/solve-symbolic-formula [[:p 1] (! [:p 1]) (IFF :x :y)] [0 1]]
+               [sat/solve-symbolic-cnf [[:x :y] [(! :x)] [(! :y)] [:z]] [0 1 2]]
+               [sat/solve [[3 -11] [-3] [11] [12 13]] [0 1 2]]])]
+      (let [core (:core (solve model explain-all))]
+        (is (:completed-shrinking? core))
+        (is (= expected (mapv :index (:constraints core)))))))
+  (testing "A SAT-only solver can still shrink native cardinalities"
+    (let [model [(sat/exactly 1 [1 2]) [-1] [-2] [3]]
+          r (sat/solve model (assoc explain-all :solver-fn #(SolverFactory/newDefault)))]
+      (is (= [0 1 2] (mapv :index (get-in r [:core :constraints]))))))
+  (testing "Dropping a group preserves its embedded declaration for assumption probes"
+    (let [model [(AND (fd/in :x 1 2) (fd/> :x 0)) (fd/= :x 2) (fd/= :x 1)]]
+      (is (= [1 2] (mapv :index (get-in (fd/solve model explain-all) [:core :constraints]))))))
+  (testing "Lazy graph cuts apply to the temporary solver"
+    (let [edges [[:a :b] [:b :c] [:c :a]]
+          model (into [(fd/acyclic edges) :extra] edges)
+          r (fd/solve model (assoc explain-all :graph-encoding :lazy))]
+      (is (= [0 2 3 4] (mapv :index (get-in r [:core :constraints])))))))
+
 (deftest tracked-source-test
   (let [model #rs/model
               [(fd/in-all [:a :b :c] 1 3)

@@ -986,8 +986,25 @@
           [(if (sat/not? a) (clojure.core/- id) id)])
         (session/bool-lits compiled search a)))))
 
+(defn- bv-core-switch [{:keys [widths] :as compiled} _]
+  (fn [form]
+    (let [lit (if (sat/not? form) (:literal form) form)
+          constant? #(clojure.core/or (integer? %) (instance? BVConst %))]
+      (cond
+        (clojure.core/and (instance? BVBit lit) (contains? widths (:expr lit)))
+        {:assume form}
+
+        (clojure.core/and (contains? comparison-ops (class form))
+                          (clojure.core/or
+                            (clojure.core/and (contains? widths (:lhs form)) (constant? (:rhs form)))
+                            (clojure.core/and (contains? widths (:rhs form)) (constant? (:lhs form)))))
+        {:assume form}
+
+        :else (session/formula-switch compiled form)))))
+
 (def ^:private bv-adapter
   {:items (fn [model _] (if (sequential? model) model [model]))
+   :core-switch bv-core-switch
    :compile #'compile-bv-problem
    :stats compiled-stats
    :variables (comp keys :widths)

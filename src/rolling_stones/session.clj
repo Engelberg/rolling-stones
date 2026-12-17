@@ -139,16 +139,18 @@
   (let [known (set lits)]
     (or (contains? known false) (some #(contains? known (- %)) known))))
 
+(defn- probe-literals! [compiled search groups run! equal-lits]
+  (let [lits (into [] (comp cat (remove true?) (distinct)) groups)]
+    (if (contradictory? lits)
+      {:status :unsat}
+      (run! compiled search lits equal-lits))))
+
 (defn- probe! [{:keys [compiled adapter] :as ctx} assumptions run! equal-lits]
   (try
     (if-let [search (search-for! ctx)]
-      (let [translate (:translate adapter)
-            lits (into [] (comp (mapcat #(translate compiled search %))
-                                (remove true?) (distinct))
-                       assumptions)]
-        (if (contradictory? lits)
-          {:status :unsat}
-          (run! compiled search lits equal-lits)))
+      (let [translate (:translate adapter)]
+        (probe-literals! compiled search (map #(translate compiled search %) assumptions)
+                         run! equal-lits))
       {:status :unsat})
     (catch Throwable e
       ;; An interrupted clause definition or failed backend call must
@@ -168,19 +170,34 @@
           (assoc (dissoc core :indices) :labels [])
           indices))
 
-(defn- subset-items [items removed embedded-declarations]
-  (keep-indexed (fn [i item]
-                  (if (contains? removed i)
-                    (when embedded-declarations (embedded-declarations item))
-                    item))
-                items))
+(defn- subset-items [items removed switches embedded-declarations]
+  (into []
+        (mapcat (fn [i]
+                  (let [item (nth items i)]
+                    (cond
+                      (contains? removed i)
+                      (when-let [decls (and embedded-declarations (embedded-declarations item))]
+                        [decls])
+                      (contains? switches i) (:post (get switches i))
+                      :else [item]))))
+        (range (count items))))
 
-(defn- check-subset! [{:keys [adapter compiled build close!]} items opts run! expired?]
+(defn formula-switch
+  "Use a plain literal directly. Otherwise a fresh, private Boolean enables
+   the formula. Omitting its assumption lets the solver disable the formula."
+  [{:keys [user-bools]} form]
+  (if (or (boolean? form)
+          (contains? user-bools (if (sat/not? form) (:literal form) form)))
+    {:assume form}
+    (let [gate (Object.)]
+      {:assume gate :post [(sat/IMP gate form)]})))
+
+(defn- check-subset! [{:keys [adapter build close!]} items opts run! expired?]
   ;; Recompile from scratch to undo domain tightening. Keep implicit Boolean
   ;; keys available to arithmetic even when their defining formula is gone.
   (if (expired?)
     :timeout
-    (let [other ((:compile adapter) items (assoc opts ::background-bools (:user-bools compiled)))]
+    (let [other ((:compile adapter) items opts)]
       (if (expired?)
         :timeout
         (if-let [search (build other)]
@@ -188,25 +205,95 @@
                (finally (close! search)))
           :unsat)))))
 
+(defn- shrink [indices removed check!]
+  ;; Grow the batch during a run of redundant constraints. An UNSAT result
+  ;; proves every deletion in the batch. A SAT result proves necessity only
+  ;; for a singleton, so retry a smaller prefix before moving past it.
+  (loop [todo (seq indices) removed removed size 1]
+    (if todo
+      (let [batch (take size todo)
+            n (count batch)
+            omit (into removed batch)]
+        (case (check! omit)
+          :timeout {:removed removed :complete? false}
+          :unsat (recur (nthnext todo n) omit (* 2 n))
+          :sat (if (= n 1)
+                 (recur (next todo) removed 1)
+                 (recur todo removed (quot n 2)))))
+      {:removed removed :complete? true})))
+
+(defn- compile-switched [{:keys [compiled adapter]} items opts]
+  ;; Reification can require a different encoding or a PB engine. If the
+  ;; guarded version is unsupported, keep using exact unguarded subsets.
+  (try
+    (let [other ((:compile adapter) items opts)]
+      (when-not (and (:solver-fn opts) (seq (get-in other [:ir :pbs]))
+                     (empty? (get-in compiled [:ir :pbs])))
+        other))
+    (catch clojure.lang.ExceptionInfo _ nil)
+    (catch UnsupportedOperationException _ nil)
+    (catch ArithmeticException _ nil)))
+
+(defn- shrink-switched
+  [{:keys [adapter build close!] :as ctx} items opts switches indices removed run! expired?]
+  (let [timeout {:removed removed :complete? false}
+        problem (when-not (expired?)
+                  (compile-switched ctx
+                    (subset-items items removed switches (:embedded-declarations adapter))
+                    opts))]
+    (cond
+      (expired?) timeout
+      (nil? problem) nil
+      :else
+      (if-let [search (build problem)]
+        (try
+          ;; Translate once per occurrence. A single FD or BV comparison can
+          ;; require several literals, and distinct occurrences can share them.
+          (let [translate (:translate adapter)
+                groups (into {} (for [[i {:keys [assume]}] switches :while (not (expired?))]
+                                  [i (if (boolean? assume) [assume]
+                                       (translate problem search assume))]))]
+            (shrink indices removed
+                    (fn [omit]
+                      (if (expired?)
+                        :timeout
+                        (:status (probe-literals! problem search
+                                   (map groups (remove omit indices)) run! nil))))))
+          (finally (close! search)))
+        ;; Even with every switch off the fixed background contradicts itself.
+        {:removed (into removed indices) :complete? true}))))
+
 (defn- explain-unsat
   "Only a standalone solve supplies the original items. Keep the last
    proven inconsistent subset if a removal check times out."
-  [{:keys [adapter] :as ctx} {:keys [items opts]} all? run! expired?]
+  [{:keys [adapter compiled] :as ctx} {:keys [items opts]} all? run! expired?]
   ;; Positions distinguish equal constraints generated from the same form.
   (let [candidate? (if all? #(not (satisfies? sat/IDeclaration %)) sat/labeled?)
         indices (into [] (keep-indexed #(when (candidate? %2) %1)) items)
-        result (fn [removed complete?]
-                 (describe-core items {:indices (filterv (complement removed) indices)
-                                       :assumptions [] :completed-shrinking? complete?}))]
-    (loop [todo (seq indices) removed #{}]
-      (if-let [i (first todo)]
-        (let [omit (conj removed i)
-              remaining (subset-items items omit (:embedded-declarations adapter))]
-          (case (check-subset! ctx remaining opts run! expired?)
-            :timeout (result removed false)
-            :unsat (recur (next todo) omit)
-            :sat (recur (next todo) removed)))
-        (result removed true)))))
+        opts (assoc opts ::background-bools (:user-bools compiled))
+        check! (fn [omit]
+                 (check-subset! ctx (subset-items items omit nil (:embedded-declarations adapter))
+                                opts run! expired?))
+        switches (when (and (> (count indices) 1) (not (expired?)))
+                   (let [switch ((:core-switch adapter) compiled opts)]
+                     (into {} (for [i indices :while (not (expired?))
+                                    :let [x (nth items i)
+                                          plan (switch (if (sat/labeled? x) (:constraint x) x))]
+                                    :when plan]
+                                [i plan]))))
+        ;; Settle non-reifiable items first. Once removing one is SAT, removing
+        ;; more constraints cannot make it UNSAT. The survivors can stay fixed.
+        result (if (< (count switches) 2)
+                 (shrink indices #{} check!)
+                 (let [fixed (shrink (remove switches indices) #{} check!)
+                       remaining (filterv switches indices)]
+                   (if (:complete? fixed)
+                     (or (shrink-switched ctx items opts switches remaining (:removed fixed)
+                                          run! expired?)
+                         (shrink remaining (:removed fixed) check!))
+                     fixed)))]
+    (describe-core items {:indices (filterv (complement (:removed result)) indices)
+                          :assumptions [] :completed-shrinking? (:complete? result)})))
 
 ;; Bound the size of each retained change clause when few values change at
 ;; once. A counterexample can still settle variables outside the batch.
@@ -277,6 +364,9 @@
                            #(with-random @(:search ctx) (fn [] (probe nil)))
                            probe))
         core (when (and core-input (= :unsat (:status initial)))
+               ;; This standalone solve will never query the original solver
+               ;; again. Release it before building the temporary one.
+               (release-search! ctx)
                (explain-unsat ctx core-input (= :unsat-core-all-constraints return)
                               search! expired?))
         report-stats (merge (if (:unsat? stats)

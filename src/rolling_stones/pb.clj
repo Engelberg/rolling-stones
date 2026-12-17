@@ -2599,8 +2599,37 @@
     (when-not (contains? user-bools id)
       (throw (ex-info "Unknown integer variable in session assumptions" {:key id :assumption a})))))
 
+(defn- guarded-integer-bound [form gate]
+  ;; Normalize first so a negative coefficient or a complemented literal
+  ;; cannot invalidate the guard. Both halves of an equality use one gate.
+  (let [pbc (if (pb-constraint? form)
+              form
+              (sat/->PBConstraint ({:at-most :<= :at-least :>= :exactly :=} (:type form))
+                                  (mapv #(vector 1 %) (:literals form)) (:n form)))
+        bounds (normalize-pb-constraint pbc int-var-fn int-neg?-fn int-negate-fn)]
+    (case bounds
+      :tautology {:assume true}
+      :contradiction {:assume false}
+      {:assume gate
+       :post (mapv (fn [{:keys [terms rhs]}]
+                     (sat/->PBConstraint :>= (conj terms [rhs (- gate)]) rhs))
+                   bounds)})))
+
+(defn- integer-core-switch [compiled _]
+  (let [last-id (volatile! (reduce max 0 (:user-bools compiled)))]
+    (fn [form]
+      (cond
+        (and (not (sat/constraint? form)) (empty? form)) {:assume false}
+        (and (not (sat/constraint? form)) (nil? (next form))) {:assume (first form)}
+        (clojure.core/< @last-id Integer/MAX_VALUE)
+        (let [gate (vswap! last-id inc)]
+          (if (sat/constraint? form)
+            (guarded-integer-bound form gate)
+            {:assume gate :post [(into [(- gate)] form)]}))))))
+
 (def ^:private integer-adapter
   {:items (fn [items _] items)
+   :core-switch integer-core-switch
    :compile integer-compile
    :variables (constantly nil)
    :literal-key int-var-fn
@@ -2878,8 +2907,19 @@
         mapped (compiled->int-ir compiled obj)]
     (assoc mapped :user-bools (:user-bools compiled) :unsat? (:unsat? (:ir mapped)))))
 
+(defn- symbolic-core-switch [compiled {:keys [formula-mode?]}]
+  (fn [form]
+    (if (and (not formula-mode?) (or (sequential? form) (set? form)))
+      (cond
+        (empty? form) {:assume false}
+        (nil? (next form)) (session/formula-switch compiled (first form))
+        :else (let [gate (Object.)]
+                {:assume gate :post [(into [(sat/! gate)] form)]}))
+      (session/formula-switch compiled form))))
+
 (def ^:private symbolic-adapter
   {:items (fn [items opts] (normalize-symbolic-items items (:formula-mode? opts)))
+   :core-switch symbolic-core-switch
    :compile symbolic-compile
    :variables (constantly nil)
    :literal-key (fn [l] (if (sat/not? l) (:literal l) l))
