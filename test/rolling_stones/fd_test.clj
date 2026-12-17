@@ -118,10 +118,16 @@
                          (fd/= (fd/scalar-product [[2 :x] [-3 :y]]) 1)])]
       (is (= {:x -4 :y -3} sol)))))
 
-(deftest vector-key-clause-preprocessing-test
-  (let [a [:edge 0] b [:edge 1]
-        same [(OR a (! b)) (OR (! a) b)]]
-    (testing "Vector keys and their negations are still subject to domain checks"
+(deftest boolean-clause-preprocessing-test
+  (testing "Only known Boolean keys and their single negations take the shortcut"
+    (let [k (->CustomFDKey :flag)]
+      (with-bindings {#'fd/*known-bool-vars* #{:a 'b k [:edge 0]}}
+        (is (#'fd/simple-boolean-clause? (OR :a (! 'b) (! k) [:edge 0])))
+        (is (not (#'fd/simple-boolean-clause? (OR :a (! :unknown)))))
+        (is (not (#'fd/simple-boolean-clause? (OR k (AND :a 'b))))))))
+  (doseq [[a b] [[[:edge 0] [:edge 1]] [:a 'b] [(->CustomFDKey :a) "b"]]
+          :let [same [(OR a (! b)) (OR (! a) b)]]]
+    (testing "Boolean keys and their negations are still subject to domain checks"
       (is (= #{{a true b true} {a false b false}} (set (fd/solutions same))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"both an FD integer variable and a Boolean"
                             (fd/solve [(fd/in b 0 1) (OR a (! b))]))))

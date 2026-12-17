@@ -4639,13 +4639,13 @@
                 [dm cs1]))
             [dm cs]))))))
 
-(defn- simple-vector-clause? [c]
+(defn- simple-boolean-clause? [c]
   ;; Called after Boolean key collection and the FD collision check. A single
   ;; negation of a known key cannot introduce auxiliary variables or guards.
   (and (sat/or? c)
        (every? (fn [lit]
                  (let [k (if (sat/not? lit) (:literal lit) lit)]
-                   (and (vector? k) (contains? *known-bool-vars* k))))
+                   (contains? *known-bool-vars* k)))
                (:literals c))))
 
 (defn- append-constraints! [cs more]
@@ -4656,7 +4656,7 @@
     (loop [i 0 dm domains cs (transient [])]
       (if (clojure.core/< i n)
         (let [c (clojure.core/nth constraints i)]
-          (if (simple-vector-clause? c)
+          (if (simple-boolean-clause? c)
             (recur (inc i) dm (conj! cs (sat/->Or (vec (:literals c)))))
             (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd fresh-aux-bool)]
               (recur (inc i) dm' (-> (conj! cs c')
