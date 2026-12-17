@@ -371,7 +371,6 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
 * Retrieving statistics about the solving process
   + Call clojure.core's [`meta`](#conjunctive-normal-form) on any solution
   + Call solver with `:return :solution-report`
-  + Call `stats` on the model for information model's variables and clauses
 * Return value of nil indicates no solution
 * [Incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving)
   + `open-session`, `open-symbolic-cnf-session`, `open-symbolic-formula-session`, `session?`
@@ -397,7 +396,7 @@ The rolling-stones.fd namespace (fd stands for "finite domain") is the home for 
 
 As with the other rolling-stones functions, variables in `fd` can be represented by almost any Clojure data. Most commonly, your variables will be keywords (e.g., `:x`), symbols (e.g., `'x`), coordinates (e.g., `[5 7]`), or vectors representing subscripted variables (e.g., `[:a 1]` denoting `a_1`).
 
-> **Reserved variable keys:** Numbers, booleans (`true`/`false`), `nil`, and rolling-stones formula, expression, or constraint records cannot be declared as `fd` variable keys, because integers denote numeric constants in arithmetic expressions and booleans denote logical constants. For integer-indexed variables, use keywords or tagged vectors such as `[:x 1]`. Also, a given key cannot be used as both an FD integer variable and a Boolean variable in the same model.
+Some things you can't use as variable names: numbers, Booleans (`true`/`false`), `nil`, and rolling-stones formula, expression, or constraint records
 
 To solve a constraint programming problem, you'll be creating a collection of *declarative constraints* as data, and then passing that collection of constraints to `fd/solve` or `fd/solutions`, which are rolling-stones' most sophisticated solvers. They process symbolic formulas similarly to `sat/solve-symbolic-formula` and `sat/solutions-symbolic-formula`, respectively, but they can handle constraints on integer variables as well as Booleans.
 
@@ -420,13 +419,6 @@ A simple example (find all pairs of integers 1 to 5 that sum to 7):
 ```
 
 Notice that the solver returns maps from the variables to their solved values. These comparators and operators handle nested expressions and any mix of variables and integer values. For example, if you wanted to express the constraint of `2*x + y = 8`, you'd write that as `(fd/= (fd/+ (fd/* 2 :x) :y) 8)`.
-
-> **Partial operations (`fd/quot`, `fd/rem`, `fd/mod`, `fd/pow`, `fd/nth`):** At top level (or inside a raw arithmetic optimization objective or non-reifiable global constraint), partial operations require valid operands — nonzero divisors for `quot`/`rem`/`mod`, non-negative exponents for `pow`, and in-bounds indices for `nth`. When a partial operation appears inside a Boolean connective such as `IMP`, `OR`, `IF-ELSE`, or `NOT`, or inside a Boolean formula converted to 0/1 (implicitly or via `fd/bool->int`), its definedness condition is scoped to the enclosing atomic FD relation (relational semantics: an undefined relation evaluates to `false` / `0`), so guards protect partial operations as expected:
-> ```clojure
-> => (fd/solutions [(fd/in :x 0 1)
->                   (IMP (fd/!= :x 0) (fd/= (fd/quot 1 :x) 1))])
-> ({:x 0} {:x 1})
-> ```
 
 ### Booleans as integer variables
 
@@ -503,7 +495,7 @@ When working with Boolean variables and comparator outputs in fd's solvers, all 
 
 ### Conditional arithmetic expressions
 
-Another useful mix of integer and Boolean expressions shows up in `fd/if-else` which makes conditional arithmetic constraints possible.
+Another useful mix of integer and Boolean expressions can be seen in `fd/if-else`, which makes conditional arithmetic constraints possible.
 
 `(fd/if-else test then-expr else-expr)` constructs an integer expression whose value depends on whether `test` is true or false. The test can be a Boolean variable, a Boolean constant, or any reifiable formula. Both branches can be arbitrary FD arithmetic expressions.
 
@@ -1440,7 +1432,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
               (NOT (fd/lex<= [:a :b] [:c :d]))])
 {:a 1, :b 1, :c 0, :d 1}
 
-;; Reifying a constraint inside an implication
+;; Reification example: a constraint inside an implication
 => (fd/solutions [(fd/in :x 1 3)
                   (fd/bool :restricted)
                   (IMP :restricted (fd/member :x #{1 3}))])
@@ -1495,7 +1487,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 
 ## AI Disclosure
 
-Version 2.0 was primarily written by Gemini Neon, with design direction from me.
+Version 2.0 was primarily written by Gemini Neon, with design direction from me. Incremental solving and unsatisfiable core features were primarily written by Astra 6.3.
 Version 1.0.3 is the most recent version written without the use of AI.
 
 ## Acknowledgements
