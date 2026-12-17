@@ -3,7 +3,7 @@
   (:require [better-cond.core :as b]
             [rolling-stones.sat :as sat]
             [rolling-stones.session :as session])
-  (:import [clojure.lang IPersistentVector]
+  (:import [clojure.lang IPersistentVector ITransientMap]
            [java.math BigInteger]
            [java.util BitSet TreeSet]
            [org.sat4j.core Vec VecInt]
@@ -18,7 +18,7 @@
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
            [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]
            [org.sat4j.tools ManyCore]
-           [rolling_stones.sat PBConstraint]))
+           [rolling_stones.sat Not PBConstraint]))
 
 ;; ---------------------------------------------------------------------------
 ;; Data types
@@ -2784,42 +2784,55 @@
 ;; Symbolic PB & Formula compilation -> Integer IR
 ;; ---------------------------------------------------------------------------
 
-(defn- collect-symbolic-vars [compiled obj-terms]
-  (let [seen (volatile! (transient #{}))
-        order (volatile! (transient []))
-        add-var! (fn [v]
-                   (let [s @seen]
-                     (when-not (contains? s v)
-                       (vreset! seen (conj! s v))
-                       (vreset! order (conj! @order v)))))
-        add-lit! (fn [l]
-                   (add-var! (if (sat/not? l) (:literal l) l)))]
-    (doseq [cl (:clauses compiled)]
-      (if (vector? cl)
-        (let [n (count cl)]
-          (dotimes [i n] (add-lit! (nth cl i))))
-        (doseq [l cl] (add-lit! l))))
-    (doseq [c (:cards compiled)]
-      (doseq [l (:literals c)] (add-lit! l)))
-    (doseq [pb (:pbs compiled)]
-      (doseq [[_ l] (:terms pb)] (add-lit! l)))
-    (doseq [[_ l] obj-terms] (add-lit! l))
-    (doseq [v (:extra-vars compiled)] (add-lit! v))
-    (doseq [v (:user-bools compiled)] (add-lit! v))
-    (persistent! @order)))
+(defn- encode-clause [encode! ^IPersistentVector clause]
+  (if (vector? clause)
+    (let [n (.count clause)]
+      ;; Most generated clauses are short. Build those vectors directly to
+      ;; avoid allocating a transient vector for every clause.
+      (case n
+        0 []
+        1 [(encode! (.nth clause 0))]
+        2 [(encode! (.nth clause 0)) (encode! (.nth clause 1))]
+        3 [(encode! (.nth clause 0)) (encode! (.nth clause 1)) (encode! (.nth clause 2))]
+        4 [(encode! (.nth clause 0)) (encode! (.nth clause 1))
+           (encode! (.nth clause 2)) (encode! (.nth clause 3))]
+        (loop [i 0 acc (transient [])]
+          (if (< i n)
+            (recur (inc i) (conj! acc (encode! (.nth clause i))))
+            (persistent! acc)))))
+    (mapv encode! clause)))
 
 (defn compiled->int-ir
   "Experimental. Map a finalized symbolic compilation result (plus optional symbolic objective terms)
    into an integer-level IR with bidirectional transforms."
   ([compiled] (compiled->int-ir compiled nil))
   ([compiled obj-spec]
-   (b/cond
-     (:unsat? compiled) {:ir {:unsat? true}}
-     :let [vars (collect-symbolic-vars compiled (:terms obj-spec))
-           sym->int-map (persistent!
-                          (reduce-kv (fn [m i v] (assoc! m v (inc i)))
-                                     (transient {})
-                                     vars))
+   (if (:unsat? compiled)
+     {:ir {:unsat? true}}
+     (let [ids (volatile! (transient {}))
+           order (volatile! (transient []))
+           encode! (fn [l]
+                     (let [neg (instance? Not l)
+                           v (if neg (.-literal ^Not l) l)
+                           ^ITransientMap m @ids
+                           id (or (.valAt m v)
+                                  (let [i (inc (.count m))]
+                                    (vreset! ids (assoc! m v i))
+                                    (vswap! order conj! v)
+                                    i))]
+                       (if neg (- (int id)) (int id))))
+           encode-terms! (fn [terms]
+                           (mapv (fn [[c l]] [c (encode! l)]) terms))
+           ;; First occurrence determines the ID. Keep this traversal order,
+           ;; including variables that survived only in the compiler's metadata.
+           int-clauses (mapv #(encode-clause encode! %) (:clauses compiled))
+           int-cards (mapv (fn [c] (update c :literals #(mapv encode! %))) (:cards compiled))
+           int-pbs (mapv #(update % :terms encode-terms!) (:pbs compiled))
+           int-obj (when obj-spec (update obj-spec :terms encode-terms!))
+           _ (doseq [v (:extra-vars compiled)] (encode! v))
+           _ (doseq [v (:user-bools compiled)] (encode! v))
+           vars (persistent! @order)
+           sym->int-map (persistent! @ids)
            lit->int (fn [l]
                       (if (sat/not? l)
                         (- (int (sym->int-map (:literal l))))
@@ -2828,34 +2841,18 @@
                       (let [i (int i)]
                         (if (neg? i)
                           (sat/! (vars (dec (- i))))
-                          (vars (dec i)))))
-           int-clauses (mapv (fn [cl]
-                               (if (vector? cl)
-                                 (let [n (count cl)]
-                                   (loop [i 0 acc (transient [])]
-                                     (if (clojure.core/< i n)
-                                       (recur (inc i) (conj! acc (lit->int (nth cl i))))
-                                       (persistent! acc))))
-                                 (mapv lit->int cl)))
-                             (:clauses compiled))
-           int-cards (mapv (fn [c] (update c :literals #(mapv lit->int %))) (:cards compiled))
-           int-pbs (mapv (fn [pb]
-                           (assoc pb :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms pb))))
-                         (:pbs compiled))
-           int-obj (when obj-spec
-                     (assoc obj-spec
-                            :terms (mapv (fn [[c l]] [c (lit->int l)]) (:terms obj-spec))))]
-     {:ir {:unsat? false
-           :num-vars (count vars)
-           :model-vars (vec (range 1 (inc (count vars))))
-           :clauses int-clauses
-           :cards int-cards
-           :pbs int-pbs}
-      :vars vars
-      :sym->int sym->int-map
-      :lit->int lit->int
-      :int->lit int->lit
-      :int-obj int-obj})))
+                          (vars (dec i)))))]
+       {:ir {:unsat? false
+             :num-vars (count vars)
+             :model-vars (vec (range 1 (inc (count vars))))
+             :clauses int-clauses
+             :cards int-cards
+             :pbs int-pbs}
+        :vars vars
+        :sym->int sym->int-map
+        :lit->int lit->int
+        :int->lit int->lit
+        :int-obj int-obj}))))
 
 (defn- symbolic-pb-item?
   "Is this item a structured formula/constraint rather than a raw CNF clause vector?"

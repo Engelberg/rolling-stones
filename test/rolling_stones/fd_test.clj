@@ -118,6 +118,25 @@
                          (fd/= (fd/scalar-product [[2 :x] [-3 :y]]) 1)])]
       (is (= {:x -4 :y -3} sol)))))
 
+(deftest vector-key-clause-preprocessing-test
+  (let [a [:edge 0] b [:edge 1]
+        same [(OR a (! b)) (OR (! a) b)]]
+    (testing "Vector keys and their negations are still subject to domain checks"
+      (is (= #{{a true b true} {a false b false}} (set (fd/solutions same))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"both an FD integer variable and a Boolean"
+                            (fd/solve [(fd/in b 0 1) (OR a (! b))]))))
+    (testing "A mixed disjunction keeps a partial operation guarded"
+      (let [model (into same [(fd/in :x 0 1) (OR a (fd/= (fd/quot 2 :x) 2))])]
+        (is (= #{{a true b true :x 0} {a true b true :x 1} {a false b false :x 1}}
+               (set (fd/solutions model))))))
+    (testing "Auxiliaries from tables, elements and the objective survive both passes"
+      (let [model (into same [a (fd/in :x 0 2) (fd/in :y 0 3)
+                              (fd/table-in [(fd/+ :x 1)] [[1] [2]])
+                              (fd/element (fd/+ :x 1) [1 3] (fd/+ :y 1) {:base 1})])]
+        (is (= #{{a true b true :x 0 :y 0} {a true b true :x 1 :y 2}}
+               (set (fd/solutions model))))
+        (is (= {a true b true :x 1 :y 2} (fd/solve model {:maximize (fd/* :x :y)})))))))
+
 (deftest reified-relations-and-hybrid-logic-test
   (testing "Hybrid Boolean + cardinality + FD arithmetic example (§3.3)"
     (let [constraints [(fd/in :x 0 10)

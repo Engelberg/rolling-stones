@@ -127,6 +127,34 @@
       (is (= 3 (:objective (meta sol))))
       (is (true? (:optimal? (meta sol)))))))
 
+(deftest symbolic-id-translation-test
+  (testing "First occurrence determines the ID across all literal sources"
+    (let [compiled {:clauses [[] [(! [:a 1])] [[:a 1N] :b] [:c (! :b) :d]
+                              [:e :d :c :e] [:f :g (! :f) :h :i] (list :j (! :i))]
+                    :cards [(at-most 1 [:c (! :k)])]
+                    :pbs [(pb/>= [[5 :l] [3 (! :j)]] 3)]
+                    :extra-vars [:m :extra]
+                    :user-bools [:b :user]}
+          obj {:sense :min :terms [[9 (! :m)] [2 :l]] :offset 3}
+          {:keys [ir vars sym->int lit->int int->lit int-obj]} (pb/compiled->int-ir compiled obj)
+          expected [[:a 1] :b :c :d :e :f :g :h :i :j :k :l :m :extra :user]]
+      (is (= expected vars))
+      (is (= (zipmap expected (range 1 16)) sym->int))
+      (is (= {:unsat? false :num-vars 15 :model-vars (vec (range 1 16))
+              :clauses [[] [-1] [1 2] [3 -2 4] [5 4 3 5] [6 7 -6 8 9] [10 -9]]
+              :cards [(at-most 1 [3 -11])]
+              :pbs [(pb/>= [[5 12] [3 -10]] 3)]}
+             ir))
+      (is (= (assoc obj :terms [[9 -13] [2 12]]) int-obj))
+      (doseq [[v id] sym->int]
+        (is (= [v (! v)] (mapv int->lit [id (- id)])))
+        (is (= [id (- id)] (mapv lit->int [v (! v)]))))))
+  (testing "Variables from tautologies and objectives alone still reach the solver"
+    (is (= #{[:a] [(! :a)]} (set (pb/solutions-symbolic-pb [[:a (! :a)]]))))
+    (is (= [:a (! :cost)] (pb/solve-symbolic-pb [[:a]] {:minimize [[1 :cost]]})))
+    (is (= [:a :cost] (pb/solve-symbolic-pb [[:a]] {:maximize [[1 :cost]]}))))
+  (is (= {:ir {:unsat? true}} (pb/compiled->int-ir {:unsat? true}))))
+
 (deftest symbolic-pb-and-optimization-test
   (testing "Symbolic PB constraints and optimization with arbitrary Clojure keys"
     (let [sol (pb/solve-symbolic-pb

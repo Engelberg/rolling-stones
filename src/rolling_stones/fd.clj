@@ -4639,6 +4639,34 @@
                 [dm cs1]))
             [dm cs]))))))
 
+(defn- simple-vector-clause? [c]
+  ;; Called after Boolean key collection and the FD collision check. A single
+  ;; negation of a known key cannot introduce auxiliary variables or guards.
+  (and (sat/or? c)
+       (every? (fn [lit]
+                 (let [k (if (sat/not? lit) (:literal lit) lit)]
+                   (and (vector? k) (contains? *known-bool-vars* k))))
+               (:literals c))))
+
+(defn- append-constraints! [cs more]
+  (if (seq more) (reduce conj! cs more) cs))
+
+(defn- desugar-constraints [constraints domains obj-expr fresh-aux-fd fresh-aux-bool]
+  (let [n (clojure.core/count constraints)]
+    (loop [i 0 dm domains cs (transient [])]
+      (if (clojure.core/< i n)
+        (let [c (clojure.core/nth constraints i)]
+          (if (simple-vector-clause? c)
+            (recur (inc i) dm (conj! cs (sat/->Or (vec (:literals c)))))
+            (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd fresh-aux-bool)]
+              (recur (inc i) dm' (-> (conj! cs c')
+                                     (append-constraints! extra)
+                                     (append-constraints! defs))))))
+        (if (some? obj-expr)
+          (let [[obj' dm' extra defs] (desugar-expr-node obj-expr dm fresh-aux-fd fresh-aux-bool true)]
+            [obj' dm' (-> cs (append-constraints! extra) (append-constraints! defs) persistent!)])
+          [nil dm (persistent! cs)])))))
+
 (defn- preprocess-stage1
   "Collect domains, validate bool/FD key disjointness, desugar non-linear expressions
    (min-of/max-of/abs/mul/quot/rem/mod/pow), expand Phase 4 graph/circuit/regular globals,
@@ -4731,17 +4759,8 @@
                                 [v (assoc domains v {:dom dom :encoding-hint hint :user? false})])))
               fresh-aux-bool (fn []
                                (pb/->AuxVar [:fd-g (vswap! aux-bool-ctr inc)]))
-              [doms-nl cs-nl]
-              (reduce (fn [[dm cs] c]
-                        (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd fresh-aux-bool)]
-                          [dm' (into (into (conj cs c') extra) defs)]))
-                      [init-domains []]
-                      constraints)
               [obj-expr' doms-nl cs-nl]
-              (if (some? obj-expr)
-                (let [[oe' dm' extra defs] (desugar-expr-node obj-expr doms-nl fresh-aux-fd fresh-aux-bool true)]
-                  [oe' dm' (into (into cs-nl extra) defs)])
-                [nil doms-nl cs-nl])
+              (desugar-constraints constraints init-domains obj-expr fresh-aux-fd fresh-aux-bool)
 
               ;; 3b. Desugar compound expressions inside table-in / element idx into auxiliary FD vars
               [domains0 constraints0]
@@ -4761,7 +4780,7 @@
                                   [dm2 (conj es av) (conj ecs (->FDRel := av e))])))
                             [doms [] []]
                             (:exprs c))]
-                      [doms' (into (conj cs (assoc c :exprs new-exprs)) extra-cs)])
+                      [doms' (append-constraints! (conj! cs (assoc c :exprs new-exprs)) extra-cs)])
 
                     (instance? FDElement c)
                     (let [idx (:idx c)
@@ -4782,14 +4801,14 @@
                                   [lo hi] (check-long-bounds lo hi "fd/element")
                                   [av dm2] (fresh-aux-fd (dom-from-range lo hi) doms')]
                               [dm2 av (conj extra1 (->FDRel := av val))]))]
-                      [doms'' (into (conj cs (assoc c :idx idx' :val val')) extra2)])
+                      [doms'' (append-constraints! (conj! cs (assoc c :idx idx' :val val')) extra2)])
 
-                    :else [doms (conj cs c)]))
-                [doms-nl []]
+                    :else [doms (conj! cs c)]))
+                [doms-nl (transient [])]
                 cs-nl)
 
               ;; 4a. First unary bound & domain preprocessing pass (tightens domains before Phase 4!)
-              pass1 (preprocess-pass constraints0 domains0)]
+              pass1 (preprocess-pass (persistent! constraints0) domains0)]
         (or (:unsat? pass1)
             (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) (:domains pass1)))
         unsat-result
