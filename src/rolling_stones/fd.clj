@@ -256,6 +256,8 @@
 (defrecord FDNth [coll idx base])
 (defrecord FDArgMax [exprs base])
 (defrecord FDArgMin [exprs base])
+(defrecord FDCountExpr [exprs val])
+(defrecord FDNValueExpr [exprs])
 
 (defn fd-expr?
   "Returns true if x is an FD arithmetic expression record."
@@ -276,7 +278,9 @@
       (instance? FDAbs x)
       (instance? FDNth x)
       (instance? FDArgMax x)
-      (instance? FDArgMin x)))
+      (instance? FDArgMin x)
+      (instance? FDCountExpr x)
+      (instance? FDNValueExpr x)))
 
 (defn +
   "Sum of zero or more FD expressions / integers."
@@ -589,6 +593,12 @@
 (defmethod sat/diagnostic-form FDAllDifferent [{:keys [exprs except-zero?]}]
   (list (if except-zero? 'fd/all-different-except-0 'fd/all-different) (expression-forms exprs)))
 
+(defmethod sat/diagnostic-form FDCountExpr [{:keys [exprs val]}]
+  (list 'fd/count (expression-forms exprs) (sat/diagnostic-form val)))
+
+(defmethod sat/diagnostic-form FDNValueExpr [{:keys [exprs]}]
+  (list 'fd/nvalue (expression-forms exprs)))
+
 (defmethod sat/diagnostic-form FDCount [{:keys [exprs val cnt]}]
   (list 'fd/count (expression-forms exprs) (sat/diagnostic-form val) (sat/diagnostic-form cnt)))
 
@@ -612,10 +622,15 @@
   (->FDAllDifferent (vec exprs) true))
 
 (defn count
-  "Global constraint: the number of elements in exprs equal to val equals cnt.
-   val and cnt may be integer constants or FD variables/expressions."
-  [exprs val cnt]
-  (->FDCount (vec exprs) val cnt))
+  "Count occurrences of `val` in `exprs`.
+   - 2-arg `(fd/count exprs val)`: FD expression equal to the number of elements in `exprs`
+     equal to `val` (usable in arithmetic, inequalities, objectives, and reified formulas).
+   - 3-arg `(fd/count exprs val cnt)`: global constraint asserting that the count equals `cnt`.
+   `val` and `cnt` may be integer constants or FD variables/expressions."
+  ([exprs val]
+   (->FDCountExpr (vec exprs) val))
+  ([exprs val cnt]
+   (->FDCount (vec exprs) val cnt)))
 
 (defn cardinality
   "Cardinality constraint (GCC).
@@ -1576,10 +1591,16 @@
     (->FDRegular (vec exprs) start accept transitions)))
 
 (defn nvalue
-  "Global constraint: the number of distinct integer values taken by `exprs` equals `cnt`.
+  "Number of distinct integer values taken by `exprs`.
+   - 1-arg `(fd/nvalue exprs)`: FD expression equal to the number of distinct values in `exprs`
+     (usable in arithmetic, inequalities, objectives, and reified formulas).
+   - 2-arg `(fd/nvalue exprs cnt)`: global constraint asserting that the number of distinct
+     values equals `cnt`.
    `cnt` may be an integer constant or FD variable/expression."
-  [exprs cnt]
-  (->FDNValue (vec exprs) cnt))
+  ([exprs]
+   (->FDNValueExpr (vec exprs)))
+  ([exprs cnt]
+   (->FDNValue (vec exprs) cnt)))
 
 (defn assignment
   "Inverse permutation / channeling constraint: `xs[i] = j <=> ys[j] = i` (for 0-based indices).
@@ -1684,6 +1705,8 @@
   FDNth             (-library-node? [_] true)
   FDArgMax          (-library-node? [_] true)
   FDArgMin          (-library-node? [_] true)
+  FDCountExpr       (-library-node? [_] true)
+  FDNValueExpr      (-library-node? [_] true)
   FDRel             (-library-node? [_] true)
   FDMember          (-library-node? [_] true)
   FDAllDifferent    (-library-node? [_] true)
@@ -1759,7 +1782,8 @@
   (reify-formula [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this)))
 
 (doseq [cls [FDAdd FDNeg FDSub FDMul FDQuot FDRem FDMod FDPow
-             FDScalarProd FDBoolToInt FDIfElse FDMin FDMax FDAbs FDNth FDArgMax FDArgMin]]
+             FDScalarProd FDBoolToInt FDIfElse FDMin FDMax FDAbs FDNth FDArgMax FDArgMin
+             FDCountExpr FDNValueExpr]]
   (extend cls
     pb/IBooleanFormula
     {:post-formula  (fn [this _ctx _polarity] (reject-fd-expr-in-bool-pos! this))
@@ -1964,6 +1988,9 @@
     (instance? FDAbs x) (contains-partial-expr? (:expr x))
     (instance? FDArgMax x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDArgMin x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDCountExpr x) (or (boolean (some contains-partial-expr? (:exprs x)))
+                                  (contains-partial-expr? (:val x)))
+    (instance? FDNValueExpr x) (boolean (some contains-partial-expr? (:exprs x)))
     (instance? FDRel x) (or (contains-partial-expr? (:lhs x))
                             (contains-partial-expr? (:rhs x)))
     (instance? FDMember x) (contains-partial-expr? (:expr x))
@@ -2052,6 +2079,9 @@
                             (as-> a (collect-bool-vars-in-fd-arg (:idx x) a)))
     (instance? FDArgMax x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
     (instance? FDArgMin x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+    (instance? FDCountExpr x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+                                  (as-> a (collect-bool-vars-in-fd-arg (:val x) a)))
+    (instance? FDNValueExpr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
 
     (instance? FDRel x) (-> acc
                             (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
@@ -2815,6 +2845,85 @@
         (cse-put! ck [result defs])
         [result dm4 cs defs]))))
 
+(defn- build-nvalue-sum
+  "Build an FD linear sum of 0/1 indicator Booleans representing the number of distinct
+   values taken by `raw-exprs` (where each element is already desugared to a linear expr).
+   Uses value-based indicators for small union domains (<= 256) and O(k^2) first-occurrence
+   indicators for huge/binary domains.
+   Returns [sum-expr dm' extra-constraints]."
+  [raw-exprs dm fresh-aux-fd fresh-aux-bool]
+  (let [k (clojure.core/count raw-exprs)]
+    (cond
+      (zero? k) [0 dm []]
+      (clojure.core/= k 1)
+      (do (validate-folded-operand! (first raw-exprs) dm)
+          [1 dm []])
+      :else
+      (let [[exprs dm1 cs1]
+            (reduce (fn [[es d acc] e]
+                      (if (or (integer? e) (contains? d e))
+                        [(conj es e) d acc]
+                        (let [lin (flatten-linear-expr e d)
+                              cval (const-linear-val lin)]
+                          (if (some? cval)
+                            [(conj es cval) d acc]
+                            (let [[av d' ecs] (ensure-fd-var e d fresh-aux-fd)]
+                              [(conj es av) d' (into acc ecs)])))))
+                    [[] dm []]
+                    raw-exprs)
+            all-small? (every? (fn [e]
+                                 (or (integer? e)
+                                     (clojure.core/<= (dom-size (:dom (get dm1 e))) 128)))
+                               exprs)
+            union-vals (when all-small?
+                         (reduce (fn [s e]
+                                   (if (integer? e)
+                                     (conj s (long e))
+                                     (into s (dom-values (:dom (get dm1 e))))))
+                                 #{}
+                                 exprs))
+            use-value-enc? (and union-vals
+                                (clojure.core/<= (clojure.core/count union-vals) 256)
+                                (clojure.core/<= (clojure.core/count union-vals)
+                                                 (max 32 (clojure.core/* k (dec k)))))]
+        (if use-value-enc?
+          (let [[used-vars cs2]
+                (reduce (fn [[uvs acc] v]
+                          (let [v (long v)
+                                supporters (filterv (fn [e]
+                                                      (if (integer? e)
+                                                        (clojure.core/= (long e) v)
+                                                        (dom-contains? (:dom (get dm1 e)) v)))
+                                                    exprs)]
+                            (cond
+                              (empty? supporters) [uvs acc]
+                              (some integer? supporters) [(conj uvs true) acc]
+                              :else
+                              (let [u (fresh-aux-bool)]
+                                [(conj uvs u)
+                                 (conj acc (sat/IFF u (apply sat/OR (map #(->FDRel := % v) supporters))))]))))
+                        [[] cs1]
+                        (sort union-vals))]
+            [(cond
+               (empty? used-vars) 0
+               (every? true? used-vars) (clojure.core/count used-vars)
+               :else (->FDAdd (mapv ->FDBoolToInt used-vars)))
+             dm1
+             cs2])
+          ;; Large-domain O(k^2) first-occurrence encoding
+          (let [[first-vars cs2]
+                (reduce (fn [[fvs acc] i]
+                          (if (zero? i)
+                            [(conj fvs true) acc]
+                            (let [ei (clojure.core/nth exprs i)
+                                  f (fresh-aux-bool)]
+                              [(conj fvs f)
+                               (conj acc (sat/IFF f (apply sat/AND (for [j (range i)]
+                                                                     (->FDRel :!= ei (clojure.core/nth exprs j))))))])))
+                        [[] cs1]
+                        (range k))]
+            [(->FDAdd (mapv ->FDBoolToInt first-vars)) dm1 cs2]))))))
+
 (defn- desugar-expr-node
   "Recursively hoist FDMin, FDMax, FDAbs, nonlinear FDMul, FDQuot, FDRem, FDMod, FDPow,
    FDIfElse, FDNth, and FDArgMax/FDArgMin expressions into auxiliary FD variables with tight domains
@@ -3138,6 +3247,41 @@
                        all-cs (into (conj (into cs1 cs2) (->FDElement idx-v es' ext-v base))
                                     tie-cs)]
                    [(cse-put! ck idx-v) dm3 all-cs (into ds1 ds2)])))))
+
+         (instance? FDCountExpr node)
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)
+               [v' dm2 cs2 ds2] (desugar-arith (:val node) dm1 guarded?)
+               pre-cs (into cs1 cs2)
+               pre-ds (into ds1 ds2)]
+           (if (empty? es')
+             (do
+               (when-not (contains-partial-expr? (:val node))
+                 (validate-folded-operand! v' dm2))
+               [0 dm2 pre-cs pre-ds])
+             [(->FDAdd (mapv (fn [e] (->FDBoolToInt (->FDRel := e v'))) es'))
+              dm2 pre-cs pre-ds]))
+
+         (instance? FDNValueExpr node)
+         (let [es (:exprs node)
+               m (clojure.core/count es)]
+           (cond
+             (zero? m) [0 doms [] []]
+
+             (clojure.core/= m 1)
+             (let [expr (first es)]
+               (if (contains-partial-expr? expr)
+                 (let [[_ dm1 cs1 ds1] (desugar-arith expr doms guarded?)]
+                   [1 dm1 cs1 ds1])
+                 (do (validate-folded-operand! expr doms)
+                     [1 doms [] []])))
+
+             :else
+             (let [[es' dm1 cs1 ds1] (desugar-arith-seq es doms guarded?)
+                   ck [:nvalue (mapv #(flatten-linear-expr % dm1) es')]]
+               (if-let [cached (cse-get ck)]
+                 [cached dm1 cs1 ds1]
+                 (let [[sum-expr dm2 ncs] (build-nvalue-sum es' dm1 fresh-aux-fd fresh-aux-bool)]
+                   [(cse-put! ck sum-expr) dm2 (into cs1 ncs) ds1])))))
 
          ;; Linear arithmetic expressions
          (instance? FDAdd node)
@@ -4512,66 +4656,8 @@
    Uses value-based indicators for small union domains (<= 256) and O(k^2) first-occurrence
    indicators for huge/binary domains. Returns [dm' extra-constraints]."
   [^FDNValue c dm fresh-aux-fd fresh-aux-bool]
-  (let [raw-exprs (:exprs c)
-        cnt (:cnt c)
-        k (clojure.core/count raw-exprs)]
-    (if (zero? k)
-      [dm [(->FDRel := 0 cnt)]]
-      (let [[exprs dm1 cs1]
-            (reduce (fn [[es d acc] e]
-                      (if (or (integer? e) (contains? d e))
-                        [(conj es e) d acc]
-                        (let [[av d' ecs] (ensure-fd-var e d fresh-aux-fd)]
-                          [(conj es av) d' (into acc ecs)])))
-                    [[] dm []]
-                    raw-exprs)
-            all-small? (every? (fn [e]
-                                 (or (integer? e)
-                                     (clojure.core/<= (dom-size (:dom (get dm1 e))) 128)))
-                               exprs)
-            union-vals (when all-small?
-                         (reduce (fn [s e]
-                                   (if (integer? e)
-                                     (conj s (long e))
-                                     (into s (dom-values (:dom (get dm1 e))))))
-                                 #{}
-                                 exprs))
-            use-value-enc? (and union-vals
-                                (clojure.core/<= (clojure.core/count union-vals) 256)
-                                (clojure.core/<= (clojure.core/count union-vals)
-                                                 (max 32 (clojure.core/* k (dec k)))))]
-        (if use-value-enc?
-          (let [[used-vars cs2]
-                (reduce (fn [[uvs acc] v]
-                          (let [v (long v)
-                                supporters (filterv (fn [e]
-                                                      (if (integer? e)
-                                                        (clojure.core/= (long e) v)
-                                                        (dom-contains? (:dom (get dm1 e)) v)))
-                                                    exprs)]
-                            (cond
-                              (empty? supporters) [uvs acc]
-                              (some integer? supporters) [(conj uvs true) acc]
-                              :else
-                              (let [u (fresh-aux-bool)]
-                                [(conj uvs u)
-                                 (conj acc (sat/IFF u (apply sat/OR (map #(->FDRel := % v) supporters))))]))))
-                        [[] cs1]
-                        (sort union-vals))]
-            [dm1 (conj cs2 (->FDRel := (sum (map ->FDBoolToInt used-vars)) cnt))])
-          ;; Large-domain O(k^2) first-occurrence encoding
-          (let [[first-vars cs2]
-                (reduce (fn [[fvs acc] i]
-                          (if (zero? i)
-                            [(conj fvs true) acc]
-                            (let [ei (clojure.core/nth exprs i)
-                                  f (fresh-aux-bool)]
-                              [(conj fvs f)
-                               (conj acc (sat/IFF f (apply sat/AND (for [j (range i)]
-                                                                     (->FDRel :!= ei (clojure.core/nth exprs j))))))])))
-                        [[] cs1]
-                        (range k))]
-            [dm1 (conj cs2 (->FDRel := (sum (map ->FDBoolToInt first-vars)) cnt))]))))))
+  (let [[sum-expr dm1 cs] (build-nvalue-sum (:exprs c) dm fresh-aux-fd fresh-aux-bool)]
+    [dm1 (conj cs (->FDRel := sum-expr (:cnt c)))]))
 
 (defn- expand-assignment
   "Expand FDAssignment (xs[i] = base+j <=> ys[j] = base+i). Returns [dm' extra-constraints]."
@@ -4912,79 +4998,99 @@
     :else acc))
 
 (defn- analyze-var-usage
-  "Inspect constraints to determine which FD variables benefit from :direct and/or :order."
-  [constraints domains]
-  (letfn [(mark-one [m v tag]
-            (let [cur (get m v)]
-              (if (and cur (contains? cur tag))
-                m
-                (assoc m v (if cur (conj cur tag) #{tag})))))
-          (mark [m vs tag]
-            (reduce (fn [acc v] (mark-one acc v tag)) m vs))
-          (mark-expr [m expr tag]
-            (cond
-              (integer? expr) m
-              (contains? domains expr) (mark-one m expr tag)
-              (instance? FDAdd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
-              (instance? FDNeg expr) (mark-expr m (:expr expr) tag)
-              (instance? FDSub expr) (reduce #(mark-expr %1 %2 tag)
-                                             (mark-expr m (:lhs expr) tag)
-                                             (:rhs-exprs expr))
-              (instance? FDMul expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
-              (instance? FDScalarProd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
-              :else m))
-          (mark-exprs [m es tag]
-            (reduce #(mark-expr %1 %2 tag) m es))
-          (walk [m x]
-            (cond
-              (or (nil? x) (boolean? x) (integer? x)) m
-              (instance? FDRel x)
-              (let [op (:op x)
-                    tag (if (or (clojure.core/= op :=) (clojure.core/= op :!=)) :direct :order)]
-                (-> m (mark-expr (:lhs x) tag) (mark-expr (:rhs x) tag)))
-              (sat/not? x) (walk m (:literal x))
-              (sat/and? x) (reduce walk m (:literals x))
-              (sat/or? x)  (reduce walk m (:literals x))
-              (sat/imp? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-              (sat/iff? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-              (sat/xor? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
-              (pb/pb-constraint? x) (reduce (fn [acc [_ e]] (walk acc e)) m (:terms x))
-              (sat/constraint? x) (reduce walk m (:literals x))
-              (instance? FDBoolToInt x) (walk m (:expr x))
+  "Inspect constraints (and optional objective expression) to determine which FD variables
+   benefit from :direct and/or :order."
+  ([constraints domains] (analyze-var-usage constraints domains nil))
+  ([constraints domains obj-expr]
+   (letfn [(mark-one [m v tag]
+             (let [cur (get m v)]
+               (if (and cur (contains? cur tag))
+                 m
+                 (assoc m v (if cur (conj cur tag) #{tag})))))
+           (mark [m vs tag]
+             (reduce (fn [acc v] (mark-one acc v tag)) m vs))
+           (mark-expr [m expr tag]
+             (cond
+               (integer? expr) m
+               (contains? domains expr) (mark-one m expr tag)
+               (instance? FDAdd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+               (instance? FDNeg expr) (mark-expr m (:expr expr) tag)
+               (instance? FDSub expr) (reduce #(mark-expr %1 %2 tag)
+                                              (mark-expr m (:lhs expr) tag)
+                                              (:rhs-exprs expr))
+               (instance? FDMul expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+               (instance? FDScalarProd expr) (reduce #(mark-expr %1 %2 tag) m (:exprs expr))
+               (instance? FDBoolToInt expr) (walk m (:expr expr))
+               (boolean-formula-like? expr) (walk m expr)
+               :else m))
+           (walk-obj-bools [m expr]
+             (cond
+               (or (nil? expr) (integer? expr) (contains? domains expr)) m
+               (instance? FDAdd expr) (reduce walk-obj-bools m (:exprs expr))
+               (instance? FDNeg expr) (walk-obj-bools m (:expr expr))
+               (instance? FDSub expr) (reduce walk-obj-bools
+                                              (walk-obj-bools m (:lhs expr))
+                                              (:rhs-exprs expr))
+               (instance? FDMul expr) (reduce walk-obj-bools m (:exprs expr))
+               (instance? FDScalarProd expr) (reduce walk-obj-bools m (:exprs expr))
+               (instance? FDBoolToInt expr) (walk m (:expr expr))
+               (boolean-formula-like? expr) (walk m expr)
+               :else m))
+           (mark-exprs [m es tag]
+             (reduce #(mark-expr %1 %2 tag) m es))
+           (walk [m x]
+             (cond
+               (or (nil? x) (boolean? x) (integer? x)) m
+               (instance? FDRel x)
+               (let [op (:op x)
+                     tag (if (or (clojure.core/= op :=) (clojure.core/= op :!=)) :direct :order)]
+                 (-> m (mark-expr (:lhs x) tag) (mark-expr (:rhs x) tag)))
+               (sat/not? x) (walk m (:literal x))
+               (sat/and? x) (reduce walk m (:literals x))
+               (sat/or? x)  (reduce walk m (:literals x))
+               (sat/imp? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+               (sat/iff? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+               (sat/xor? x) (-> m (walk (:literal1 x)) (walk (:literal2 x)))
+               (pb/pb-constraint? x) (reduce (fn [acc [_ e]] (walk acc e)) m (:terms x))
+               (sat/constraint? x) (reduce walk m (:literals x))
+               (instance? FDBoolToInt x) (walk m (:expr x))
 
-                (instance? FDMember x) (mark-exprs m [(:expr x)] :direct)
-                (instance? FDAllDifferent x) (mark-exprs m (:exprs x) :direct)
-                (instance? FDCount x) (mark-exprs m (:exprs x) :direct)
-                (instance? FDGCC x) (mark-exprs m (:exprs x) :direct)
-                (instance? FDElement x) (mark-exprs m (concat [(:idx x) (:val x)] (:coll x)) :direct)
-                (instance? FDTable x) (if (:positive? x) (mark-exprs m (:exprs x) :direct) m)
+               (instance? FDMember x) (mark-exprs m [(:expr x)] :direct)
+               (instance? FDAllDifferent x) (mark-exprs m (:exprs x) :direct)
+               (instance? FDCount x) (mark-exprs m (:exprs x) :direct)
+               (instance? FDGCC x) (mark-exprs m (:exprs x) :direct)
+               (instance? FDElement x) (mark-exprs m (concat [(:idx x) (:val x)] (:coll x)) :direct)
+               (instance? FDTable x) (if (:positive? x) (mark-exprs m (:exprs x) :direct) m)
 
-                (instance? FDMinConstr x) (mark-exprs m (cons (:target x) (:exprs x)) :order)
-                (instance? FDMaxConstr x) (mark-exprs m (cons (:target x) (:exprs x)) :order)
-                (instance? FDAbsConstr x) (mark-exprs m [(:target x) (:expr x)] :order)
-                (instance? FDMulConstr x)
-                (let [t (:target x)
-                      l (:lhs x)
-                      r (:rhs x)
-                      ld (when (contains? domains l) (:dom (get domains l)))
-                      rd (when (contains? domains r) (:dom (get domains r)))
-                      lsz (if ld (dom-size ld) Long/MAX_VALUE)
-                      rsz (if rd (dom-size rd) Long/MAX_VALUE)]
-                  (cond
-                    (and (clojure.core/= l r) (clojure.core/<= lsz direct-threshold))
-                    (mark m [l t] :direct)
+               (instance? FDMinConstr x) (mark-exprs m (cons (:target x) (:exprs x)) :order)
+               (instance? FDMaxConstr x) (mark-exprs m (cons (:target x) (:exprs x)) :order)
+               (instance? FDAbsConstr x) (mark-exprs m [(:target x) (:expr x)] :order)
+               (instance? FDMulConstr x)
+               (let [t (:target x)
+                     l (:lhs x)
+                     r (:rhs x)
+                     ld (when (contains? domains l) (:dom (get domains l)))
+                     rd (when (contains? domains r) (:dom (get domains r)))
+                     lsz (if ld (dom-size ld) Long/MAX_VALUE)
+                     rsz (if rd (dom-size rd) Long/MAX_VALUE)]
+                 (cond
+                   (and (clojure.core/= l r) (clojure.core/<= lsz direct-threshold))
+                   (mark m [l t] :direct)
 
-                    (or (clojure.core/<= lsz 16) (clojure.core/<= rsz 16))
-                    (mark m [(if (clojure.core/<= lsz rsz) l r)] :direct)
+                   (or (clojure.core/<= lsz 16) (clojure.core/<= rsz 16))
+                   (mark m [(if (clojure.core/<= lsz rsz) l r)] :direct)
 
-                    :else
-                    (mark m [l r t] :binary-pref)))
-                (instance? FDLex x) (mark-exprs m (concat (:xs x) (:ys x)) :order)
-                (instance? FDDisjunctive x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
-                (instance? FDDiffn x) (mark-exprs m (concat (:xs x) (:ys x) (:dxs x) (:dys x)) :order)
-                (instance? FDCumulative x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
-                :else m))]
-      (reduce walk {} constraints)))
+                   :else
+                   (mark m [l r t] :binary-pref)))
+               (instance? FDLex x) (mark-exprs m (concat (:xs x) (:ys x)) :order)
+               (instance? FDDisjunctive x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
+               (instance? FDDiffn x) (mark-exprs m (concat (:xs x) (:ys x) (:dxs x) (:dys x)) :order)
+               (instance? FDCumulative x) (mark-exprs m (concat (:starts x) (:durations x)) :order)
+               :else m))]
+     (let [m0 (reduce walk {} constraints)]
+       (if (some? obj-expr)
+         (walk-obj-bools m0 obj-expr)
+         m0)))))
 
 (defn- plan-var-encoding [v {:keys [dom encoding-hint]} usage-tags]
   (b/cond
@@ -7775,7 +7881,7 @@
     (:unsat? stage1) stage1
     :let [{:keys [domains constraints graphs lazy-graphs graph-bool-vars declared-bool-vars bool-vars]} stage1
           obj-expr' (:obj-expr stage1)
-          usage0 (analyze-var-usage constraints domains)
+          usage0 (analyze-var-usage constraints domains obj-expr')
           usage (if (and obj-sense (contains? domains obj-expr'))
                   (update usage0 obj-expr' (fnil conj #{}) :order)
                   usage0)

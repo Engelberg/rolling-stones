@@ -15,7 +15,7 @@ New to version 2.0: Rolling Stones can also solve many types of constraint progr
 Rolling Stones currently requires Clojure 1.9 or higher.
 
 ```
-[rolling-stones "2.0.0"]
+[rolling-stones "2.0.1"]
 
 (require '[rolling-stones.core :as sat :refer [! at-least at-most exactly]])
 ```
@@ -86,6 +86,8 @@ Unsatisfiable formulas return nil:
 nil
 ```
 
+#### Cardinality Constraints
+
 The underlying SAT solver, Sat4j, is especially interesting because it supports additional *constraints* in which you specify that at least, at most, or exactly some number of a set of variables must be true.
 
 Examples of constraints:
@@ -103,13 +105,17 @@ These constraints can be included inside the outer vector.
 ([-1 2 3 4 -5] [-1 2 3 -4 5] [-1 2 -3 4 5] [-1 -2 3 4 5] [-1 2 3 4 5] [1 2 3 -4 5] [1 2 3 4 -5] [1 2 -3 4 5] [1 2 3 4 5])
 ```
 
+#### Weighted Cardinality Constraints
+
 **v2.0:** `exactly`, `at-least`, and `at-most` constraints can also take *weight maps* which provide a weight for each variable.
 
 Example of weighted constraints:
 
 `(exactly 150 {1 100, -2 50, 3 150})` - the weights must add up to exactly 150, so [1 -2 -3] works (1 is worth 100 and -2 is worth 50) as does [-1 2 3] (3 is worth 150).
 
-**v2.0:** `sat/solve` and `sat/solutions` also can take an options map, allowing you to find solutions that minimize or maximize a collection of variables or a weighted map of variables.
+#### Optimization
+
+**v2.0:** `sat/solve` and `sat/solutions` also can take an options map, allowing you to find solutions that minimize or maximize the number of true variables from a collection of variables or a weighted map of variables.
 
 Examples of minimizing/maximizing a solution:
 
@@ -357,9 +363,9 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
   + [`backbone-symbolic-formula`](AdvancedTopicsTuningDebugging.md#forced-values-backbone)
   + [`NOT`](#symbolic-formulas) (same as `!`), [`AND`](#symbolic-formulas), [`OR`](#symbolic-formulas), [`XOR`](#symbolic-formulas), [`IFF`](#symbolic-formulas), [`IMP`](#symbolic-formulas), [`IF-ELSE`](#symbolic-formulas), [`COND`](#symbolic-formulas), [`NAND`](#symbolic-formulas), [`NOR`](#symbolic-formulas) to build formula
 * Constraints
-  + [`exactly`](#conjunctive-normal-form), [`at-least`](#conjunctive-normal-form), [`at-most`](#conjunctive-normal-form)
+  + [`exactly`](#cardinality-constraints), [`at-least`](#cardinality-constraints), [`at-most`](#cardinality-constraints) (unweighted or [weighted](#weighted-cardinality-constraints))
 * Solver options
-  + [`:minimize`](#conjunctive-normal-form), [`:maximize`](#conjunctive-normal-form)
+  + [`:minimize`](#optimization), [`:maximize`](#optimization)
   + [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions)
   + [`:strategy`](#v20-strategy-selection)
 * Manipulating integer solutions
@@ -381,6 +387,8 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
 # **v2.0:** Constraint Programming with rolling-stones
 
 The rolling-stones.core namespace is all about solving formulas involving Boolean variables which can either be true or false. But many logic and discrete optimization problems are best modeled with variables that can take values from a range of integers (known as a "finite domain"). For example, if you wanted to color a map with four colors such that no two adjacent regions share the same color, you might express each region as a variable ranging from 1 to 4, and then set up constraints saying that no two adjacent regions can be an equal number. As another example, one elegant way to solve a sudoku puzzle is to make each cell a variable ranging from 1 to 9, assign the known cells to their specific values, and then add constraints stating that all the cells in a given row/column/sector must be all different.
+
+You can learn more about how integer variables are encoded in the [advanced guide](AdvancedTopicsTuningDebugging.md#1-per-variable-encoding-hints-encoding).
 
 The rolling-stones.fd namespace (fd stands for "finite domain") is the home for all the functions that let you set up and constrain these integer variables. There are a number of useful built-in constraints in fd, and you can combine these with logical constraints built with the logical formula constructors from rolling-stones.core, so you'll want to require both namespaces.
 
@@ -611,806 +619,68 @@ Behind the scenes, integer variables may be compiled into one of three different
 
 ## A Gallery of Global Constraints
 
-rolling-stones/fd comes with a number of useful constraints that operate efficiently on multiple variables at once. In constraint programming lingo, these are called "global constraints". Let's tour them by category, starting with distinctness and counting constraints.
+rolling-stones/fd comes with a number of useful constraints that operate efficiently on multiple variables at once. In constraint programming lingo, these are called "global constraints".
+
+If you're new to constraint programming, I recommend checking out the in-depth [Gallery of Global Constraints](GalleryOfGlobalConstraints.md) which gives an explanation and brief example of each constraint. If you're already familiar with constraint programming, this brief summary of the supported constraints may suffice.
 
 ---
 
 ### Distinctness & Counting
 
-#### all-different
-
-```
--------------------------
-rolling-stones.fd/all-different
-([exprs])
-  Global constraint: all FD variables/expressions in exprs take pairwise distinct values.
-```
-
-As the name suggests, `all-different` takes a collection of expressions (which can be variables or more complex expressions) and ensures that all of them take on different values from one another.
-
-**Good for:** Latin squares, Sudoku, N-Queens (using `all-different` on columns and diagonals like `(fd/+ :q_i i)`), cryptarithmetic (`SEND + MORE = MONEY`), assignment problems, and scheduling where every item needs a distinct slot.
-
-```clojure
-=> (fd/solutions [(fd/in-all [:a :b :c] 1 3) (fd/all-different [:a :b :c])])
-({:a 3, :b 2, :c 1}
- {:a 2, :b 3, :c 1}
- {:a 3, :b 1, :c 2}
- {:a 2, :b 1, :c 3}
- {:a 1, :b 2, :c 3}
- {:a 1, :b 3, :c 2})
-```
-
-Using `fd/all-different` is more efficient than writing out every pairwise disequality constraint (e.g., `[(fd/!= :a :b) (fd/!= :a :c) ...]`). [Sudoku puzzles are a classic illustration of how the all-different constraint can be employed.](test/rolling_stones/sudoku.clj)
-
-#### all-different-except-0
-
-```
--------------------------
-rolling-stones.fd/all-different-except-0
-([exprs])
-  Global constraint: all non-zero values among exprs are pairwise distinct (0 may repeat).
-```
-
-Like `all-different`, except the value `0` is exempt and may appear any number of times.
-
-**Good for:** Optional assignment problems where `0` represents "unassigned", "empty", or "off duty" (e.g., assigning a subset of tasks to unique rooms, or placing pieces on a board where `0` is an empty square).
-
-```clojure
-;; Assign 4 tasks to rooms 1 and 2 (0 = unassigned); schedule as many tasks as possible
-=> (fd/solve [(fd/in-all [:t1 :t2 :t3 :t4] 0 2)
-              (fd/all-different-except-0 [:t1 :t2 :t3 :t4])]
-             {:maximize (fd/+ (fd/> :t1 0) (fd/> :t2 0) (fd/> :t3 0) (fd/> :t4 0))})
-{:t1 2, :t2 1, :t3 0, :t4 0}
-```
-
-Rooms `1` and `2` are each assigned to a single task, while `0` (unassigned) is allowed to repeat for `:t3` and `:t4`.
-
-#### nvalue
-
-```
--------------------------
-rolling-stones.fd/nvalue
-([exprs cnt])
-  Global constraint: the number of distinct integer values taken by `exprs` equals `cnt`.
-   `cnt` may be an integer constant or FD variable/expression.
-```
-
-Constrains the exact number of *distinct* values appearing across `exprs` to equal `cnt`.
-
-**Good for:** Graph coloring (minimizing the number of colors used), bin/machine minimization ("use as few distinct servers or time slots as possible"), and diversity constraints ("at least 3 different categories must be represented").
-
-```clojure
-;; Minimize the number of distinct colors used, subject to other constraints
-=> (fd/solve [(fd/in-all [:a :b :c :d] 1 5)
-              (fd/in :k 1 5)
-              (fd/!= :a :b) (fd/!= :b :c) (fd/!= :a :c)
-              (fd/nvalue [:a :b :c :d] :k)]
-             {:minimize :k})
-{:a 3, :b 5, :c 2, :d 3, :k 3}
-```
-
-#### count
-
-```
--------------------------
-rolling-stones.fd/count
-([exprs val cnt])
-  Global constraint: the number of elements in exprs equal to val equals cnt.
-   val and cnt may be integer constants or FD variables/expressions.
-```
-
-Constrains how many elements in `exprs` take the value `val` to equal `cnt`. Both `val` and `cnt` can be constants or FD variables/expressions, and `count` can be reified inside logical formulas.
-
-**Good for:** Shift rostering ("each nurse works exactly 3 night shifts"), Mastermind/code-breaking clues, quota constraints, and self-referential puzzles (e.g., magic series where `x[i]` equals the count of `i` in `x`).
-
-```clojure
-=> (fd/solutions [(fd/in-all [:a :b :c] 1 2)
-                  (fd/count [:a :b :c] 1 2)]) ;; 1 must occur twice
-({:a 1, :b 2, :c 1}
- {:a 1, :b 1, :c 2}
- {:a 2, :b 1, :c 1})
-```
-
-#### cardinality
-
-```
--------------------------
-rolling-stones.fd/cardinality
-([exprs val-counts] [exprs val-counts opts])
-  Cardinality constraint (GCC).
-   val-counts is a map {val count-expr ...} or sequence of [val count-expr] pairs.
-   Optional opts map supports {:closed true} to forbid values outside val-counts.
-```
-
-The Global Cardinality Constraint (GCC) generalizes `count` to constrain the occurrence counts of *multiple* values at once. Each count can be an integer constant or an FD variable (letting you bound counts like `(fd/in :c1 2 4)`). Passing `{:closed true}` forbids any value not listed as a key in `val-counts`.
-
-**Good for:** Workforce/shift rostering ("each day needs 2 morning, 2 evening, and 1 night staff"), balanced team/classroom allocation, histogram matching, and distribution puzzles.
-
-```clojure
-=> (fd/solve [(fd/in-all [:a :b :c :d :e] 1 3)
-              (fd/cardinality [:a :b :c :d :e] {1 2, 2 2, 3 1})])
-{:a 2, :b 2, :c 1, :d 1, :e 3}
-```
-
-#### sliding-sum
-
-```
--------------------------
-rolling-stones.fd/sliding-sum
-([lo hi window-len exprs])
-  Sliding window sum constraint: every contiguous subsequence of length `window-len`
-   in `exprs` sums to at least `lo` and at most `hi` (reifiable).
-```
-
-Enforces that the sum of every contiguous window of length `window-len` inside `exprs` lies in `[lo, hi]`.
-
-**Good for:** Nurse and employee rostering ("in any 4 consecutive days, work at least 1 and at most 2 days"), rate limiting, inventory smoothing, and rolling-window budget or workload caps.
-
-```clojure
-;; 6 days (0 = off, 1 = work): in every 4-day window work 1..2 days, 3 days total
-=> (fd/solve [(fd/in-all [:d1 :d2 :d3 :d4 :d5 :d6] 0 1)
-              (fd/sliding-sum 1 2 4 [:d1 :d2 :d3 :d4 :d5 :d6])
-              (fd/= (fd/sum [:d1 :d2 :d3 :d4 :d5 :d6]) 3)])
-{:d1 0, :d2 1, :d3 0, :d4 0, :d5 1, :d6 1}
-```
-
----
+* [`all-different`](GalleryOfGlobalConstraints.md#all-different) - `(fd/all-different [:a :b :c])` - `:a`, `:b`, `:c` all take distinct values (e.g., [Sudoku](test/rolling_stones/sudoku.clj))
+* [`all-different-except-0`](GalleryOfGlobalConstraints.md#all-different-except-0) - `(fd/all-different-except-0 [:t1 :t2 :t3 :t4])` - all non-zero values are distinct, while `0` may repeat (e.g., unassigned slots)
+* [`nvalue`](GalleryOfGlobalConstraints.md#nvalue) - `(fd/nvalue [:a :b :c :d])` (expression) or `(fd/nvalue [:a :b :c :d] :k)` (constraint) - number of distinct values taken across `[:a :b :c :d]` (e.g., `{:minimize (fd/nvalue colors)}`)
+* [`count`](GalleryOfGlobalConstraints.md#count) - `(fd/count [:a :b :c] 1)` (expression) or `(fd/count [:a :b :c] 1 2)` (constraint) - number of elements in `[:a :b :c]` equal to `1` (value and count may be constants or expressions)
+* [`cardinality`](GalleryOfGlobalConstraints.md#cardinality) - `(fd/cardinality [:a :b :c :d :e] {1 2, 2 2, 3 1})` - global cardinality constraint (GCC): `1` appears 2 times, `2` appears 2 times, `3` appears 1 time (optional `{:closed true}`)
+* [`sliding-sum`](GalleryOfGlobalConstraints.md#sliding-sum) - `(fd/sliding-sum 1 2 4 [:d1 :d2 :d3 :d4 :d5 :d6])` - every contiguous 4-element window sums to between `1` and `2` (e.g., shift rostering)
 
 ### Membership, Lookup & Tables
 
-#### member
-
-```
--------------------------
-rolling-stones.fd/member
-([expr vals])
-  Membership constraint: expr takes a value in vals (reifiable).
-```
-
-Constrains an FD variable or compound expression `expr` to take one of the integer values in `vals`. Because `member` is reifiable, you can use it inside `IMP`, `OR`, `NOT`, etc.
-
-**Good for:** Restricting the result of a calculation to a discrete set of valid values, conditional domain restrictions (e.g., `(IMP :weekend (fd/member :shift #{0 3}))`), and disallowed-value filtering via `(NOT (fd/member ...))`.
-
-```clojure
-=> (fd/solutions [(fd/in :x 1 6)
-                  (fd/in :y 1 6)
-                  (fd/member (fd/+ :x :y) #{3 11})])
-({:x 6, :y 5} {:x 5, :y 6} {:x 2, :y 1} {:x 1, :y 2})
-```
-
-#### element & nth
-
-```
--------------------------
-rolling-stones.fd/element
-([idx coll val] [idx coll val opts])
-  Element constraint: coll[idx] = val.
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
-   coll may contain integer constants and/or FD variables/expressions.
--------------------------
-rolling-stones.fd/nth
-([coll idx] [coll idx opts])
-  Expression-valued element lookup: evaluates to `coll[idx]`.
-   Usable directly inside relations, arithmetic, and optimization objectives.
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
-   `coll` may contain integer constants and/or FD variables/expressions.
-```
-
-Both perform variable-indexed lookup into a sequence `coll` (of integer constants, FD variables, or expressions): `element` is a relational constraint asserting `coll[idx] = val`, whereas `nth` returns an expression you can nest directly inside `fd/+`, `fd/=`, or `:minimize`/`:maximize`. Both use 0-based indexing by default (pass `{:base 1}` for 1-based). When `fd/nth` appears inside a guarded Boolean formula such as `(IMP (fd/= :x 0) (fd/= (fd/nth [5] :x) 5))`, its in-bounds requirement is scoped to the enclosing atomic relation so out-of-bounds indices are safely guarded.
-
-**Good for:** Distance/cost matrix lookups in routing and TSP, mapping chosen options to prices or weights, dynamic array indexing, and warehouse/facility location problems.
-
-```clojure
-;; Relational form: pick an item whose price from the lookup table is <= 30
-=> (fd/solve [(fd/in :item 0 3)
-              (fd/in :cost 0 100)
-              (fd/element :item [15 40 25 60] :cost)
-              (fd/<= :cost 30)])
-{:item 2, :cost 25}
-
-;; Expression form: pick two distinct items whose prices sum to 65
-=> (fd/solve [(fd/in :a 0 3)
-              (fd/in :b 0 3)
-              (fd/!= :a :b)
-              (fd/= (fd/+ (fd/nth [15 40 25 60] :a)
-                          (fd/nth [15 40 25 60] :b))
-                    65)])
-{:a 2, :b 1}
-```
-
-#### assignment
-
-```
--------------------------
-rolling-stones.fd/assignment
-([xs ys] [xs ys opts])
-  Inverse permutation / channeling constraint: `xs[i] = j <=> ys[j] = i` (for 0-based indices).
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
-```
-
-Channels two equal-length vectors of FD variables so that they represent inverse permutations of each other: `xs[i] = j` if and only if `ys[j] = i` (which also implies both `xs` and `ys` are `all-different`).
-
-**Good for:** Dual-viewpoint modeling in permutation and matching problems — for instance, tracking both "which job worker `i` does" (`xs`) and "which worker is assigned to job `j`" (`ys`), or both "which value is in position `i`" and "where value `j` is located" in ordering puzzles.
-
-```clojure
-;; 3 workers (:w0..:w2) matched 1-to-1 with 3 jobs (:j0..:j2)
-;; Worker 0 gets job 2, and job 1 cannot go to worker 1
-=> (fd/solve [(fd/in-all [:w0 :w1 :w2] 0 2)
-              (fd/in-all [:j0 :j1 :j2] 0 2)
-              (fd/assignment [:w0 :w1 :w2] [:j0 :j1 :j2])
-              (fd/= :w0 2)
-              (fd/!= :j1 1)])
-{:w0 2, :w1 0, :w2 1, :j0 1, :j1 2, :j2 0}
-```
-
-#### table-in & table-notin
-
-```
--------------------------
-rolling-stones.fd/table-in
-([exprs tuples])
-  Extensional positive table constraint: the tuple of values assigned to exprs
-   must be one of tuples (collection of integer vectors).
--------------------------
-rolling-stones.fd/table-notin
-([exprs tuples])
-  Extensional negative table constraint: the tuple of values assigned to exprs
-   must NOT be any of tuples (collection of integer vectors).
-```
-
-Extensional constraints that directly specify the exact list of allowed (`table-in`) or forbidden (`table-notin`) value combinations for a tuple of FD expressions.
-
-**Good for:** Arbitrary business rules that don't have a neat algebraic formula — product configuration compatibility matrices, tiered pricing/tax tables, valid state transitions, and crossword/word-list constraints.
-
-```clojure
-;; Only specific [size color] combinations are in stock
-=> (fd/solutions [(fd/in :size 1 3)
-                  (fd/in :color 1 3)
-                  (fd/table-in [:size :color] [[1 1] [1 2] [2 3] [3 3]])])
-({:size 1, :color 2} {:size 2, :color 3} {:size 3, :color 3} {:size 1, :color 1})
-
-;; Forbid specific [x y] combinations
-=> (fd/solutions [(fd/in :x 1 2)
-                  (fd/in :y 1 2)
-                  (fd/table-notin [:x :y] [[1 2] [2 1]])])
-({:x 1, :y 1} {:x 2, :y 2})
-```
-
----
+* [`member`](GalleryOfGlobalConstraints.md#member) - `(fd/member (fd/+ :x :y) #{3 11})` - expression takes a value in the given set/collection (reifiable)
+* [`element`](GalleryOfGlobalConstraints.md#element--nth) - `(fd/element :item [15 40 25 60] :cost)` - relational lookup: `coll[:item] = :cost` (0-based; optional `{:base 1}`)
+* [`nth`](GalleryOfGlobalConstraints.md#element--nth) - `(fd/nth [15 40 25 60] :item)` - expression-valued lookup `coll[:item]` usable inside arithmetic and objectives (0-based; optional `{:base 1}`)
+* [`assignment`](GalleryOfGlobalConstraints.md#assignment) - `(fd/assignment [:w0 :w1 :w2] [:j0 :j1 :j2])` - inverse permutation channeling: `workers[i] = j` iff `jobs[j] = i` (0-based; optional `{:base 1}`)
+* [`table-in`](GalleryOfGlobalConstraints.md#table-in--table-notin) - `(fd/table-in [:size :color] [[1 1] [1 2] [2 3]])` - `[:size :color]` must equal one of the allowed integer tuples
+* [`table-notin`](GalleryOfGlobalConstraints.md#table-in--table-notin) - `(fd/table-notin [:x :y] [[1 2] [2 1]])` - `[:x :y]` must not equal any of the forbidden integer tuples
 
 ### Ordering & Symmetry Breaking
 
-Many combinatorial problems have huge families of equivalent solutions (relabeling colors, swapping identical bins, permuting matrix rows). Symmetry-breaking constraints let you prune equivalent solutions so the solver proves optimality or unsatisfiability dramatically faster.
-
-#### increasing, increasing-strict, decreasing & decreasing-strict
-
-```
--------------------------
-rolling-stones.fd/increasing
-([exprs])
-  Ordering constraint: e_0 <= e_1 <= ... <= e_{n-1} (reifiable).
--------------------------
-rolling-stones.fd/increasing-strict
-([exprs])
-  Strict ordering constraint: e_0 < e_1 < ... < e_{n-1} (reifiable).
--------------------------
-rolling-stones.fd/decreasing
-([exprs])
-  Ordering constraint: e_0 >= e_1 >= ... >= e_{n-1} (reifiable).
--------------------------
-rolling-stones.fd/decreasing-strict
-([exprs])
-  Strict ordering constraint: e_0 > e_1 > ... > e_{n-1} (reifiable).
-```
-
-Enforce non-decreasing, strictly increasing, non-increasing, or strictly decreasing order across a sequence of FD expressions. All four are reifiable.
-
-**Good for:** Chronological task/milestone sequences, Golomb rulers, breaking symmetry among indistinguishable items or bins (forcing chosen items or bin loads into sorted order), and monotone puzzle constraints.
-
-```clojure
-=> (fd/solutions [(fd/in-all [:a :b :c] 1 4)
-                  (fd/increasing-strict [:a :b :c])])
-({:a 2, :b 3, :c 4}
- {:a 1, :b 3, :c 4}
- {:a 1, :b 2, :c 4}
- {:a 1, :b 2, :c 3})
-```
-
-#### lex<= & lex<
-
-```
--------------------------
-rolling-stones.fd/lex<=
-([xs ys])
-  Lexicographic constraint: vector xs is lexicographically <= vector ys (negatable).
--------------------------
-rolling-stones.fd/lex<
-([xs ys])
-  Strict lexicographic constraint: vector xs is lexicographically < vector ys (negatable).
-```
-
-Compare two equal-length vectors of FD expressions dictionary-style: at the first index `i` where `xs[i] != ys[i]`, `xs[i] < ys[i]` must hold (and `lex<` forbids the two vectors from being completely equal).
-
-**Good for:** Breaking row and column symmetry in 2D matrix models — sports league scheduling, Balanced Incomplete Block Designs (BIBD), social golfer problems, and timetable grids where swapping two rows or columns produces an identical schedule.
-
-```clojure
-=> (fd/solutions [(fd/in-all [:a1 :a2 :b1 :b2] 0 1)
-                  (fd/= (fd/+ :a1 :a2) 1)
-                  (fd/= (fd/+ :b1 :b2) 1)
-                  (fd/lex< [:a1 :a2] [:b1 :b2])])
-({:a1 0, :a2 1, :b1 1, :b2 0})
-```
-
-#### value-precede & value-precede-chain
-
-```
--------------------------
-rolling-stones.fd/value-precede
-([s t exprs])
-  Value symmetry-breaking constraint: if integer `t` appears in `exprs`, then integer `s`
-   must appear at a strictly smaller index than the first occurrence of `t`.
--------------------------
-rolling-stones.fd/value-precede-chain
-([vals exprs])
-  Value symmetry-breaking chain: the first occurrences of values in `vals` appearing in `exprs`
-   must follow the order of `vals` (eliminates k! value symmetries).
-```
-
-Enforce canonical first-appearance ordering among interchangeable values. `value-precede` ensures `s` appears before `t` (if `t` appears at all), and `value-precede-chain` chains this across a list of values `[v1 v2 ... vk]`, eliminating all `k!` relabeling symmetries.
-
-**Good for:** Graph coloring (so colors `1, 2, 3, ...` are introduced in canonical order rather than exploring all `k!` color permutations), bin packing with identical bins, and partitioning items into unlabeled groups.
-
-```clojure
-;; Without symmetry breaking there are 6 permutations; value-precede-chain leaves 1 canonical one
-=> (fd/solutions [(fd/in-all [:a :b :c] 1 3)
-                  (fd/all-different [:a :b :c])
-                  (fd/value-precede-chain [1 2 3] [:a :b :c])])
-({:a 1, :b 2, :c 3})
-```
-
----
+* [`increasing`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict) / [`increasing-strict`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict) - `(fd/increasing [:a :b :c])` / `(fd/increasing-strict [:a :b :c])` - `:a <= :b <= :c` or `:a < :b < :c` (reifiable)
+* [`decreasing`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict) / [`decreasing-strict`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict) - `(fd/decreasing [:a :b :c])` / `(fd/decreasing-strict [:a :b :c])` - `:a >= :b >= :c` or `:a > :b > :c` (reifiable)
+* [`lex<=`](GalleryOfGlobalConstraints.md#lex--lex) / [`lex<`](GalleryOfGlobalConstraints.md#lex--lex) - `(fd/lex<= [:a1 :a2] [:b1 :b2])` / `(fd/lex< [:a1 :a2] [:b1 :b2])` - lexicographic (dictionary) comparison of two vectors (e.g., breaking row/column symmetry)
+* [`value-precede`](GalleryOfGlobalConstraints.md#value-precede--value-precede-chain) - `(fd/value-precede 1 2 [:a :b :c])` - if `2` appears in `[:a :b :c]`, `1` must appear at an earlier index
+* [`value-precede-chain`](GalleryOfGlobalConstraints.md#value-precede--value-precede-chain) - `(fd/value-precede-chain [1 2 3] [:a :b :c])` - first occurrences of `1`, `2`, `3` appear in that order (eliminates `k!` label symmetries)
 
 ### Weighted Sums & Aggregation Expressions
 
-These constructors produce FD *expressions* that can be nested inside `fd/=`, `fd/<=`, other arithmetic expressions, and `:minimize`/`:maximize` objectives.
-
-#### sum & scalar-product
-
-```
--------------------------
-rolling-stones.fd/sum
-([exprs])
-  Sum of a collection of FD expressions / integers.
--------------------------
-rolling-stones.fd/scalar-product
-([weighted-exprs] [coeffs exprs])
-  Weighted sum sum(c_i * expr_i) for constant integer coeffs and FD expressions.
-   Arities:
-     (fd/scalar-product {e1 c1, e2 c2, ...})    ; weighted map {expr integer-weight}
-     (fd/scalar-product [[c1 e1] [c2 e2] ...])  ; paired [integer-coeff expr] terms
-     (fd/scalar-product coeffs exprs)           ; parallel sequences of integer coeffs and exprs
-```
-
-`sum` adds a collection of FD expressions; `scalar-product` computes a constant-weighted linear combination, accepting a `{expr weight}` map (matching `sat/at-most` & friends), a sequence of `[coeff expr]` pairs, or parallel `coeffs` and `exprs` sequences.
-
-**Good for:** Knapsack and integer linear programming (ILP) models, diet/blending problems, portfolio/budget allocation, weighted graph objectives, and cryptarithmetic place-value equations.
-
-```clojure
-;; Integer knapsack: maximize value subject to total weight <= 12
-=> (fd/solve [(fd/in-all [:apples :bananas :cherries] 0 5)
-              (fd/<= (fd/scalar-product {:apples 2, :bananas 3, :cherries 5}) 12)]
-             {:maximize (fd/scalar-product {:apples 3, :bananas 5, :cherries 9})})
-{:apples 1, :bananas 0, :cherries 2}
-```
-
-To accommodate different modeling styles, `fd/scalar-product` can accept its coefficient in three different ways. These all mean exactly the same thing (`3*apples + 5*bananas + 9*cherries`):
-
-- `(fd/scalar-product {:apples 3, :bananas 5, :cherries 9})`
-- `(fd/scalar-product [[3 :apples] [5 :bananas] [9 :cherries]])`
-- `(fd/scalar-product [3 5 9] [:apples :bananas :cherries])`
-
-Recall that the core namespace :minimize/:maximize keywords can take a weighted map, but fd's :minimize/:maximize keywords require a single expression. `scalar-product` is a convenient way to convert a weighted map into an expression so it can be a target for optimization in fd. Compare:
-
-- `(sat/solve-symbolic-formula ... {:minimize {:x 2, :y 3, :z 5}})` 
-- `(fd/solve ... {:minimize (fd/scalar-product {:x 2, :y 3, :z 5})})`
-
-#### min-of, max-of & abs
-
-```
--------------------------
-rolling-stones.fd/min-of
-([exprs] [a b & more])
-  Minimum of a non-empty collection of FD expressions (or 2+ expression arguments).
-   Produces an FD expression usable inside relations, arithmetic, and objectives.
--------------------------
-rolling-stones.fd/max-of
-([exprs] [a b & more])
-  Maximum of a non-empty collection of FD expressions (or 2+ expression arguments).
-   Produces an FD expression usable inside relations, arithmetic, and objectives.
--------------------------
-rolling-stones.fd/abs
-([expr])
-  Absolute value |expr| of an FD expression.
-   Produces an FD expression usable inside relations, arithmetic, and objectives.
-```
-
-Compute the minimum, maximum, or absolute value of FD expressions.
-
-**Good for:** Minimizing makespan (`{:minimize (fd/max-of end1 end2 ...)}`), bottleneck/minimax objectives, Manhattan distance (`(fd/+ (fd/abs (fd/- :x1 :x2)) (fd/abs (fd/- :y1 :y2)))`), and bounding deviation from a target value.
-
-```clojure
-;; Point at Manhattan distance 2 from (3, 7) that maximizes max(x, y)
-=> (fd/solve [(fd/in-all [:x :y] 1 10)
-              (fd/= (fd/+ (fd/abs (fd/- :x 3)) (fd/abs (fd/- :y 7))) 2)]
-             {:maximize (fd/max-of :x :y)})
-{:x 3, :y 9}
-```
-
-#### argmax & argmin
-
-```
--------------------------
-rolling-stones.fd/argmax
-([exprs] [exprs opts])
-  Expression-valued index of the first maximum element in `exprs`.
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
--------------------------
-rolling-stones.fd/argmin
-([exprs] [exprs opts])
-  Expression-valued index of the first minimum element in `exprs`.
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
-```
-
-Return an FD expression equal to the index of the maximum (`argmax`) or minimum (`argmin`) element in `exprs`, breaking ties in favor of the smallest index. Pass `{:base 1}` for 1-based indexing.
-
-**Good for:** Modeling winner/selection rules ("the candidate with the highest score wins"), identifying the bottleneck machine or earliest-finishing task, and argmax-based decision logic.
-
-```clojure
-=> (fd/solve [(fd/in-all [:a :b :c] 1 5)
-              (fd/in :winner 0 2)
-              (fd/all-different [:a :b :c])
-              (fd/= :winner (fd/argmax [:a :b :c]))
-              (fd/= :winner 1)])
-{:a 2, :b 3, :c 1, :winner 1}
-```
-
----
+* [`sum`](GalleryOfGlobalConstraints.md#sum--scalar-product) - `(fd/sum [:a :b :c])` - `:a + :b + :c`
+* [`scalar-product`](GalleryOfGlobalConstraints.md#sum--scalar-product) - `(fd/scalar-product {:apples 3, :bananas 5, :cherries 9})` - `3*apples + 5*bananas + 9*cherries` (also accepts `[[3 :apples] ...]` or `[3 5 9] [:apples :bananas :cherries]`; e.g., Knapsack problem)
+* [`min-of`](GalleryOfGlobalConstraints.md#min-of-max-of--abs) / [`max-of`](GalleryOfGlobalConstraints.md#min-of-max-of--abs) - `(fd/min-of :x :y :z)` / `(fd/max-of :x :y :z)` - minimum or maximum of FD expressions (also accepts a collection; e.g., makespan)
+* [`abs`](GalleryOfGlobalConstraints.md#min-of-max-of--abs) - `(fd/abs (fd/- :x 3))` - absolute value `|:x - 3|` (e.g., Manhattan distance)
+* [`argmax`](GalleryOfGlobalConstraints.md#argmax--argmin) / [`argmin`](GalleryOfGlobalConstraints.md#argmax--argmin) - `(fd/argmax [:a :b :c])` / `(fd/argmin [:a :b :c])` - `0` if `:a` is the max/min, `1` if `:b` is the max/min, etc. (first index on ties; optional `{:base 1}`)
 
 ### Scheduling & 2D Packing
 
-#### disjunctive
-
-```
--------------------------
-rolling-stones.fd/disjunctive
-([starts durations])
-  1D non-overlapping scheduling constraint: tasks with start times `starts` and
-   `durations` do not overlap on a unary resource (zero-duration tasks do not overlap).
-```
-
-Ensures that a set of tasks (given by their start-time expressions and durations) never overlap in time on a single exclusive resource — for every pair of tasks `i` and `j`, either task `i` finishes before task `j` starts (`starts[i] + durations[i] <= starts[j]`) or vice versa.
-
-**Good for:** Single-machine scheduling, job-shop scheduling (one `disjunctive` per machine), meeting-room booking, and 1D interval packing.
-
-```clojure
-;; Schedule 3 tasks (durations 3, 2, 4) on one machine with task 1 before task 3, minimizing makespan
-;; :s1, :s2, :s3 represent the start times of the three tasks
-=> (fd/solve [(fd/in-all [:s1 :s2 :s3] 0 10)
-              (fd/disjunctive [:s1 :s2 :s3] [3 2 4])
-              (fd/< :s1 :s3)]
-             {:minimize (fd/max-of (fd/+ :s1 3) (fd/+ :s2 2) (fd/+ :s3 4))})
-{:s1 2, :s2 0, :s3 5}
-```
-
-#### cumulative
-
-```
--------------------------
-rolling-stones.fd/cumulative
-([starts durations resources capacity])
-  Cumulative resource scheduling constraint: at every time instant t, the sum of
-   `resources` of tasks running at time t (starts[i] <= t < starts[i] + durations[i])
-   does not exceed `capacity`.
-```
-
-Generalizes `disjunctive` to a shared renewable resource with total capacity `capacity` (e.g., crew size, power budget, CPU cores). Tasks *may* overlap as long as the sum of `resources[i]` of all simultaneously active tasks never exceeds `capacity`.
-
-**Good for:** Resource-Constrained Project Scheduling (RCPSP), parallel compute/cluster job scheduling, power/bandwidth-capped task planning, and workforce scheduling where multiple tasks share a pool of workers.
-
-```clojure
-;; 3 tasks (durations [3 2 2], crew needed [2 2 1]) sharing a crew of 3; minimize makespan
-=> (fd/solve [(fd/in-all [:s1 :s2 :s3] 0 6)
-              (fd/cumulative [:s1 :s2 :s3] [3 2 2] [2 2 1] 3)]
-             {:minimize (fd/max-of (fd/+ :s1 3) (fd/+ :s2 2) (fd/+ :s3 2))})
-{:s1 0, :s2 3, :s3 2}
-```
-
-Notice tasks 1 and 3 overlap at `t = 2` (total crew `2 + 1 = 3 <= 3`), and tasks 2 and 3 overlap at `t = 3` (total crew `2 + 1 = 3 <= 3`), finishing in 5 time units instead of 7!
-
-#### diffn
-
-```
--------------------------
-rolling-stones.fd/diffn
-([rects] [xs ys dxs dys])
-  2D non-overlapping rectangles constraint.
-   Arities:
-     (fd/diffn xs ys dxs dys)  ; parallel sequences of origins and sizes
-     (fd/diffn rects)          ; sequence of [x y dx dy] tuples
-```
-
-Ensures that a set of axis-aligned 2D rectangles (each given by its origin `(x, y)` and dimensions `(dx, dy)`) do not overlap each other.
-
-**Good for:** 2D bin packing, cutting-stock problems (cutting sheets of wood/metal/glass), VLSI/PCB floorplanning, warehouse pallet layout, and rectangular tiling puzzles.
-
-```clojure
-;; Pack three rectangles (2x2, 2x1, and 1x2) into a 3x3 square
-=> (fd/solve [(fd/in :x1 0 1) (fd/in :y1 0 1)
-              (fd/in :x2 0 1) (fd/in :y2 0 2)
-              (fd/in :x3 0 2) (fd/in :y3 0 1)
-              (fd/diffn [[:x1 :y1 2 2] [:x2 :y2 2 1] [:x3 :y3 1 2]])])
-{:x1 1, :y1 0, :x2 0, :y2 2, :x3 0, :y3 0}
-```
-
----
+* [`disjunctive`](GalleryOfGlobalConstraints.md#disjunctive) - `(fd/disjunctive [:s1 :s2 :s3] [3 2 4])` - 1D non-overlapping tasks with given start times and durations on a single machine
+* [`cumulative`](GalleryOfGlobalConstraints.md#cumulative) - `(fd/cumulative [:s1 :s2 :s3] [3 2 2] [2 2 1] 3)` - tasks with given start times, durations, and resource demands may overlap as long as total simultaneous usage stays `<= 3` (e.g., crew or CPU scheduling)
+* [`diffn`](GalleryOfGlobalConstraints.md#diffn) - `(fd/diffn [[:x1 :y1 2 2] [:x2 :y2 2 1]])` - 2D non-overlapping rectangles `[x y width height]` (also accepts 4-arg `xs ys dxs dys`; e.g., 2D packing/tiling)
 
 ### Sequences & Regular Expressions
 
-#### regular (with string->automaton & automaton combinators)
-
-```
--------------------------
-rolling-stones.fd/regular
-([exprs automaton])
-  Finite automaton (DFA/NFA) membership constraint on sequence `exprs` of FD expressions.
-   `automaton` may be either:
-     - a regex string (compiled via `fd/string->automaton`, e.g. "0*1{2}0+10*"), OR
-     - a map:
-       {:start       initial-state
-        :accept      #{accepting-states...}   ; set or coll of accepting states
-        :transitions {state {int-sym-or-:any next-state-or-set-of-next-states ...}}}
--------------------------
-rolling-stones.fd/string->automaton
-([pattern])
-  Compile a regular expression string over integer symbols into an automaton map
-   `{:start ..., :accept #{...}, :transitions {...}}` for use with `fd/regular`.
-   Supported syntax:
-     - Single digits `0`-`9` match integer values 0..9
-     - `<n>` matches multi-digit or negative integers (e.g. `<12>`, `<-1>`)
-     - `[...]` character classes & ranges (e.g. `[0-2]`, `[135]`, `[<-1>-<1>]`)
-     - `.` wildcard matching any integer in the variable's domain (`:any`)
-     - `(...)` grouping, `|` alternation, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` quantifiers
-     - Whitespace outside `<...>` and `{...}` is ignored.
-```
-
-You can also compose automata algebraically before passing them to `fd/regular`:
-
-```
--------------------------
-rolling-stones.fd/automaton-cat
-([& automata])
-  Concatenate one or more automata (regex strings or automaton maps) sequentially.
--------------------------
-rolling-stones.fd/automaton-union
-([& automata])
-  Return an automaton accepting the union (alternation) of one or more automata.
--------------------------
-rolling-stones.fd/automaton-intersect
-([a] [a b] [a b & more])
-  Return an automaton accepting the intersection of two or more automata.
-```
-
-`regular` constrains the sequence of values assigned to `exprs` to be accepted by a finite automaton (DFA or NFA), which you can specify concisely as a regex string or explicitly as a state-transition map.
-
-**Good for:** Nonogram (picross) row/column clues, complex shift-rostering rules ("after 2 or 3 night shifts you must have at least 2 rest days"), valid state-machine sequences, run-length constraints, and pattern-matching puzzles.
-
-```clojure
-;; Nonogram row of length 5 with clue [2 1] (a block of two 1s, at least one 0, then a single 1)
-=> (map (juxt :c0 :c1 :c2 :c3 :c4)
-        (fd/solutions [(fd/in-all [:c0 :c1 :c2 :c3 :c4] 0 1)
-                       (fd/regular [:c0 :c1 :c2 :c3 :c4] "0*1{2}0+10*")]))
-([1 1 0 1 0] [1 1 0 0 1] [0 1 1 0 1])
-
-;; Intersecting two regular patterns on a 4-element sequence:
-;; must contain a single run of two 1s AND end with 10
-=> (let [a1 (fd/string->automaton "0*1{2}0*")
-         a2 (fd/string->automaton ".*10")]
-     (fd/solutions [(fd/in-all [:c0 :c1 :c2 :c3] 0 1)
-                    (fd/regular [:c0 :c1 :c2 :c3] (fd/automaton-intersect a1 a2))]))
-({:c3 0, :c2 1, :c0 0, :c1 1})
-```
-
----
+* [`regular`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators) - `(fd/regular [:c0 :c1 :c2 :c3 :c4] "0*1{2}0+10*")` - sequence matches a regex string or DFA/NFA automaton map (e.g., Nonograms, shift patterns)
+* [`string->automaton`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators) - `(fd/string->automaton "0*1{2}0*")` - compiles an integer-symbol regex string into an automaton map
+* [`automaton-cat`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators) / [`automaton-union`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators) / [`automaton-intersect`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators) - compose automata by concatenation, alternation, or intersection
 
 ### Graphs, Paths & Circuits
 
-`rolling-stones.fd` provides two complementary families of graph and routing constraints:
+Graph constraints accept [Ubergraph](https://github.com/Engelberg/ubergraph#usage)-style inputs (edge lists, adjacency maps, or edge maps), use nodes `v` and edges `[u v]` as Boolean decision variables, accept `{:directed :multigraph :spanning :node-var-fn :edge-var-fn}`, and work with `fd/subgraph`, `fd/subgraphs`, `fd/subgraph-inits`, `fd/node-vars`, `fd/edge-vars`, and `fd/graph-vars`.
 
-1. **Subgraph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`)** operate directly on graphs specified in [Ubergraph](https://github.com/Engelberg/ubergraph#usage)-style init formats — edge vectors `[[:a :b] [:a :c] [:b :c]]`, adjacency maps `{:a [:b :c], :b [:c]}`, or edge maps `{:src :a :dest :b ...}` (including Ubergraph's own `(uber/edges g)` output, with no dependency on Ubergraph). The constraints also can consume init formats with weighted edges to define the graph, but the constraints do not utilize the weight information.
-   - By default, **each node `v` and each edge `[u v]` is its own Boolean decision variable** in the model (true iff included in the selected subgraph), so you can add constraints based on edge weights directly with `fd/scalar-product` or add logical constraints like `(IMP [:a :b] (NOT [:c :d]))`.
-   - All five subgraph constraints share a uniform options map:
-     - `:directed` — `false` (default, undirected) or `true` (directed)
-     - `:multigraph` — `false` (default) or `true` (allow parallel edges with distinguishing third elements/attribute maps)
-     - `:spanning` — `false` (default), `true` (all nodes must be included), or a collection/set of required nodes
-     - `:node-var-fn` / `:edge-var-fn` — optional functions to customize the Boolean variables associated with the nodes and edges (useful, e.g., when combining two subgraphs over the same underlying graph, or when node/edge labels are booleans, `nil`, or formula records, which cannot be used directly as decision keys — e.g. `:node-var-fn #(vector :node %)`). If your graph uses integer node labels such as `[[1 2] [2 3]]`, they work directly as graph decision variables, but bare integers inside FD arithmetic expressions still denote numeric constants; pass `:node-var-fn #(vector :node %)` (or wrap each variable with `fd/bool->int`) if you want to sum numeric node variables in arithmetic.
-   - Helper functions let you inspect variables before solving (`fd/node-vars`, `fd/edge-vars`, `fd/graph-vars`) and cleanly extract the selected subgraph afterward (`fd/subgraph`, `fd/subgraphs`, and `fd/subgraph-inits` for feeding straight into `(apply uber/graph ...)`).
-2. **Successor-variable cycle constraints (`circuit`, `subcircuit`)** model single-cycle routing using FD integer variables where `succs[i]` gives the next node visited after node `i`.
-
-#### connected
-
-```
--------------------------
-rolling-stones.fd/connected
-([g] [g opts])
-  Subgraph connectivity constraint over graph `g` (Ubergraph-style inits).
-   Options:
-     :directed    false (default: undirected connected) | true (strongly connected)
-     :multigraph  false (default) | true (allow parallel edges)
-     :spanning    false (default) | true (all nodes) | coll of required nodes
-     :node-var-fn 1-arg fn of node (default identity)
-     :edge-var-fn 1-arg fn of normalized edge descriptor [u v] or [u v extra]
-```
-
-Ensures the selected nodes and edges form a single connected subgraph (or strongly connected subgraph when `:directed true`).
-
-**Good for:** Network design and reliability, Steiner subgraphs, territory/districting problems (requiring each region to be contiguous), and logic puzzles like Nurikabe, Yin-Yang, or Heyawake where shaded or unshaded cells must remain connected.
-
-```clojure
-;; Minimum-cost connected subgraph joining :a and :c (:a -> :d -> :b -> :c costs 4 vs 5 via :a -> :b -> :c)
-=> (let [g [[:a :b] [:b :c] [:c :d] [:a :d] [:b :d]]
-         c (fd/connected g {:spanning #{:a :c}})]
-     (fd/subgraph
-       (fd/solve [c]
-                 {:minimize (fd/scalar-product {[:a :b] 3, [:b :c] 2, [:c :d] 5,
-                                                [:a :d] 1, [:b :d] 1})})))
-{:nodes #{:c :b :d :a}, :edges [[:b :c] [:a :d] [:b :d]]}
-```
-
-#### acyclic
-
-```
--------------------------
-rolling-stones.fd/acyclic
-([g] [g opts])
-  Subgraph acyclicity constraint over graph `g` (Ubergraph-style inits).
-   Default `:directed false` enforces an undirected forest; `:directed true` enforces a DAG.
-   Accepts same options map as `fd/connected`.
-```
-
-Ensures the selected subgraph contains no cycles (an undirected forest by default, or a directed acyclic graph when `:directed true`).
-
-**Good for:** Feedback arc/vertex set problems (removing minimum-weight edges to break all cycles), learning/constraining DAG structures (Bayesian networks, build/task dependency graphs), and puzzles that forbid loops.
-
-```clojure
-;; Maximum-weight spanning forest (breaks the a-b-c cycle by dropping the cheapest edge [:b :c])
-=> (let [g [[:a :b] [:b :c] [:c :a] [:c :d]]
-         c (fd/acyclic g {:spanning true})]
-     (fd/subgraph
-       (fd/solve [c]
-                 {:maximize (fd/scalar-product {[:a :b] 5, [:b :c] 3, [:c :a] 4, [:c :d] 6})})))
-{:nodes #{:c :b :d :a}, :edges [[:a :b] [:c :a] [:c :d]]}
-```
-
-#### tree
-
-```
--------------------------
-rolling-stones.fd/tree
-([g] [g opts])
-  Subgraph tree constraint over graph `g` (Ubergraph-style inits).
-   Default `:directed false` enforces an undirected tree; `:directed true` enforces a
-   directed rooted tree (arborescence).
-   Accepts same options map as `fd/connected` (e.g. `{:spanning true}` for spanning tree,
-   or `{:spanning #{:t1 :t2 :t3}}` for Steiner tree).
-```
-
-Combines connectivity and acyclicity to require the selected subgraph to be a tree (or directed rooted arborescence when `:directed true`).
-
-**Good for:** Minimum spanning trees with side constraints (degree limits, conflict pairs, hop limits), Steiner trees (`{:spanning #{:terminal1 :terminal2 ...}}`), broadcast/distribution networks, and phylogenetic/hierarchy construction.
-
-```clojure
-;; Minimum spanning tree
-=> (let [g [[:a :b] [:b :c] [:c :d] [:a :d] [:a :c]]
-         c (fd/tree g {:spanning true})]
-     (fd/subgraph
-       (fd/solve [c]
-                 {:minimize (fd/scalar-product {[:a :b] 1, [:b :c] 4, [:c :d] 2,
-                                                [:a :d] 5, [:a :c] 3})})))
-{:nodes #{:c :b :d :a}, :edges [[:a :b] [:c :d] [:a :c]]}
-```
-
-#### path
-
-```
--------------------------
-rolling-stones.fd/path
-([g source dest] [g source dest opts])
-  Simple path constraint over graph `g` (Ubergraph-style inits) from `source` to `dest`.
-   Both `source` and `dest` may be:
-     - a single node in `g`
-     - a collection/set of candidate nodes in `g`
-     - a predicate `(fn [node] bool)` matching candidate nodes in `g`
-     - a map `{node bool-expr}` mapping candidate nodes to Boolean eligibility vars/formulas
-   Default `:directed false` enforces an undirected path; `:directed true` enforces a directed path.
-   Accepts same options map as `fd/connected` (e.g. `{:spanning true}` for Hamiltonian path).
-```
-
-Constrains the selected subgraph to be a single simple (non-self-intersecting) path starting at `source` and ending at `dest`. Both endpoints are flexible: pass a specific node, a set of candidate nodes, a predicate function, or a `{node bool-expr}` eligibility map.
-
-**Good for:** Constrained shortest paths (e.g., shortest path with negative weights, resource budgets, or mandatory/forbidden waypoints), Hamiltonian paths (`{:spanning true}`), Hidato puzzles, and routing from any of several depots to any of several exits.
-
-```clojure
-;; Hamiltonian path from :a to :d visiting every node exactly once
-=> (let [g [[:a :b] [:b :c] [:c :d] [:a :d] [:b :d]]
-         c (fd/path g :a :d {:spanning true})]
-     (fd/subgraph (fd/solve [c])))
-{:nodes #{:c :b :d :a}, :edges [[:a :b] [:b :c] [:c :d]]}
-```
-
-#### hcp
-
-```
--------------------------
-rolling-stones.fd/hcp
-([g] [g opts])
-  Hamiltonian / single-cycle constraint over graph `g` (Ubergraph-style inits).
-   Default `:directed false` enforces an undirected single cycle; `:directed true` enforces
-   a directed single cycle. Empty and singleton subgraphs are allowed unless constrained
-   (e.g. `{:spanning true}` for a full Hamiltonian cycle, or `(at-least 2 (fd/node-vars c))`).
-   Accepts same options map as `fd/connected`.
-```
-
-Constrains the selected subgraph to be a single simple cycle (with no disconnected subtours). With `{:spanning true}` it enforces a Hamiltonian cycle visiting every node; without `:spanning` it finds a single cycle over a subset of nodes. Large graphs automatically switch to a strategy of incremental lazy subtour-elimination cuts for better performance.
-
-**Good for:** The Traveling Salesman Problem (TSP) and Prize-Collecting TSP, knight's tours, loop-finding logic puzzles (Slitherlink, Masyu, Yajilin), and single-loop routing with side constraints.
-
-```clojure
-;; Minimum-cost Hamiltonian cycle (TSP) on a 4-node graph
-=> (let [g [[:a :b] [:b :c] [:c :d] [:d :a] [:a :c] [:b :d]]
-         c (fd/hcp g {:spanning true})]
-     (fd/subgraph
-       (fd/solve [c]
-                 {:minimize (fd/scalar-product {[:a :b] 2, [:b :c] 5, [:c :d] 2,
-                                                [:d :a] 5, [:a :c] 1, [:b :d] 1})})))
-{:nodes #{:c :b :d :a}, :edges [[:a :b] [:c :d] [:a :c] [:b :d]]}
-```
-
-#### circuit & subcircuit
-
-```
--------------------------
-rolling-stones.fd/circuit
-([succs] [succs opts])
-  Hamiltonian circuit constraint over FD integer successor variables `succs`.
-   `succs[i]` is the index of the successor visited after node `i`.
-   Uses 0-based indexing by default (pass {:base 1} for 1-based indexing).
--------------------------
-rolling-stones.fd/subcircuit
-([succs] [succs opts])
-  Single subcircuit constraint over FD integer successor variables `succs`.
-   Omitted nodes point to themselves (`succs[i] = base + i`); included nodes form at most
-   one single directed cycle. Uses 0-based indexing by default (pass {:base 1} for 1-based).
-```
-
-Whereas `fd/hcp` models a cycle using Boolean variables on edges of a graph, `circuit` and `subcircuit` use the classic CP successor-variable representation: `succs` is a vector of `n` FD integer variables where `succs[i] = j` means "visit node `j` immediately after node `i`." In `circuit`, all `n` nodes form one single Hamiltonian cycle; in `subcircuit`, nodes may opt out by pointing to themselves (`succs[i] = i`), while all remaining nodes form at most one single cycle. Pass `{:base 1}` for 1-based indexing.
-
-**Good for:** Dense TSP and vehicle routing problems where transition costs are naturally looked up via `(fd/nth (cost-row i) (succs i))`, sequencing problems with sequence-dependent setup times (e.g., changeover costs between jobs on a machine), and optional-visit routing (`subcircuit`).
-
-```clojure
-;; All Hamiltonian cycles on 3 nodes (0->1->2->0 and 0->2->1->0)
-=> (fd/solutions [(fd/in-all [:s0 :s1 :s2] 0 2)
-                  (fd/circuit [:s0 :s1 :s2])])
-({:s0 1, :s1 2, :s2 0} {:s0 2, :s1 0, :s2 1})
-
-;; Subcircuit on 4 nodes where node 3 is omitted (:s3 = 3) and node 0 must be included
-=> (fd/solve [(fd/in-all [:s0 :s1 :s2 :s3] 0 3)
-              (fd/subcircuit [:s0 :s1 :s2 :s3])
-              (fd/= :s3 3)
-              (fd/!= :s0 0)])
-{:s0 1, :s1 0, :s2 2, :s3 3}
-```
-
-Here, nodes `0` and `1` form a 2-cycle (`0 -> 1 -> 0`) while nodes `2` and `3` point to themselves (omitted from the cycle).
+* [`connected`](GalleryOfGlobalConstraints.md#connected) - `(fd/connected g {:spanning #{:a :c}})` - selected subgraph is connected (or strongly connected if `:directed true`)
+* [`acyclic`](GalleryOfGlobalConstraints.md#acyclic) - `(fd/acyclic g {:spanning true})` - selected subgraph has no cycles (forest, or DAG if `:directed true`)
+* [`tree`](GalleryOfGlobalConstraints.md#tree) - `(fd/tree g {:spanning true})` - selected subgraph is a tree (spanning tree with `:spanning true`, Steiner tree with `:spanning #{...}`, or arborescence if `:directed true`)
+* [`path`](GalleryOfGlobalConstraints.md#path) - `(fd/path g :a :d {:spanning true})` - simple path from source to dest (endpoints may be a node, collection/set, predicate, or `{node bool-expr}` map)
+* [`hcp`](GalleryOfGlobalConstraints.md#hcp) - `(fd/hcp g {:spanning true})` - single cycle over graph `g` (Hamiltonian cycle / TSP with `:spanning true`)
+* [`circuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit) / [`subcircuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit) - `(fd/circuit [:s0 :s1 :s2])` / `(fd/subcircuit [:s0 :s1 :s2 :s3])` - single Hamiltonian cycle (or optional-visit subcircuit where omitted nodes satisfy `s[i] = i`) over successor variables (0-based; optional `{:base 1}`)
 
 ---
 
@@ -1423,7 +693,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 | FD relations (`=`, `!=`, `<`, `<=`, `>`, `>=`), `member`, `count`, `increasing`/`decreasing` variants, `sliding-sum` | Yes | Yes |
 | `table-in`, `table-notin`, `lex<`, `lex<=` | Yes | No |
 | `all-different`, `all-different-except-0`, `cardinality`, `element`, `disjunctive`, `diffn`, `cumulative` | No | No |
-| Graph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`), `circuit`, `subcircuit`, `regular`, `nvalue`, `assignment`, `value-precede`, `value-precede-chain` | No | No |
+| Graph constraints (`connected`, `acyclic`, `tree`, `path`, `hcp`), `circuit`, `subcircuit`, `regular`, 2-arg `nvalue` (use `(fd/= (fd/nvalue xs) k)` to reify), `assignment`, `value-precede`, `value-precede-chain` | No | No |
 
 ```clojure
 ;; Direct negation of a negatable constraint (equivalent to (fd/lex< [:c :d] [:a :b]))
@@ -1450,18 +720,18 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
   + [`bool->int`](#booleans-as-integer-variables) to coerce a Boolean variable or formula into a 0/1 integer expression
 * Arithmetic & Aggregation Expressions
   + [`+`](#arithmetic-constraints), [`-`](#arithmetic-constraints), [`*`](#arithmetic-constraints), [`quot`](#arithmetic-constraints), [`rem`](#arithmetic-constraints), [`mod`](#arithmetic-constraints), [`pow`](#arithmetic-constraints)
-  + [`sum`](#sum--scalar-product), [`scalar-product`](#sum--scalar-product)
-  + [`min-of`](#min-of-max-of--abs), [`max-of`](#min-of-max-of--abs), [`abs`](#min-of-max-of--abs)
-  + [`nth`](#element--nth), [`argmax`](#argmax--argmin), [`argmin`](#argmax--argmin)
+  + [`sum`](GalleryOfGlobalConstraints.md#sum--scalar-product), [`scalar-product`](GalleryOfGlobalConstraints.md#sum--scalar-product)
+  + [`min-of`](GalleryOfGlobalConstraints.md#min-of-max-of--abs), [`max-of`](GalleryOfGlobalConstraints.md#min-of-max-of--abs), [`abs`](GalleryOfGlobalConstraints.md#min-of-max-of--abs)
+  + [`nth`](GalleryOfGlobalConstraints.md#element--nth), [`argmax`](GalleryOfGlobalConstraints.md#argmax--argmin), [`argmin`](GalleryOfGlobalConstraints.md#argmax--argmin), 1-arg [`nvalue`](GalleryOfGlobalConstraints.md#nvalue), 2-arg [`count`](GalleryOfGlobalConstraints.md#count)
 * Relational Constraints (reifiable, combinable with `rolling-stones.core` logical connectives)
   + [`=`](#arithmetic-constraints), [`!=`](#arithmetic-constraints), [`<`](#arithmetic-constraints), [`<=`](#arithmetic-constraints), [`>`](#arithmetic-constraints), [`>=`](#arithmetic-constraints)
 * Global Constraints
-  + [Distinctness & counting](#distinctness--counting): [`all-different`](#all-different), [`all-different-except-0`](#all-different-except-0), [`nvalue`](#nvalue), [`count`](#count), [`cardinality`](#cardinality), [`sliding-sum`](#sliding-sum)
-  + [Membership, lookup & tables](#membership-lookup--tables): [`member`](#member), [`element`](#element--nth), [`assignment`](#assignment), [`table-in`](#table-in--table-notin), [`table-notin`](#table-in--table-notin)
-  + [Ordering & symmetry breaking](#ordering--symmetry-breaking): [`increasing`](#increasing-increasing-strict-decreasing--decreasing-strict), [`increasing-strict`](#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing`](#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing-strict`](#increasing-increasing-strict-decreasing--decreasing-strict), [`lex<=`](#lex--lex), [`lex<`](#lex--lex), [`value-precede`](#value-precede--value-precede-chain), [`value-precede-chain`](#value-precede--value-precede-chain)
-  + [Scheduling & 2D packing](#scheduling--2d-packing): [`disjunctive`](#disjunctive), [`cumulative`](#cumulative), [`diffn`](#diffn)
-  + [Sequences & regular expressions](#sequences--regular-expressions): [`regular`](#regular-with-string-automaton--automaton-combinators), [`string->automaton`](#regular-with-string-automaton--automaton-combinators), [`automaton-cat`](#regular-with-string-automaton--automaton-combinators), [`automaton-union`](#regular-with-string-automaton--automaton-combinators), [`automaton-intersect`](#regular-with-string-automaton--automaton-combinators)
-  + [Graphs, paths & circuits](#graphs-paths--circuits): [`connected`](#connected), [`acyclic`](#acyclic), [`tree`](#tree), [`path`](#path), [`hcp`](#hcp), [`circuit`](#circuit--subcircuit), [`subcircuit`](#circuit--subcircuit)
+  + [Distinctness & counting](#distinctness--counting): [`all-different`](GalleryOfGlobalConstraints.md#all-different), [`all-different-except-0`](GalleryOfGlobalConstraints.md#all-different-except-0), [`nvalue`](GalleryOfGlobalConstraints.md#nvalue), [`count`](GalleryOfGlobalConstraints.md#count), [`cardinality`](GalleryOfGlobalConstraints.md#cardinality), [`sliding-sum`](GalleryOfGlobalConstraints.md#sliding-sum)
+  + [Membership, lookup & tables](#membership-lookup--tables): [`member`](GalleryOfGlobalConstraints.md#member), [`element`](GalleryOfGlobalConstraints.md#element--nth), [`assignment`](GalleryOfGlobalConstraints.md#assignment), [`table-in`](GalleryOfGlobalConstraints.md#table-in--table-notin), [`table-notin`](GalleryOfGlobalConstraints.md#table-in--table-notin)
+  + [Ordering & symmetry breaking](#ordering--symmetry-breaking): [`increasing`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict), [`increasing-strict`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict), [`decreasing-strict`](GalleryOfGlobalConstraints.md#increasing-increasing-strict-decreasing--decreasing-strict), [`lex<=`](GalleryOfGlobalConstraints.md#lex--lex), [`lex<`](GalleryOfGlobalConstraints.md#lex--lex), [`value-precede`](GalleryOfGlobalConstraints.md#value-precede--value-precede-chain), [`value-precede-chain`](GalleryOfGlobalConstraints.md#value-precede--value-precede-chain)
+  + [Scheduling & 2D packing](#scheduling--2d-packing): [`disjunctive`](GalleryOfGlobalConstraints.md#disjunctive), [`cumulative`](GalleryOfGlobalConstraints.md#cumulative), [`diffn`](GalleryOfGlobalConstraints.md#diffn)
+  + [Sequences & regular expressions](#sequences--regular-expressions): [`regular`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators), [`string->automaton`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators), [`automaton-cat`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators), [`automaton-union`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators), [`automaton-intersect`](GalleryOfGlobalConstraints.md#regular-with-string-automaton--automaton-combinators)
+  + [Graphs, paths & circuits](#graphs-paths--circuits): [`connected`](GalleryOfGlobalConstraints.md#connected), [`acyclic`](GalleryOfGlobalConstraints.md#acyclic), [`tree`](GalleryOfGlobalConstraints.md#tree), [`path`](GalleryOfGlobalConstraints.md#path), [`hcp`](GalleryOfGlobalConstraints.md#hcp), [`circuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit), [`subcircuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit)
 * Solving & Diagnostics
   + [`backbone`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) find forced assignments
   + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTopicsTuningDebugging.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTopicsTuningDebugging.md#3-graph-connectivity--cycle-encoding-graph-encoding), [`:return :solution-report`](AdvancedTopicsTuningDebugging.md#solution-reports), [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores).
@@ -1471,16 +741,18 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 * Working with Solutions & Graph Constraints
   + [`int-values`](#working-with-fd-solutions) extracts a sub-map of integer-valued keys from a solution
   + [`true-bools`](#working-with-fd-solutions) extracts a set of keys whose value is `true` from a solution
-  + [`node-vars`](#graphs-paths--circuits), [`edge-vars`](#graphs-paths--circuits), [`graph-vars`](#graphs-paths--circuits) inspect a graph constraint's Boolean decision variables
-  + [`subgraph`](#graphs-paths--circuits), [`subgraphs`](#graphs-paths--circuits), [`subgraph-inits`](#graphs-paths--circuits) extract selected subgraphs from a solution (with `subgraph-inits` ready for Ubergraph)
+  + [`node-vars`](GalleryOfGlobalConstraints.md#graphs-paths--circuits), [`edge-vars`](GalleryOfGlobalConstraints.md#graphs-paths--circuits), [`graph-vars`](GalleryOfGlobalConstraints.md#graphs-paths--circuits) inspect a graph constraint's Boolean decision variables
+  + [`subgraph`](GalleryOfGlobalConstraints.md#graphs-paths--circuits), [`subgraphs`](GalleryOfGlobalConstraints.md#graphs-paths--circuits), [`subgraph-inits`](GalleryOfGlobalConstraints.md#graphs-paths--circuits) extract selected subgraphs from a solution (with `subgraph-inits` ready for Ubergraph)
 * Predicates
   + `domain-decl?`, `bool-decl?`, `fd-expr?`, `fd-constraint?`
 
 ## Additional Documentation
 
+* [Gallery of Global Constraints](GalleryOfGlobalConstraints.md) — in-depth guide with docstrings, use cases, and runnable examples for every global constraint in `rolling-stones.fd`
 * [Fixed-Width Bitvectors (`rolling-stones.bv`)](bv.md) — unsigned modular arithmetic and bitwise constraints (`bv/and`, `bv/xor`, `bv/shl`, `bv/rol`, `bv/slice`, `bv/concat`, etc.)
 * [Pseudo-Boolean Engine (`rolling-stones.pb`)](pb.md) — lower-level `pb/<=`, `pb/>=`, `pb/=` (accepting weighted maps `{lit coeff}` or `[coeff lit]` pairs), `:minimize`/`:maximize` optimization, IR compilation, and custom Sat4j solver integration
 * [Advanced Topics, Tuning, and Debugging](AdvancedTopicsTuningDebugging.md) — solver settings, modeling tips, incremental solving, forced values, and unsatisfiable cores
+* [Plethora of Puzzles](https://github.com/Engelberg/plethora-of-puzzles) — a companion repository of logic, constraint, and optimization puzzles solved with Rolling Stones
 
 ## AI Disclosure
 

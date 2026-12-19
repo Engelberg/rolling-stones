@@ -3302,3 +3302,178 @@
                               (fd/solve [n (fd/= (fd/if-else test 0 1) 1)]))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
                             (fd/solve [n (NOT (fd/if-else true 1 2))]))))))
+
+(deftest nvalue-and-count-expression-test
+  (testing "Predicates and diagnostic-form distinguish expression vs constraint arities"
+    (is (fd/fd-expr? (fd/nvalue [:a :b])))
+    (is (not (fd/fd-constraint? (fd/nvalue [:a :b]))))
+    (is (fd/fd-constraint? (fd/nvalue [:a :b] :k)))
+    (is (not (fd/fd-expr? (fd/nvalue [:a :b] :k))))
+    (is (fd/fd-expr? (fd/count [:a :b] 1)))
+    (is (not (fd/fd-constraint? (fd/count [:a :b] 1))))
+    (is (fd/fd-constraint? (fd/count [:a :b] 1 :c)))
+    (is (not (fd/fd-expr? (fd/count [:a :b] 1 :c))))
+    (is (= '(fd/nvalue [:a :b]) (rolling-stones.sat/diagnostic-form (fd/nvalue [:a :b]))))
+    (is (= '(fd/count [:a :b] 1) (rolling-stones.sat/diagnostic-form (fd/count [:a :b] 1)))))
+
+  (testing "(fd/nvalue exprs) equality, inequalities, pure :sat, and direct optimization"
+    ;; Exhaustive equality matches relational form and stays pure :sat
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (fd/in :n 1 3)
+                                   (fd/= (fd/nvalue [:a :b :c]) :n)]))
+          exp (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                          {:a a :b b :c c :n (count (set [a b c]))}))]
+      (is (= 27 (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Inequalities (native cardinality on indicator Booleans)
+    (let [le2 (set (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                  (fd/<= (fd/nvalue [:a :b :c]) 2)]))
+          exp-le2 (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]
+                                  :when (<= (count (set [a b c])) 2)]
+                              {:a a :b b :c c}))]
+      (is (= exp-le2 le2)))
+
+    ;; Direct :minimize without introducing a :k variable (K3 + leaf => chromatic number = 3)
+    (let [sol (fd/solve [(fd/in-all [:c0 :c1 :c2 :c3] 1 4)
+                         (fd/!= :c0 :c1) (fd/!= :c1 :c2) (fd/!= :c0 :c2)
+                         (fd/!= :c2 :c3)]
+                        {:minimize (fd/nvalue [:c0 :c1 :c2 :c3])})]
+      (is (= 3 (count (set (vals sol)))))
+      (is (= 3 (:objective (meta sol))))
+      (is (true? (:optimal? (meta sol)))))
+
+    ;; Direct :maximize on 3 vars in 1..4
+    (let [sol (fd/solve [(fd/in-all [:a :b :c] 1 4)]
+                        {:maximize (fd/nvalue [:a :b :c])})]
+      (is (= 3 (count (set (vals sol)))))
+      (is (= 3 (:objective (meta sol)))))
+
+    ;; Large domain (> 256) triggers O(k^2) first-occurrence encoding in expression form
+    (let [sol (fd/solve [(fd/in-all [:x :y :z] 0 1000)
+                         (fd/= :x 500)
+                         (fd/= :y 500)
+                         (fd/> :z 600)
+                         (fd/= (fd/nvalue [:x :y :z]) 2)])]
+      (is (= 500 (:x sol) (:y sol)))
+      (is (> (:z sol) 600))))
+
+  (testing "(fd/nvalue exprs) arithmetic composition, reification, guarded partial exprs, edge cases"
+    ;; Arithmetic composition + CSE
+    (let [sols (set (fd/solutions [(fd/in-all [:a :b :c :d] 1 2)
+                                   (fd/= (fd/+ (fd/nvalue [:a :b]) (fd/nvalue [:c :d])) 3)]))
+          exp (into #{} (for [a [1 2] b [1 2] c [1 2] d [1 2]
+                              :when (= 3 (+ (count (set [a b])) (count (set [c d]))))]
+                          {:a a :b b :c c :d d}))]
+      (is (= exp sols)))
+
+    ;; Reified inside IFF
+    (let [sols (set (fd/solutions [(fd/in-all [:a :b :c] 1 2)
+                                   (IFF :all-same (fd/= (fd/nvalue [:a :b :c]) 1))]))
+          exp (into #{} (for [a [1 2] b [1 2] c [1 2]]
+                          {:a a :b b :c c :all-same (= 1 (count (set [a b c])))}))]
+      (is (= exp sols)))
+
+    ;; Guarded partial expression preserves definedness under IMP
+    (let [sols (set (fd/solutions [(fd/in :x 6 6)
+                                   (fd/in :y 0 2)
+                                   (fd/in :z 3 3)
+                                   (IMP :flag (fd/= (fd/nvalue [(fd/quot :x :y) :z]) 2))]))
+          exp (into #{} (for [y [0 1 2] flag [false true]
+                              :when (or (not flag)
+                                        (and (not= y 0) (= 2 (count (set [(quot 6 y) 3])))))]
+                          {:x 6 :y y :z 3 :flag flag}))]
+      (is (= exp sols)))
+
+    ;; Empty, singleton, constant vectors, and constant objective
+    (is (= {:n 0} (fd/solve [(fd/in :n 0 3) (fd/= (fd/nvalue []) :n)])))
+    (is (= {:a 2 :n 1} (fd/solve [(fd/in :a 2 2) (fd/in :n 0 3) (fd/= (fd/nvalue [:a]) :n)])))
+    (is (= {:n 2} (fd/solve [(fd/in :n 0 3) (fd/= (fd/nvalue [2 2 5]) :n)])))
+    (let [sol (fd/solve [(fd/in :a 1 2)] {:minimize (fd/nvalue [:a])})]
+      (is (= 1 (:objective (meta sol)))))
+
+    ;; Bare expression in Boolean position & undeclared vars rejected
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
+                          (fd/solve [(fd/in-all [:a :b] 1 3) (fd/nvalue [:a :b])])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
+                          (fd/solve [(fd/in-all [:a :b] 1 3) (AND (fd/nvalue [:a :b]) true)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :a 1 3) (fd/= (fd/nvalue [:typo]) 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :a 1 3) (fd/= (fd/nvalue [:a :typo]) 1)]))))
+
+  (testing "(fd/count exprs val) equality, inequalities, pure :sat, optimization, reification"
+    ;; Exhaustive equality matches relational form and stays pure :sat
+    (let [sols (vec (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (fd/in :n 0 3)
+                                   (fd/= (fd/count [:a :b :c] 2) :n)]))
+          exp (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                          {:a a :b b :c c :n (count (filter #(= 2 %) [a b c]))}))]
+      (is (= 27 (count sols)))
+      (is (= exp (set sols)))
+      (is (= :sat (:solver (meta (first sols))))))
+
+    ;; Variable val + inequality
+    (let [sols (set (fd/solutions [(fd/in-all [:a :b :c] 1 2)
+                                   (fd/in :v 1 2)
+                                   (fd/>= (fd/count [:a :b :c] :v) 2)]))
+          exp (into #{} (for [a [1 2] b [1 2] c [1 2] v [1 2]
+                              :when (>= (count (filter #(= v %) [a b c])) 2)]
+                          {:a a :b b :c c :v v}))]
+      (is (= exp sols)))
+
+    ;; Direct :minimize and :maximize on fd/count
+    (let [sol-min (fd/solve [(fd/in-all [:a :b :c :d] 1 3)
+                             (fd/>= (fd/+ :a :b :c :d) 5)
+                             (fd/<= (fd/+ :a :b :c :d) 6)]
+                            {:minimize (fd/count [:a :b :c :d] 1)})
+          sol-max (fd/solve [(fd/in-all [:a :b :c] 1 3)
+                             (fd/<= (fd/+ :a :b :c) 7)
+                             (fd/>= (fd/+ :a :b :c) 5)]
+                            {:maximize (fd/count [:a :b :c] 1)})]
+      ;; Sum in 5..6 with 4 vars in 1..3: can avoid 1 completely? Min without 1 is 2+2+2+2=8 > 6!
+      ;; With one 1: 1+2+2+2=7 > 6! With two 1s: 1+1+2+2=6! So min count of 1 is 2.
+      (is (= 2 (:objective (meta sol-min))))
+      (is (= 2 (count (filter #(= 1 %) (vals sol-min)))))
+      ;; Sum in 5..7 with 3 vars in 1..3: with two 1s, 1+1+3=5! With three 1s, 3 < 5. So max count of 1 is 2.
+      (is (= 2 (:objective (meta sol-max))))
+      (is (= 2 (count (filter #(= 1 %) (vals sol-max))))))
+
+    ;; Arithmetic composition + reification inside IFF
+    (let [sols (set (fd/solutions [(fd/in-all [:a :b :c] 1 3)
+                                   (IFF :mostly-low
+                                        (fd/>= (fd/+ (fd/count [:a :b :c] 1)
+                                                     (fd/count [:a :b :c] 2))
+                                               2))]))
+          exp (into #{} (for [a [1 2 3] b [1 2 3] c [1 2 3]]
+                          {:a a :b b :c c
+                           :mostly-low (>= (+ (count (filter #(= 1 %) [a b c]))
+                                              (count (filter #(= 2 %) [a b c])))
+                                           2)}))]
+      (is (= exp sols)))
+
+    ;; Guarded partial expression under IMP
+    (let [sols (set (fd/solutions [(fd/in :x 6 6)
+                                   (fd/in :y 0 3)
+                                   (fd/in :z 2 2)
+                                   (IMP :flag (fd/= (fd/count [(fd/quot :x :y) :z] 2) 2))]))
+          exp (into #{} (for [y [0 1 2 3] flag [false true]
+                              :when (or (not flag)
+                                        (and (not= y 0) (= 2 (count (filter #(= 2 %) [(quot 6 y) 2])))))]
+                          {:x 6 :y y :z 2 :flag flag}))]
+      (is (= exp sols)))
+
+    ;; Empty exprs, constant objective, error cases
+    (is (= {:n 0} (fd/solve [(fd/in :n 0 3) (fd/= (fd/count [] 1) :n)])))
+    (let [sol (fd/solve [(fd/in :a 1 2)] {:minimize (fd/count [] 1)})]
+      (is (= 0 (:objective (meta sol)))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :a 1 2) (fd/= (fd/count [] :typo) 0)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Undeclared FD variable"
+                          (fd/solve [(fd/in :x 0 1)
+                                     (IMP false (at-least 1 [(fd/= (fd/count [:x :typo] 1) 1)]))])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
+                          (fd/solve [(fd/in-all [:a :b] 1 3) (fd/count [:a :b] 1)])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Boolean constraint"
+                          (fd/solve [(fd/in-all [:a :b] 1 3) (NOT (fd/count [:a :b] 1))])))))

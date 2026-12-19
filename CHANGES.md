@@ -1,5 +1,9 @@
 # Rolling Stones Change Log
 
+## 2.0.1
+
+* Added expression forms for `fd/nvalue` (`(fd/nvalue exprs)`) and `fd/count` (`(fd/count exprs val)`) alongside their existing relational arities, so both can be used directly inside arithmetic expressions, inequalities, reified Boolean formulas, and `:minimize`/`:maximize` objectives.
+
 ## 2.0.0
 
 * Added [incremental solving](AdvancedTopicsTuningDebugging.md#incremental-solving) across the SAT, PB, FD and BV solvers. Pass the usual solve function and model to `rolling-stones.core/open-session`, for example `(sat/open-session fd/solve model)`. Use `rolling-stones.core/query-session` to test temporary assumptions. Single-solution calls support [`:return :solution-report`](AdvancedTopicsTuningDebugging.md#solution-reports).
