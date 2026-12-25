@@ -196,8 +196,8 @@ public final class CdclEngine {
     private int[] heapPos = new int[17]; // -1 if not in heap
     private int heapSize = 0;
     private double varInc = 1.0;
-    private double varDecay = 0.95; // Standard Glucose / CaDiCaL VSIDS decay from conflict 0
-    private static final double VAR_DECAY_MAX = 0.95;
+    double varDecay = 0.95; // Standard Glucose / CaDiCaL VSIDS decay from conflict 0
+    double varDecayMax = 0.95;
 
     // VMTF queue (Variable Move-To-Front for Focused mode)
     private int[] vmtfPrev = new int[17];
@@ -210,8 +210,12 @@ public final class CdclEngine {
 
     // Dual-mode search state (Focused vs Stable)
     // Start in Focused EVSIDS mode, alternating Focused (rapid EMA restarts) & Stable (Luby + target phase)
-    private boolean stableMode = false;
-    private boolean useVmtfInFocused = false;
+    boolean stableMode = false;
+    boolean useVmtfInFocused = false;
+    boolean enableModeSwitch = true;
+    boolean enableRephase = true;
+    double fastLbdMult = 1.25;
+    long stableRestartBase = 512;
     private long nextModeSwitch = 2000;
     private int modePhase = 1;
 
@@ -228,7 +232,6 @@ public final class CdclEngine {
     // Reluctant doubling (Luby) restart state (Stable mode)
     private long reluctantU = 1, reluctantV = 1;
     private long nextStableRestart = 512;
-    private static final long STABLE_RESTART_BASE = 512;
 
     // Target / best phase & rephasing state
     private int targetTrailLen = 0;
@@ -275,8 +278,17 @@ public final class CdclEngine {
     private long conflictLimit = Long.MAX_VALUE;
     private long startConflicts = 0;
     private boolean hasTimeLimit = false;
-    private boolean hasConflictLimit = false;
+    boolean hasConflictLimit = false;
     private boolean timedOut = false;
+
+    // Multicore portfolio state (inactive & zero-overhead when threads == 1!)
+    int threads = 1;
+    private java.util.concurrent.atomic.AtomicBoolean externalCancel = null;
+    private SharedClausePool sharedPool = null;
+    private int portfolioWorkerId = -1;
+    private int sharedUnitCursor = 0;
+    private int sharedClauseCursor = 0;
+    private boolean inPortfolioWorker = false;
 
     // Statistics
     public long statStarts = 0;
@@ -307,12 +319,349 @@ public final class CdclEngine {
         Arrays.fill(heapPos, -1);
     }
 
+    /** Configure a preset search strategy profile (0 = default, 1..5 = portfolio diversity). */
+    public void configureProfile(int profile) {
+        switch (profile) {
+            case 1: // Kissat-style VMTF Focused + faster Stable Luby
+                useVmtfInFocused = true;
+                stableMode = false;
+                enableModeSwitch = true;
+                enableRephase = true;
+                varDecay = 0.95;
+                varDecayMax = 0.95;
+                fastLbdMult = 1.20;
+                stableRestartBase = 256;
+                nextStableRestart = 256;
+                break;
+            case 2: // Pure Glucose Focused (rapid EMA restarts, no slow Luby mode)
+                useVmtfInFocused = false;
+                stableMode = false;
+                enableModeSwitch = false;
+                enableRephase = true;
+                varDecay = 0.95;
+                varDecayMax = 0.95;
+                fastLbdMult = 1.25;
+                break;
+            case 3: // Pure Stable EVSIDS + Fast Luby 100, NO Rephasing (MiniSat/Glucose-like)
+                useVmtfInFocused = false;
+                stableMode = true;
+                enableModeSwitch = false;
+                enableRephase = false;
+                varDecay = 0.95;
+                varDecayMax = 0.95;
+                stableRestartBase = 100;
+                nextStableRestart = 100;
+                phaseMode = PHASE_SAVED;
+                break;
+            case 4: // Aggressive decay + rapid EMA + inverted initial phase
+                useVmtfInFocused = false;
+                stableMode = false;
+                enableModeSwitch = true;
+                enableRephase = true;
+                varDecay = 0.85;
+                varDecayMax = 0.92;
+                fastLbdMult = 1.15;
+                stableRestartBase = 128;
+                nextStableRestart = 128;
+                for (int v = 1; v <= numVars; v++) savedPhase[v] = 0;
+                break;
+            case 5: // High decay (0.98) + long Luby 512 + VMTF Focused
+                useVmtfInFocused = true;
+                stableMode = true;
+                enableModeSwitch = true;
+                enableRephase = false;
+                varDecay = 0.98;
+                varDecayMax = 0.98;
+                stableRestartBase = 512;
+                nextStableRestart = 512;
+                break;
+            default: // Profile 0: default
+                useVmtfInFocused = false;
+                stableMode = false;
+                enableModeSwitch = true;
+                enableRephase = true;
+                varDecay = 0.95;
+                varDecayMax = 0.95;
+                fastLbdMult = 1.25;
+                stableRestartBase = 512;
+                nextStableRestart = 512;
+                break;
+        }
+    }
+
     int getBinConfA() { return binConfA; }
     int getBinConfB() { return binConfB; }
     double getSlowLbdEma() { return slowLbdEma; }
-    boolean isTimeExpired() { return hasTimeLimit && System.nanoTime() >= deadlineNanos; }
+    void setTimedOut(boolean v) { this.timedOut = v; }
+    boolean isTimeExpired() {
+        if (externalCancel != null && externalCancel.get()) return true;
+        return hasTimeLimit && System.nanoTime() >= deadlineNanos;
+    }
     boolean isConflictLimitReached(long extraConflicts) {
         return hasConflictLimit && (statConflicts + extraConflicts - startConflicts) >= conflictLimit;
+    }
+
+    void attachPortfolio(int workerId, java.util.concurrent.atomic.AtomicBoolean cancelFlag, SharedClausePool pool) {
+        this.portfolioWorkerId = workerId;
+        this.externalCancel = cancelFlag;
+        this.sharedPool = pool;
+        this.sharedUnitCursor = 0;
+        this.sharedClauseCursor = 0;
+        this.inPortfolioWorker = true;
+    }
+
+    void detachPortfolio() {
+        this.portfolioWorkerId = -1;
+        this.externalCancel = null;
+        this.sharedPool = null;
+        this.inPortfolioWorker = false;
+    }
+
+    /** Deep-clone depth-0 engine state for an independent portfolio worker thread. */
+    CdclEngine snapshotForWorker(int profileId, int workerId,
+                                 java.util.concurrent.atomic.AtomicBoolean cancelFlag,
+                                 SharedClausePool pool) {
+        CdclEngine w = new CdclEngine();
+        w.ensureVars(this.numVars);
+        int maxLitLen = 2 * this.numVars + 2;
+        System.arraycopy(this.val, 0, w.val, 0, maxLitLen);
+        if (w.trail.length < this.trailEnd + 4) {
+            w.trail = new int[Math.max(this.trailEnd + 16, this.trail.length)];
+        }
+        System.arraycopy(this.trail, 0, w.trail, 0, this.trailEnd);
+        w.trailEnd = this.trailEnd;
+        w.qhead = this.trailEnd;
+        w.depth = 0;
+        for (int i = 0; i < this.trailEnd; i++) {
+            int v = w.trail[i] >>> 1;
+            w.level[v] = 0;
+            w.reason[v] = 0;
+            w.trailPos[v] = i;
+        }
+        System.arraycopy(this.savedPhase, 1, w.savedPhase, 1, this.numVars);
+        System.arraycopy(this.targetPhase, 1, w.targetPhase, 1, this.numVars);
+        System.arraycopy(this.bestPhase, 1, w.bestPhase, 1, this.numVars);
+
+        // Clone binary watches
+        for (int l = 2; l < maxLitLen; l++) {
+            int bl = this.binLen[l];
+            if (bl > 0) {
+                w.binWatches[l] = Arrays.copyOf(this.binWatches[l], bl);
+                w.binLen[l] = bl;
+            }
+        }
+        w.statBinaryClauses = this.statBinaryClauses;
+
+        // Clone clause arena & watches
+        w.arena = Arrays.copyOf(this.arena, Math.max(1024, this.arenaUsed));
+        w.arenaUsed = this.arenaUsed;
+        w.arenaDead = this.arenaDead;
+        w.clauseRefs = Arrays.copyOf(this.clauseRefs, Math.max(256, this.clauseCount));
+        w.clauseCount = this.clauseCount;
+        w.irredundantClauseCount = this.irredundantClauseCount;
+        w.learnedCount = this.learnedCount;
+        w.localLearnedCount = this.localLearnedCount;
+        for (int l = 2; l < maxLitLen; l++) {
+            int wl = this.watchLen[l];
+            if (wl > 0) {
+                w.watches[l] = Arrays.copyOf(this.watches[l], wl);
+                w.watchLen[l] = wl;
+            }
+        }
+
+        // Clone native AMOs (underlying int[] cliques are immutable)
+        if (this.hasAMO) {
+            w.hasAMO = true;
+            w.amos.addAll(this.amos);
+            for (int l = 2; l < maxLitLen; l++) {
+                int al = this.amoWatchLen[l];
+                if (al > 0) {
+                    w.amoWatches[l] = Arrays.copyOf(this.amoWatches[l], al);
+                    w.amoWatchLen[l] = al;
+                }
+            }
+        }
+
+        // Clone native Cardinality constraints (CardConstr.lits mutates watch order per worker!)
+        if (this.hasCard) {
+            w.hasCard = true;
+            for (CardConstr c : this.cards) {
+                w.cards.add(new CardConstr(Arrays.copyOf(c.lits, c.lits.length), c.d));
+            }
+            for (int l = 2; l < maxLitLen; l++) {
+                int cl = this.cardWatchLen[l];
+                if (cl > 0) {
+                    w.cardWatches[l] = Arrays.copyOf(this.cardWatches[l], cl);
+                    w.cardWatchLen[l] = cl;
+                }
+            }
+        }
+
+        // Clone primitive-long PB constraints (lits & coeffs immutable; slack/used mutable!)
+        if (this.hasPB) {
+            w.hasPB = true;
+            w.hasOriginalPB = this.hasOriginalPB;
+            w.learnedPbCount = this.learnedPbCount;
+            for (PBConstr pb : this.pbs) {
+                PBConstr copy = new PBConstr(pb.lits, pb.coeffs, pb.rhs, pb.weightSum, pb.learned, pb.lbd);
+                copy.used = pb.used;
+                copy.slack = pb.slack;
+                w.pbs.add(copy);
+            }
+            for (int l = 2; l < maxLitLen; l++) {
+                int pl = this.pbWatchLen[l];
+                if (pl > 0) {
+                    w.pbWatches[l] = Arrays.copyOf(this.pbWatches[l], pl);
+                    w.pbWatchLen[l] = pl;
+                }
+            }
+        }
+
+        // Clone BigInteger PB constraints
+        if (this.hasBigPB) {
+            w.hasBigPB = true;
+            for (BigPBConstr bp : this.bigPbs) {
+                BigPBConstr copy = new BigPBConstr(bp.lits, bp.coeffs, bp.rhs, bp.weightSum);
+                copy.slack = bp.slack;
+                w.bigPbs.add(copy);
+            }
+            for (int l = 2; l < maxLitLen; l++) {
+                int bpl = this.bigPbWatchLen[l];
+                if (bpl > 0) {
+                    w.bigPbWatches[l] = Arrays.copyOf(this.bigPbWatches[l], bpl);
+                    w.bigPbWatchLen[l] = bpl;
+                }
+            }
+        }
+
+        // Share mined AMO cliques read-only for CuttingPlanes
+        if (this.cuttingPlanes.hasMinedAmos) {
+            w.cuttingPlanes.registerMinedAmos(this.cuttingPlanes.getMinedAmos());
+            w.cuttingPlanes.minedAmoCutsDisabled = this.cuttingPlanes.minedAmoCutsDisabled;
+            w.cuttingPlanes.pbClauseCutsThrottled = this.cuttingPlanes.pbClauseCutsThrottled;
+        }
+
+        // Configure worker profile + mild deterministic activity & phase diversification
+        w.preprocessed = true;
+        w.lookaheadAttempted = true;
+        w.threads = 1;
+        w.configureProfile(profileId);
+        if (this.phaseMode != PHASE_AUTO) {
+            w.phaseMode = this.phaseMode;
+        }
+        Random wrng = new Random(workerId * 0x9E3779B97F4A7C15L ^ 0xBF58476D1CE4E5B9L);
+        w.heapSize = 0;
+        Arrays.fill(w.heapPos, -1);
+        double scale = Math.max(1e-6, this.varInc * 0.05);
+        for (int v = 1; v <= this.numVars; v++) {
+            w.activity[v] = this.activity[v] + wrng.nextDouble() * scale;
+            if (w.phaseMode == PHASE_AUTO && (workerId & 1) == 1 && (wrng.nextInt(4) == 0)) {
+                w.savedPhase[v] ^= 1;
+            }
+            if (w.val[v << 1] == 0) {
+                w.heapPush(v);
+            }
+        }
+        w.varInc = this.varInc;
+        w.attachPortfolio(workerId, cancelFlag, pool);
+        return w;
+    }
+
+    /** Absorb winning model / UNSAT state / unsatCore from a helper portfolio worker into this engine. */
+    void absorbWinner(int status, CdclEngine winner, boolean hasAssumptions) {
+        this.statConflicts += winner.statConflicts;
+        this.statDecisions += winner.statDecisions;
+        this.statPropagations += winner.statPropagations;
+        backtrack(0);
+        if (status == STATUS_UNSAT) {
+            if (hasAssumptions) {
+                this.unsatCore = Arrays.copyOf(winner.unsatCore, winner.unsatCore.length);
+            } else {
+                this.inconsistent = true;
+                this.unsatCore = EMPTY_INT;
+            }
+        } else if (status == STATUS_SAT) {
+            for (int v = 1; v <= this.numVars; v++) {
+                int pos = v << 1;
+                if (this.val[pos] == 0) {
+                    int lit = (winner.val[pos] > 0) ? pos : (pos | 1);
+                    pushLookaheadDecision(lit);
+                }
+            }
+            this.lastSolveWasSat = true;
+            this.lastSatNumVars = this.numVars;
+            this.lastAssumptions = EMPTY_INT;
+        }
+    }
+
+    /** Import shared units & short glue clauses from SharedClausePool at depth 0. Returns false on UNSAT. */
+    private boolean importSharedClauses() {
+        if (sharedPool == null || depth != 0) return true;
+        int uEnd = sharedPool.getUnitCount();
+        boolean added = false;
+        while (sharedUnitCursor < uEnd) {
+            int u = sharedPool.getUnitAt(sharedUnitCursor++);
+            if (u < 2 || u >= val.length) continue;
+            if (val[u] < 0) { inconsistent = true; return false; }
+            if (val[u] == 0) {
+                assign(u, 0);
+                added = true;
+            }
+        }
+        if (added && propagate() != 0) {
+            inconsistent = true;
+            return false;
+        }
+
+        int cEnd = sharedPool.getClauseSeq();
+        if (sharedClauseCursor < cEnd) {
+            sharedClauseCursor = sharedPool.clampClauseCursor(sharedClauseCursor, cEnd);
+            int budget = 24;
+            while (sharedClauseCursor < cEnd && budget-- > 0) {
+                int[] packed = sharedPool.getClauseAt(sharedClauseCursor++);
+                if (packed == null || packed[0] == portfolioWorkerId) continue;
+                int plen = packed.length - 1;
+                if (scratchLits.length < plen) scratchLits = new int[plen * 2];
+                int k = 0;
+                boolean sat = false;
+                for (int i = 1; i < packed.length; i++) {
+                    int l = packed[i];
+                    byte vl = val[l];
+                    if (vl > 0) { sat = true; break; }
+                    if (vl == 0) scratchLits[k++] = l;
+                }
+                if (sat) continue;
+                if (k == 0) { inconsistent = true; return false; }
+                if (k == 1) {
+                    if (val[scratchLits[0]] < 0) { inconsistent = true; return false; }
+                    if (val[scratchLits[0]] == 0) {
+                        assign(scratchLits[0], 0);
+                        if (propagate() != 0) { inconsistent = true; return false; }
+                    }
+                } else if (k == 2) {
+                    addBinWatch(scratchLits[0] ^ 1, scratchLits[1]);
+                    addBinWatch(scratchLits[1] ^ 1, scratchLits[0]);
+                    statBinaryClauses++;
+                } else {
+                    allocClause(scratchLits, k, true, Math.min(2, k));
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Entry point for ParallelPortfolio workers (skips preprocessing & re-launching portfolio). */
+    int solveWorker(int[] assumptions, long timeoutNanos, boolean useTimeLimit) {
+        this.unsatCore = EMPTY_INT;
+        this.timedOut = false;
+        this.startConflicts = statConflicts;
+        this.hasTimeLimit = useTimeLimit;
+        this.deadlineNanos = useTimeLimit ? System.nanoTime() + timeoutNanos : 0L;
+        this.hasConflictLimit = false;
+        this.conflictLimit = Long.MAX_VALUE;
+        if (inconsistent) return STATUS_UNSAT;
+        if (depth > 0) backtrack(0);
+        return solveCoreLoop(assumptions);
     }
 
     void pushLookaheadDecision(int lit) {
@@ -341,8 +690,8 @@ public final class CdclEngine {
     }
 
     void finishCutBumpAndEma(int lbd) {
-        if (varDecay < VAR_DECAY_MAX && (statConflicts & 1023) == 0) {
-            varDecay = Math.min(VAR_DECAY_MAX, varDecay + 0.01);
+        if (varDecay < varDecayMax && (statConflicts & 1023) == 0) {
+            varDecay = Math.min(varDecayMax, varDecay + 0.01);
         }
         varInc /= varDecay;
         emaCount++;
@@ -2258,9 +2607,9 @@ public final class CdclEngine {
             for (int i = bumpLen - 1; i >= 0; i--) vmtfBump(bumpBuf[i]);
             vmtfBump(uipLit >>> 1);
         }
-        // Adaptive VSIDS decay: ramp 0.80 -> 0.95 over first 15k conflicts
-        if (varDecay < VAR_DECAY_MAX && (statConflicts & 1023) == 0) {
-            varDecay = Math.min(VAR_DECAY_MAX, varDecay + 0.01);
+        // Adaptive VSIDS decay: ramp toward varDecayMax
+        if (varDecay < varDecayMax && (statConflicts & 1023) == 0) {
+            varDecay = Math.min(varDecayMax, varDecay + 0.01);
         }
         varInc /= varDecay;
 
@@ -2283,15 +2632,21 @@ public final class CdclEngine {
 
         if (learnedLen == 1) {
             assign(uipLit, 0);
+            if (sharedPool != null) sharedPool.publishUnit(uipLit);
         } else if (learnedLen == 2) {
             int a = learnedBuf[0], b = learnedBuf[1];
             addBinWatch(a ^ 1, b);
             addBinWatch(b ^ 1, a);
             statBinaryClauses++;
             assign(a, REASON_BIN_FLAG | (b ^ 1));
+            if (sharedPool != null) sharedPool.publishBinary(a, b, portfolioWorkerId);
         } else {
             int cref = allocClause(learnedBuf, learnedLen, true, lbd);
             assign(uipLit, cref);
+            int maxShareLen = hasOriginalPB ? 10 : 5;
+            if (sharedPool != null && learnedLen <= maxShareLen && lbd <= 2) {
+                sharedPool.publishClause(learnedBuf, learnedLen, portfolioWorkerId);
+            }
         }
     }
 
@@ -2686,7 +3041,7 @@ public final class CdclEngine {
             conflictsSinceRestart = 0;
             return false;
         }
-        return fastLbdEma > 1.25 * slowLbdEma;
+        return fastLbdEma > fastLbdMult * slowLbdEma;
     }
 
     private void advanceReluctant() {
@@ -2696,7 +3051,7 @@ public final class CdclEngine {
         } else {
             reluctantV <<= 1;
         }
-        nextStableRestart = statConflicts + STABLE_RESTART_BASE * reluctantV;
+        nextStableRestart = statConflicts + stableRestartBase * reluctantV;
     }
 
     /** Partial trail reuse on restart (keep decision levels whose decision var outranks next var). */
@@ -2706,10 +3061,10 @@ public final class CdclEngine {
         if (stableMode) advanceReluctant();
 
         // Check if we need DB reduction or rephasing -> must backtrack all the way to 0!
-        if (statConflicts >= nextReduce || (phaseMode == PHASE_AUTO && statConflicts >= nextRephase)) {
+        if (statConflicts >= nextReduce || (enableRephase && phaseMode == PHASE_AUTO && statConflicts >= nextRephase)) {
             backtrack(0);
             if (statConflicts >= nextReduce) reduceDB();
-            if (phaseMode == PHASE_AUTO && statConflicts >= nextRephase) rephase();
+            if (enableRephase && phaseMode == PHASE_AUTO && statConflicts >= nextRephase) rephase();
             return;
         }
 
@@ -2763,7 +3118,7 @@ public final class CdclEngine {
     }
 
     private void maybeSwitchMode() {
-        if (statConflicts < nextModeSwitch) return;
+        if (!enableModeSwitch || statConflicts < nextModeSwitch) return;
         stableMode = !stableMode;
         modePhase++;
         long span = 1000L * modePhase * modePhase;
@@ -2771,7 +3126,7 @@ public final class CdclEngine {
         if (stableMode) {
             reluctantU = 1;
             reluctantV = 1;
-            nextStableRestart = statConflicts + STABLE_RESTART_BASE;
+            nextStableRestart = statConflicts + stableRestartBase;
             targetTrailLen = 0;
         }
         conflictsSinceRestart = 0;
@@ -2879,6 +3234,10 @@ public final class CdclEngine {
             }
         }
 
+        return solveCoreLoop(assumptions);
+    }
+
+    private int solveCoreLoop(int[] assumptions) {
         // Ensure levelStart has capacity for assumptions + vars
         int needDepth = numVars + assumptions.length + 4;
         if (levelStart.length < needDepth) {
@@ -2922,7 +3281,12 @@ public final class CdclEngine {
                     }
                 }
 
-                // Check budgets
+                // Check budgets & portfolio cancellation
+                if (externalCancel != null && (statConflicts & 63) == 0 && externalCancel.get()) {
+                    backtrack(0);
+                    timedOut = true;
+                    return STATUS_TIMEOUT;
+                }
                 if (hasConflictLimit && (statConflicts - startConflicts) >= conflictLimit) {
                     backtrack(0);
                     timedOut = true;
@@ -2948,13 +3312,18 @@ public final class CdclEngine {
                 continue;
             }
 
-            // No conflict -> check periodic DB reduction, vivification & rephasing INDEPENDENTLY of restarts!
+            // No conflict -> check periodic DB reduction, vivification, clause sharing & rephasing
             boolean needPurgePb = (!hasOriginalPB && cuttingPlanes.minedAmoCutsDisabled && learnedPbCount > 0);
-            boolean needRephase = (phaseMode == PHASE_AUTO && statConflicts >= nextRephase);
+            boolean needRephase = (enableRephase && phaseMode == PHASE_AUTO && statConflicts >= nextRephase);
             boolean needVivify = (!recordProof && preprocessor.shouldVivify());
             boolean needReduce = statConflicts >= nextReduce;
-            if (needReduce || needPurgePb || needVivify || needRephase) {
+            // Only force backtrack(0) for brand-new global UNITS; import short glue clauses opportunistically when at depth 0!
+            boolean needUnitImport = (sharedPool != null && sharedPool.getUnitCount() > sharedUnitCursor);
+            boolean hasSharedClauses = (sharedPool != null && sharedPool.getClauseSeq() > sharedClauseCursor);
+            if (needReduce || needPurgePb || needVivify || needRephase || needUnitImport
+                    || (depth == 0 && hasSharedClauses)) {
                 backtrack(0);
+                if ((needUnitImport || hasSharedClauses) && !importSharedClauses()) return STATUS_UNSAT;
                 if (needReduce) reduceDB();
                 else if (needPurgePb) reduceLearnedPBs();
                 if (!inconsistent && needVivify) {
@@ -2987,11 +3356,41 @@ public final class CdclEngine {
                 continue;
             }
 
-            // Periodic time check even during long conflict-free runs
-            if (hasTimeLimit && (statDecisions & 1023) == 0 && System.nanoTime() >= deadlineNanos) {
+            // Periodic time & portfolio cancel check even during long conflict-free runs
+            if ((statDecisions & 1023) == 0 && isTimeExpired()) {
                 backtrack(0);
                 timedOut = true;
                 return STATUS_TIMEOUT;
+            }
+
+            // Delayed multicore launch: Lookahead parallelizes at 250 conflicts; CDCL portfolio at 500 conflicts!
+            if (!inPortfolioWorker && threads > 1 && !recordProof && !hasConflictLimit
+                    && (statConflicts - startConflicts) >= 250) {
+                // Check LookaheadSolver FIRST (uses zero-copy parallel cube-and-conquer!)
+                if (LookaheadSolver.shouldEngage(this, nAssump)) {
+                    lookaheadAttempted = true;
+                    LookaheadSolver la = new LookaheadSolver(this);
+                    int laStatus = la.solveFromEngine(threads);
+                    if (laStatus != LookaheadSolver.STATUS_FALLBACK) {
+                        if (laStatus == STATUS_TIMEOUT) {
+                            backtrack(0);
+                            timedOut = true;
+                        } else if (laStatus == STATUS_SAT) {
+                            lastSolveWasSat = true;
+                            lastSatNumVars = numVars;
+                        }
+                        return laStatus;
+                    }
+                }
+                if (!xorEngine.active && (statConflicts - startConflicts) >= 500) {
+                    backtrack(0);
+                    if (propagate() != 0) {
+                        inconsistent = true;
+                        return STATUS_UNSAT;
+                    }
+                    // Cap CDCL portfolio workers at 6 (memory/GC sweet spot); Lookahead uses full `threads`!
+                    return ParallelPortfolio.runPortfolio(this, assumptions, deadlineNanos, hasTimeLimit, Math.min(threads, 6));
+                }
             }
 
             // Place next assumption if any remain
@@ -3015,10 +3414,10 @@ public final class CdclEngine {
             }
 
             // Check if compact high-LBD pure-CNF core -> hand off to dedicated L1-hot LookaheadSolver!
-            if (!recordProof && LookaheadSolver.shouldEngage(this, nAssump)) {
+            if (!recordProof && !inPortfolioWorker && LookaheadSolver.shouldEngage(this, nAssump)) {
                 lookaheadAttempted = true;
                 LookaheadSolver la = new LookaheadSolver(this);
-                int laStatus = la.solveFromEngine();
+                int laStatus = la.solveFromEngine(threads);
                 if (laStatus == LookaheadSolver.STATUS_FALLBACK) {
                     // Resume CDCL seamlessly from depth 0!
                     continue;
@@ -3232,6 +3631,7 @@ public final class CdclEngine {
         heapSize = 0;
         varInc = 1.0;
         varDecay = 0.95;
+        varDecayMax = 0.95;
         vmtfPrev = new int[17];
         vmtfNext = new int[17];
         vmtfStamp = new long[17];
@@ -3240,6 +3640,11 @@ public final class CdclEngine {
         vmtfSearch = 0;
         vmtfTimestamp = 0;
         stableMode = false;
+        useVmtfInFocused = false;
+        enableModeSwitch = true;
+        enableRephase = true;
+        fastLbdMult = 1.25;
+        stableRestartBase = 512;
         nextModeSwitch = 2000;
         modePhase = 1;
         fastLbdEma = 0.0;
@@ -3249,7 +3654,7 @@ public final class CdclEngine {
         conflictsSinceRestart = 0;
         reluctantU = 1;
         reluctantV = 1;
-        nextStableRestart = STABLE_RESTART_BASE;
+        nextStableRestart = stableRestartBase;
         targetTrailLen = 0;
         bestTrailLen = 0;
         nextRephase = 1000;
@@ -3270,6 +3675,10 @@ public final class CdclEngine {
         lastSatNumVars = 0;
         inconsistent = false;
         timedOut = false;
+        externalCancel = null;
+        sharedPool = null;
+        portfolioWorkerId = -1;
+        inPortfolioWorker = false;
         statStarts = 0;
         statDecisions = 0;
         statPropagations = 0;

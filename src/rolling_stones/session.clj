@@ -5,7 +5,7 @@
   (:require [rolling-stones.sat :as sat])
   (:import [java.io Closeable]))
 
-(def open-options [:strategy :solver :solver-fn :graph-encoding :formula-mode?])
+(def open-options [:strategy :solver :solver-fn :threads :graph-encoding :formula-mode?])
 (def ^:private timeout-options [:timeout :timeout-on-conflicts :timeout-atom])
 (def query-options (conj timeout-options :return))
 (def backbone-options (conj query-options :sample :vars))

@@ -70,9 +70,37 @@ final class LookaheadSolver {
     private long conflicts = 0;
     private long propagations = 0;
     private boolean abortedFallback = false;
+    private java.util.concurrent.atomic.AtomicBoolean externalStop = null;
 
     LookaheadSolver(CdclEngine engine) {
         this.engine = engine;
+    }
+
+    /** Lightweight worker constructor sharing immutable CSR arrays read-only (zero array copy!). */
+    private LookaheadSolver(LookaheadSolver parent, java.util.concurrent.atomic.AtomicBoolean externalStop) {
+        this.engine = parent.engine;
+        this.numVars = parent.numVars;
+        this.maxLit = parent.maxLit;
+        this.binOff = parent.binOff;
+        this.binAdj = parent.binAdj;
+        this.occ3Off = parent.occ3Off;
+        this.occ3Pairs = parent.occ3Pairs;
+        this.hasLong = parent.hasLong;
+        this.longLits = parent.longLits;
+        this.occLongOff = parent.occLongOff;
+        this.occLongRefs = parent.occLongRefs;
+        this.externalStop = externalStop;
+
+        this.val = new byte[maxLit + 2];
+        this.trail = new int[numVars + 4];
+        this.binCnt = new int[maxLit + 2];
+        this.ternCnt = new int[maxLit + 2];
+        this.litH = new double[maxLit + 2];
+        this.candKeys = new long[numVars + 4];
+        this.posStamp = new int[maxLit + 2];
+        this.windfalls = new int[numVars + 4];
+        this.frameTrail = new int[numVars + 8];
+        this.frameLit = new int[numVars + 8];
     }
 
     /** Check whether the current formula qualifies as a compact high-LBD pure-CNF core. */
@@ -97,6 +125,10 @@ final class LookaheadSolver {
      * On STATUS_SAT, writes the verified assignment directly back into engine.val[]!
      */
     int solveFromEngine() {
+        return solveFromEngine(1);
+    }
+
+    int solveFromEngine(int threads) {
         if (engine.depth > 0) engine.backtrack(0);
         if (engine.inconsistent) return CdclEngine.STATUS_UNSAT;
         if (engine.propagate() != 0) {
@@ -108,6 +140,10 @@ final class LookaheadSolver {
             if (abortedFallback) return STATUS_FALLBACK;
             engine.inconsistent = true;
             return CdclEngine.STATUS_UNSAT;
+        }
+
+        if (threads > 1 && !engine.hasConflictLimit) {
+            return solveParallel(threads);
         }
 
         int status = runSearch();
@@ -126,17 +162,182 @@ final class LookaheadSolver {
             return CdclEngine.STATUS_UNSAT;
         }
         if (status == CdclEngine.STATUS_SAT) {
-            // Write complete verified assignment into engine (engine is at depth 0)
-            for (int v = 1; v <= numVars; v++) {
-                int pos = v << 1;
-                if (engine.val[pos] == 0) {
-                    int lit = (val[pos] > 0) ? pos : (pos | 1);
-                    engine.pushLookaheadDecision(lit);
-                }
-            }
+            writeModelToEngine(this.val);
             return CdclEngine.STATUS_SAT;
         }
         return CdclEngine.STATUS_TIMEOUT;
+    }
+
+    private void writeModelToEngine(byte[] modelVal) {
+        for (int v = 1; v <= numVars; v++) {
+            int pos = v << 1;
+            if (engine.val[pos] == 0) {
+                int lit = (modelVal[pos] > 0) ? pos : (pos | 1);
+                engine.pushLookaheadDecision(lit);
+            }
+        }
+    }
+
+    private void loadTrailSnapshot(int[] snap) {
+        Arrays.fill(val, (byte) 0);
+        trailEnd = snap.length;
+        for (int i = 0; i < snap.length; i++) {
+            int l = snap[i];
+            val[l] = 1;
+            val[l ^ 1] = -1;
+            trail[i] = l;
+        }
+        qhead = trailEnd;
+    }
+
+    /** Parallel Cube-and-Conquer Lookahead: expands disjoint cubes at top levels and work-steals across N threads. */
+    private int solveParallel(int threads) {
+        final int nWorkers = Math.max(2, Math.min(threads, 16));
+        final int targetCubes = Math.min(48, nWorkers * 4);
+
+        // 1. Expand exhaustive disjoint cubes from root using March lookahead splits
+        java.util.ArrayDeque<int[]> queue = new java.util.ArrayDeque<>();
+        queue.add(Arrays.copyOf(trail, trailEnd));
+
+        while (!queue.isEmpty() && queue.size() < targetCubes) {
+            if (engine.isTimeExpired()) return CdclEngine.STATUS_TIMEOUT;
+            int levelCount = queue.size();
+            for (int c = 0; c < levelCount && queue.size() < targetCubes; c++) {
+                int[] snap = queue.poll();
+                loadTrailSnapshot(snap);
+                int chosen = selectDecisionAtNode();
+                if (chosen == -2) {
+                    engine.statDecisions += nodes;
+                    engine.statConflicts += conflicts;
+                    engine.statPropagations += propagations;
+                    writeModelToEngine(this.val);
+                    return CdclEngine.STATUS_SAT;
+                }
+                if (chosen == -1) {
+                    conflicts++;
+                    continue; // Pruned UNSAT cube!
+                }
+                nodes++;
+                int baseEnd = trailEnd;
+                // Child 1: chosen
+                val[chosen] = 1;
+                val[chosen ^ 1] = -1;
+                trail[trailEnd++] = chosen;
+                qhead = baseEnd;
+                if (propagate()) {
+                    queue.add(Arrays.copyOf(trail, trailEnd));
+                } else {
+                    conflicts++;
+                }
+                undoTo(baseEnd);
+                // Child 2: ~chosen
+                int alt = chosen ^ 1;
+                val[alt] = 1;
+                val[alt ^ 1] = -1;
+                trail[trailEnd++] = alt;
+                qhead = baseEnd;
+                if (propagate()) {
+                    queue.add(Arrays.copyOf(trail, trailEnd));
+                } else {
+                    conflicts++;
+                }
+            }
+        }
+
+        if (queue.isEmpty()) {
+            engine.statDecisions += nodes;
+            engine.statConflicts += conflicts;
+            engine.statPropagations += propagations;
+            engine.inconsistent = true;
+            return CdclEngine.STATUS_UNSAT;
+        }
+
+        final int[][] cubes = queue.toArray(new int[queue.size()][]);
+        final int numCubes = cubes.length;
+        final java.util.concurrent.atomic.AtomicInteger nextCube = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicBoolean stopFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<byte[]> satValRef = new java.util.concurrent.atomic.AtomicReference<>(null);
+        final java.util.concurrent.atomic.AtomicBoolean fallbackRef = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean timeoutRef = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicLong sumNodes = new java.util.concurrent.atomic.AtomicLong(nodes);
+        final java.util.concurrent.atomic.AtomicLong sumConfs = new java.util.concurrent.atomic.AtomicLong(conflicts);
+        final java.util.concurrent.atomic.AtomicLong sumProps = new java.util.concurrent.atomic.AtomicLong(propagations);
+        final int activeWorkers = Math.min(nWorkers, numCubes);
+        final java.util.concurrent.CountDownLatch helpersDone = new java.util.concurrent.CountDownLatch(activeWorkers - 1);
+
+        final LookaheadSolver parent = this;
+        final Runnable workerTask = new Runnable() {
+            @Override
+            public void run() {
+                LookaheadSolver w = new LookaheadSolver(parent, stopFlag);
+                try {
+                    for (;;) {
+                        if (stopFlag.get()) break;
+                        int idx = nextCube.getAndIncrement();
+                        if (idx >= numCubes) break;
+                        w.loadTrailSnapshot(cubes[idx]);
+                        int st = w.runSearch();
+                        if (st == CdclEngine.STATUS_SAT) {
+                            if (satValRef.compareAndSet(null, Arrays.copyOf(w.val, w.val.length))) {
+                                stopFlag.set(true);
+                            }
+                            break;
+                        } else if (st == STATUS_FALLBACK) {
+                            fallbackRef.set(true);
+                            stopFlag.set(true);
+                            break;
+                        } else if (st == CdclEngine.STATUS_TIMEOUT) {
+                            if (!stopFlag.get()) {
+                                timeoutRef.set(true);
+                                stopFlag.set(true);
+                            }
+                            break;
+                        }
+                        // STATUS_UNSAT -> cube refuted! Grab next cube!
+                    }
+                } finally {
+                    sumNodes.addAndGet(w.nodes);
+                    sumConfs.addAndGet(w.conflicts);
+                    sumProps.addAndGet(w.propagations);
+                }
+            }
+        };
+
+        for (int i = 0; i < activeWorkers - 1; i++) {
+            ParallelPortfolio.POOL.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        workerTask.run();
+                    } finally {
+                        helpersDone.countDown();
+                    }
+                }
+            });
+        }
+
+        // Run worker 0 on calling thread
+        workerTask.run();
+
+        try {
+            helpersDone.await();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+
+        engine.statDecisions += sumNodes.get();
+        engine.statConflicts += sumConfs.get();
+        engine.statPropagations += sumProps.get();
+
+        byte[] satVal = satValRef.get();
+        if (satVal != null) {
+            writeModelToEngine(satVal);
+            return CdclEngine.STATUS_SAT;
+        }
+        if (fallbackRef.get()) return STATUS_FALLBACK;
+        if (timeoutRef.get()) return CdclEngine.STATUS_TIMEOUT;
+        engine.inconsistent = true;
+        return CdclEngine.STATUS_UNSAT;
     }
 
     private boolean buildFromEngine() {
@@ -550,7 +751,9 @@ final class LookaheadSolver {
         for (;;) {
             // Check budgets periodically
             if ((nodes & 31) == 0) {
-                if (engine.isTimeExpired() || engine.isConflictLimitReached(conflicts)) {
+                if ((externalStop != null && externalStop.get())
+                        || engine.isTimeExpired()
+                        || engine.isConflictLimitReached(conflicts)) {
                     return CdclEngine.STATUS_TIMEOUT;
                 }
                 if (conflicts >= MAX_LA_CONFLICTS) {

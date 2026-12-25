@@ -266,6 +266,21 @@
                          :supported valid-solvers})))
       chosen)))
 
+(defn resolve-threads
+  "Validate and resolve `:threads` option (`nil` -> 1, positive int -> clamped [1..16],
+   `:auto` -> min(8, availableProcessors))."
+  ^long [threads]
+  (cond
+    (nil? threads) 1
+    (clojure.core/= threads :auto)
+    (long (min 8 (max 1 (.availableProcessors (Runtime/getRuntime)))))
+    (and (integer? threads) (pos? threads))
+    (long (min 16 (long threads)))
+    :else
+    (throw (ex-info (str "Invalid :threads " (pr-str threads)
+                         "; expected a positive integer or :auto")
+                    {:option :threads :value threads}))))
+
 (defn validate-opt-strategy!
   "Validate :opt-strategy value when provided."
   [opt-strategy]
@@ -334,6 +349,7 @@
                       {:minimize (:minimize m) :maximize (:maximize m)})))
     (validate-opt-strategy! (:opt-strategy m))
     (validate-solver-choice! m)
+    (resolve-threads (:threads m))
     (resolve-phase-strategy (:strategy m))
     (when (some? (:block-vars m))
       (validate-block-vars! (:block-vars m)))
@@ -1716,8 +1732,9 @@
   "Create and populate a solver from integer-level IR:
    {:num-vars n, :clauses [...], :clause-store IntClauseStore, :cards [...], :pbs [...], :xors [...]}.
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses clause-store cards pbs xors solver solver-fn strategy needs-pb?]}]
+  [{:keys [num-vars clauses clause-store cards pbs xors solver solver-fn strategy threads needs-pb?]}]
   (let [backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
+        n-threads (resolve-threads threads)
         ^ISolver s (cond
                      solver-fn (solver-fn)
                      (clojure.core/= backend :neon) (NeonSolver.)
@@ -1726,6 +1743,8 @@
         nvars (max 1 (int (or num-vars 1)))
         n-clauses (+ (if clause-store (.clauseCount ^IntClauseStore clause-store) 0)
                      (count clauses))]
+    (when (and (instance? NeonSolver s) (clojure.core/> n-threads 1))
+      (.setThreads ^NeonSolver s (int n-threads)))
     (configure-strategy! s strategy)
     (.newVar s nvars)
     (.setExpectedNumberOfClauses s (+ n-clauses (count cards) (count pbs) (count xors)))
@@ -2004,6 +2023,7 @@
                                          :solver (:solver opts)
                                          :solver-fn (:solver-fn opts)
                                          :strategy (:strategy opts)
+                                         :threads (:threads opts)
                                          :needs-pb? (boolean (seq (:pbs ir)))))]
       {:solver solver :definitions (volatile! {})})))
 
@@ -2548,7 +2568,7 @@
      :let [opts (validate-solver-opts! opts)
            budget (or (::budget opts) (make-budget (resolve-timeout-spec opts)))]
      (:unsat? ir) nil
-     :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver solver-fn strategy lazy-cuts-fn]} opts
+     :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver solver-fn strategy threads lazy-cuts-fn]} opts
            backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
            opt-mode (or opt-strategy :auto)
            use-sat-opt? (and (some? sat-opt)
@@ -2567,7 +2587,7 @@
                                    :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
                                    :engine backend}
                             (pos? n-xors) (assoc :xor-constraints n-xors))]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :threads threads :needs-pb? needs-pb?))]
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
      :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
@@ -2683,7 +2703,7 @@
   [ir opts budget ^VecInt initial-bc extra-stats]
   (b/cond
     (:unsat? ir) nil
-    :let [{:keys [timeout-atom block-vars solver solver-fn strategy lazy-cuts-fn]} opts
+    :let [{:keys [timeout-atom block-vars solver solver-fn strategy threads lazy-cuts-fn]} opts
           backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
           needs-pb? (boolean (seq (:pbs ir)))
           num-vars (int (or (:num-vars ir) 0))
@@ -2698,7 +2718,7 @@
                                   :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
                                   :engine backend}
                            (pos? n-xors) (assoc :xor-constraints n-xors))]
-    :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+    :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :threads threads :needs-pb? needs-pb?))]
     :when (if initial-bc
             (try (.addBlockingClause solver initial-bc) true
                  (catch ContradictionException _ false))
@@ -3156,7 +3176,7 @@
         stats (model-stats adapter compiled compile-opts start)
         all (into (:user-bools compiled) ((:variables adapter) compiled))
         ;; Keep arbitrary caller options and lazy model inputs out of ordinary sessions.
-        build (partial build-search (select-keys opts [:strategy :solver :solver-fn]))]
+        build (partial build-search (select-keys opts [:strategy :solver :solver-fn :threads]))]
     (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!
                   (when retain? {:items items :opts compile-opts}))))
 

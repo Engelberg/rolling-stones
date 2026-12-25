@@ -49,6 +49,10 @@ final class CuttingPlanes {
     private int[] minedAmoWatchLen = new int[0];
     boolean hasMinedAmos = false;
 
+    java.util.ArrayList<int[]> getMinedAmos() {
+        return minedAmos;
+    }
+
     // Statistics & adaptive cut effectiveness tracking
     long cutsSucceeded = 0;
     long cutsFallback = 0;

@@ -148,6 +148,14 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         engine.phaseMode = mode;
     }
 
+    public int getThreads() {
+        return engine.threads;
+    }
+
+    public void setThreads(int threads) {
+        engine.threads = Math.max(1, Math.min(threads, 16));
+    }
+
     // -----------------------------------------------------------------------
     // External <-> internal variable translation
     // -----------------------------------------------------------------------

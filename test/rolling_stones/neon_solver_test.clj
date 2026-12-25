@@ -508,3 +508,44 @@
     (let [model [(OR :v0 :v1 :v2 :v3 :v4 :v5 :v6 :v7 :v8 :v9 :v10 :v11)]
           sols (set (repeatedly 10 #(core/solve-symbolic-formula model {:solver :neon :strategy :random})))]
       (is (> (count sols) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Multicore portfolio & parallel Lookahead (:threads) tests
+;; ---------------------------------------------------------------------------
+
+(deftest multicore-threads-option-test
+  (testing "Option validation for :threads across core, pb, fd, bv, and sessions"
+    (is (thrown-with-msg? ExceptionInfo #"Invalid :threads"
+                          (core/solve [[1 2]] {:threads 0})))
+    (is (thrown-with-msg? ExceptionInfo #"Invalid :threads"
+                          (core/solve [[1 2]] {:threads -2})))
+    (is (thrown-with-msg? ExceptionInfo #"Invalid :threads"
+                          (core/solve [[1 2]] {:threads :bogus})))
+    (with-open [s (core/open-session core/solve [[1 2] [-1 3]] {:solver :neon :threads 4})]
+      (is (= :sat (:status (core/query-session s [1] {:return :solution-report}))))
+      (is (thrown? ExceptionInfo (core/query-session s [1] {:threads 2})))))
+
+  (testing "Multicore :threads 4 and :threads :auto match Sat4j on hard random 3-SAT (Lookahead) and CDCL"
+    (let [rng (Random. 20261225)]
+      (dotimes [i 16]
+        (let [nvars (+ 45 (rand-int-rng rng 30))
+              ratio (if (even? i) 4.1 4.5)
+              clauses (gen-random-cnf rng nvars (int (* nvars ratio)) 3)
+              s4j (core/solve clauses {:solver :sat4j})
+              neo (core/solve clauses {:solver :neon :threads (if (zero? (mod i 3)) :auto 4)})]
+          (is (= (some? s4j) (some? neo))
+              (str "Multicore SAT/UNSAT mismatch trial " i))
+          (when neo
+            (is (verify-int-cnf clauses neo)
+                (str "Invalid multicore model trial " i)))))))
+
+  (testing "Multicore :threads 4 on FD optimization matches single-threaded :neon & :sat4j"
+    (let [model [(fd/in-all [:x0 :x1 :x2 :x3 :x4] 0 12)
+                 (fd/all-different [:x0 :x1 :x2 :x3 :x4])
+                 (fd/< :x0 :x1) (fd/< :x1 :x2) (fd/< :x2 :x3) (fd/< :x3 :x4)
+                 (fd/all-different (for [i (range 5) j (range (inc i) 5)]
+                                     (fd/- (keyword (str "x" j)) (keyword (str "x" i)))))]
+          r1 (fd/solve model {:minimize :x4 :solver :neon :threads 1})
+          r4 (fd/solve model {:minimize :x4 :solver :neon :threads 4})]
+      (is (= 11 (:x4 r1)))
+      (is (= 11 (:x4 r4))))))
