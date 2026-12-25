@@ -6,6 +6,8 @@
             [rolling-stones.session :as session]
             [rolling-stones.bv :as bv])
   (:import [java.util ArrayList Arrays HashMap HashSet IdentityHashMap]
+           [java.util.concurrent ConcurrentHashMap]
+           [rolling_stones.sat Not Or And Imp Iff Xor Constraint PBConstraint]
            [rolling_stones.solver IntClauseStore]))
 
 ;; ---------------------------------------------------------------------------
@@ -1360,6 +1362,9 @@
      :accept (into #{} (map id-map) raw-acc)
      :transitions compact-trans}))
 
+(def ^:private ^ConcurrentHashMap automaton-cache (ConcurrentHashMap.))
+(def ^:private ^:const automaton-cache-limit 4096)
+
 (defn string->automaton
   "Compile a regular expression string over integer symbols into an automaton map
    `{:start ..., :accept #{...}, :transitions {...}}` for use with `fd/regular`.
@@ -1371,89 +1376,96 @@
      - `(...)` grouping, `|` alternation, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` quantifiers
      - Whitespace outside `<...>` and `{...}` is ignored."
   [^String pattern]
-  (let [ast (parse-regex-ast pattern)
-        ctr (volatile! 0)
-        fresh (fn [] (vswap! ctr inc))
-        trans (volatile! {})
-        add-edge! (fn [u sym v]
-                    (vswap! trans update-in [u sym] (fnil conj #{}) v))]
-    (letfn [(compile-node [node]
-              (case (first node)
-                :empty
-                (let [s (fresh)] [s s])
+  (if-let [cached (when (string? pattern) (.get automaton-cache pattern))]
+    cached
+    (let [ast (parse-regex-ast pattern)
+          ctr (volatile! 0)
+          fresh (fn [] (vswap! ctr inc))
+          trans (volatile! {})
+          add-edge! (fn [u sym v]
+                      (vswap! trans update-in [u sym] (fnil conj #{}) v))]
+      (letfn [(compile-node [node]
+                (case (first node)
+                  :empty
+                  (let [s (fresh)] [s s])
 
-                :lit
-                (let [s (fresh) e (fresh)]
-                  (add-edge! s (second node) e)
-                  [s e])
+                  :lit
+                  (let [s (fresh) e (fresh)]
+                    (add-edge! s (second node) e)
+                    [s e])
 
-                :any
-                (let [s (fresh) e (fresh)]
-                  (add-edge! s :any e)
-                  [s e])
+                  :any
+                  (let [s (fresh) e (fresh)]
+                    (add-edge! s :any e)
+                    [s e])
 
-                :class
-                (let [s (fresh) e (fresh)]
-                  (doseq [sym (second node)]
-                    (add-edge! s sym e))
-                  [s e])
+                  :class
+                  (let [s (fresh) e (fresh)]
+                    (doseq [sym (second node)]
+                      (add-edge! s sym e))
+                    [s e])
 
-                :cat
-                (let [parts (mapv compile-node (second node))]
-                  (dotimes [i (dec (clojure.core/count parts))]
-                    (add-edge! (second (clojure.core/nth parts i))
-                               :eps
-                               (first (clojure.core/nth parts (inc i)))))
-                  [(first (first parts)) (second (peek parts))])
+                  :cat
+                  (let [parts (mapv compile-node (second node))]
+                    (dotimes [i (dec (clojure.core/count parts))]
+                      (add-edge! (second (clojure.core/nth parts i))
+                                 :eps
+                                 (first (clojure.core/nth parts (inc i)))))
+                    [(first (first parts)) (second (peek parts))])
 
-                :alt
-                (let [s (fresh) e (fresh)]
-                  (doseq [b (second node)]
-                    (let [[bs be] (compile-node b)]
-                      (add-edge! s :eps bs)
-                      (add-edge! be :eps e)))
-                  [s e])
+                  :alt
+                  (let [s (fresh) e (fresh)]
+                    (doseq [b (second node)]
+                      (let [[bs be] (compile-node b)]
+                        (add-edge! s :eps bs)
+                        (add-edge! be :eps e)))
+                    [s e])
 
-                :star
-                (let [s (fresh) e (fresh)
-                      [is ie] (compile-node (second node))]
-                  (add-edge! s :eps is)
-                  (add-edge! s :eps e)
-                  (add-edge! ie :eps is)
-                  (add-edge! ie :eps e)
-                  [s e])
+                  :star
+                  (let [s (fresh) e (fresh)
+                        [is ie] (compile-node (second node))]
+                    (add-edge! s :eps is)
+                    (add-edge! s :eps e)
+                    (add-edge! ie :eps is)
+                    (add-edge! ie :eps e)
+                    [s e])
 
-                :plus
-                (let [s (fresh) e (fresh)
-                      [is ie] (compile-node (second node))]
-                  (add-edge! s :eps is)
-                  (add-edge! ie :eps is)
-                  (add-edge! ie :eps e)
-                  [s e])
+                  :plus
+                  (let [s (fresh) e (fresh)
+                        [is ie] (compile-node (second node))]
+                    (add-edge! s :eps is)
+                    (add-edge! ie :eps is)
+                    (add-edge! ie :eps e)
+                    [s e])
 
-                :opt
-                (let [s (fresh) e (fresh)
-                      [is ie] (compile-node (second node))]
-                  (add-edge! s :eps is)
-                  (add-edge! s :eps e)
-                  (add-edge! ie :eps e)
-                  [s e])
+                  :opt
+                  (let [s (fresh) e (fresh)
+                        [is ie] (compile-node (second node))]
+                    (add-edge! s :eps is)
+                    (add-edge! s :eps e)
+                    (add-edge! ie :eps e)
+                    [s e])
 
-                :repeat
-                (let [[_ inner lo hi] node
-                      lo (long lo)
-                      req-nodes (vec (repeat lo inner))
-                      tail-nodes (cond
-                                   (nil? hi) [[:star inner]]
-                                   (clojure.core/> (long hi) lo)
-                                   (vec (repeat (clojure.core/- (long hi) lo) [:opt inner]))
-                                   :else [])
-                      all (into req-nodes tail-nodes)]
-                  (if (empty? all)
-                    (compile-node [:empty])
-                    (compile-node [:cat all])))))]
-      (let [[s e] (compile-node ast)]
-        (elim-eps-and-compact {:start s :accept #{e} :trans @trans})))))
+                  :repeat
+                  (let [[_ inner lo hi] node
+                        lo (long lo)
+                        req-nodes (vec (repeat lo inner))
+                        tail-nodes (cond
+                                     (nil? hi) [[:star inner]]
+                                     (clojure.core/> (long hi) lo)
+                                     (vec (repeat (clojure.core/- (long hi) lo) [:opt inner]))
+                                     :else [])
+                        all (into req-nodes tail-nodes)]
+                    (if (empty? all)
+                      (compile-node [:empty])
+                      (compile-node [:cat all])))))]
+        (let [[s e] (compile-node ast)
+              res (elim-eps-and-compact {:start s :accept #{e} :trans @trans})]
+          (when (string? pattern)
+            (when (clojure.core/>= (.size automaton-cache) automaton-cache-limit)
+              (.clear automaton-cache))
+            (.putIfAbsent automaton-cache pattern res))
+          res)))))
 
 (defn- normalize-automaton [a]
   (let [m (if (string? a) (string->automaton a) a)]
@@ -2019,151 +2031,168 @@
 ;; When folding an expression, reuse the variable walk to check arithmetic
 ;; leaves in discarded operands without lowering any of their operations.
 (def ^:private ^:dynamic *validation-domains* nil)
-(declare collect-bool-vars-in-fd-arg)
+(declare collect-bool-vars-in-expr collect-bool-vars-in-fd-arg)
+
+(defn- collect-bool-vars-seq! [xs acc]
+  (if (vector? xs)
+    (let [n (clojure.core/count xs)]
+      (loop [i 0 a acc]
+        (if (clojure.core/< i n)
+          (let [el (clojure.core/nth xs i)
+                k (if (instance? Not el) (.-literal ^Not el) el)]
+            (if-not (instance? clojure.lang.IRecord k)
+              (recur (unchecked-inc i)
+                     (if (or (nil? k) (boolean? k)) a (conj! a k)))
+              (recur (unchecked-inc i) (collect-bool-vars-in-expr k a))))
+          a)))
+    (reduce #(collect-bool-vars-in-expr %2 %1) acc xs)))
 
 (defn- collect-bool-vars-in-expr
-  "Walk a formula/constraint/expr and collect all keys used as Boolean variables."
+  "Walk a formula/constraint/expr and collect all keys used as Boolean variables into transient set `acc`."
   [x acc]
-  (cond
-    (or (nil? x) (boolean? x) (domain-decl? x) (bool-decl? x)
-        (instance? DirectLit x) (instance? OrderLit x) (instance? BitLit x)
-        (pb/aux-var? x) (instance? AuxFDVar x))
-    acc
+  (if-not (instance? clojure.lang.IRecord x)
+    (if (or (nil? x) (boolean? x))
+      acc
+      (conj! acc x))
+    (cond
+      (instance? Not x) (collect-bool-vars-in-expr (.-literal ^Not x) acc)
+      (instance? Or x)  (collect-bool-vars-seq! (.-literals ^Or x) acc)
+      (instance? Constraint x) (collect-bool-vars-seq! (.-literals ^Constraint x) acc)
+      (instance? Imp x) (collect-bool-vars-in-expr (.-literal2 ^Imp x)
+                                                   (collect-bool-vars-in-expr (.-literal1 ^Imp x) acc))
+      (instance? FDRel x) (collect-bool-vars-in-fd-arg (.-rhs ^FDRel x)
+                                                       (collect-bool-vars-in-fd-arg (.-lhs ^FDRel x) acc))
+      (instance? And x) (collect-bool-vars-seq! (.-literals ^And x) acc)
+      (instance? Iff x) (collect-bool-vars-in-expr (.-literal2 ^Iff x)
+                                                   (collect-bool-vars-in-expr (.-literal1 ^Iff x) acc))
+      (instance? Xor x) (collect-bool-vars-in-expr (.-literal2 ^Xor x)
+                                                   (collect-bool-vars-in-expr (.-literal1 ^Xor x) acc))
+      (instance? PBConstraint x) (reduce #(collect-bool-vars-in-expr (second %2) %1) acc (.-terms ^PBConstraint x))
 
-    (sat/not? x) (collect-bool-vars-in-expr (:literal x) acc)
-    (sat/and? x) (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
-    (sat/or? x)  (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
-    (sat/imp? x) (-> acc
-                     (as-> a (collect-bool-vars-in-expr (:literal1 x) a))
-                     (as-> a (collect-bool-vars-in-expr (:literal2 x) a)))
-    (sat/iff? x) (-> acc
-                     (as-> a (collect-bool-vars-in-expr (:literal1 x) a))
-                     (as-> a (collect-bool-vars-in-expr (:literal2 x) a)))
-    (sat/xor? x) (-> acc
-                     (as-> a (collect-bool-vars-in-expr (:literal1 x) a))
-                     (as-> a (collect-bool-vars-in-expr (:literal2 x) a)))
-    (pb/pb-constraint? x) (reduce #(collect-bool-vars-in-expr (second %2) %1) acc (:terms x))
-    (sat/constraint? x) (reduce #(collect-bool-vars-in-expr %2 %1) acc (:literals x))
+      (or (domain-decl? x) (bool-decl? x)
+          (instance? DirectLit x) (instance? OrderLit x) (instance? BitLit x)
+          (pb/aux-var? x) (instance? AuxFDVar x))
+      acc
 
-    ;; Only Boolean positions introduce implicit Boolean variables.
-    (instance? FDBoolToInt x) (collect-bool-vars-in-expr (:expr x) acc)
-    (instance? FDIfElse x)
-    (let [test (:test x)]
-      (when (or (nil? test) (and (sat/library-node? test) (not (reifiable-formula? test))))
-        (throw (ex-info "fd/if-else requires a Boolean variable, constant or reifiable test"
-                        {:test test})))
-      (let [acc (collect-bool-vars-in-expr test acc)
-            acc (collect-bool-vars-in-fd-arg (:then-expr x) acc)]
-        (collect-bool-vars-in-fd-arg (:else-expr x) acc)))
-    (instance? FDAdd x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDNeg x) (collect-bool-vars-in-fd-arg (:expr x) acc)
-    (instance? FDSub x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                (collect-bool-vars-in-fd-arg (:lhs x) acc)
-                                (:rhs-exprs x))
-    (instance? FDMul x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDQuot x) (-> acc
-                             (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
-                             (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
-    (instance? FDRem x) (-> acc
-                            (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
-                            (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
-    (instance? FDMod x) (-> acc
-                            (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
-                            (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
-    (instance? FDPow x) (-> acc
-                            (as-> a (collect-bool-vars-in-fd-arg (:base x) a))
-                            (as-> a (collect-bool-vars-in-fd-arg (:exp x) a)))
-    (instance? FDScalarProd x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDMin x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDMax x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDAbs x) (collect-bool-vars-in-fd-arg (:expr x) acc)
-    (instance? FDNth x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:coll x))
-                            (as-> a (collect-bool-vars-in-fd-arg (:idx x) a)))
-    (instance? FDArgMax x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDArgMin x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDCountExpr x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      ;; Only Boolean positions introduce implicit Boolean variables.
+      (instance? FDBoolToInt x) (collect-bool-vars-in-expr (:expr x) acc)
+      (instance? FDIfElse x)
+      (let [test (:test x)]
+        (when (or (nil? test) (and (sat/library-node? test) (not (reifiable-formula? test))))
+          (throw (ex-info "fd/if-else requires a Boolean variable, constant or reifiable test"
+                          {:test test})))
+        (let [acc (collect-bool-vars-in-expr test acc)
+              acc (collect-bool-vars-in-fd-arg (:then-expr x) acc)]
+          (collect-bool-vars-in-fd-arg (:else-expr x) acc)))
+      (instance? FDAdd x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDNeg x) (collect-bool-vars-in-fd-arg (:expr x) acc)
+      (instance? FDSub x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                  (collect-bool-vars-in-fd-arg (:lhs x) acc)
+                                  (:rhs-exprs x))
+      (instance? FDMul x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDQuot x) (-> acc
+                               (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
+                               (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
+      (instance? FDRem x) (-> acc
+                              (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
+                              (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
+      (instance? FDMod x) (-> acc
+                              (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
+                              (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
+      (instance? FDPow x) (-> acc
+                              (as-> a (collect-bool-vars-in-fd-arg (:base x) a))
+                              (as-> a (collect-bool-vars-in-fd-arg (:exp x) a)))
+      (instance? FDScalarProd x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDMin x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDMax x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDAbs x) (collect-bool-vars-in-fd-arg (:expr x) acc)
+      (instance? FDNth x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:coll x))
+                              (as-> a (collect-bool-vars-in-fd-arg (:idx x) a)))
+      (instance? FDArgMax x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDArgMin x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDCountExpr x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+                                    (as-> a (collect-bool-vars-in-fd-arg (:val x) a)))
+      (instance? FDNValueExpr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+
+      (instance? FDMember x) (collect-bool-vars-in-fd-arg (:expr x) acc)
+      (instance? FDAllDifferent x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDCount x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+                                (as-> a (collect-bool-vars-in-fd-arg (:val x) a))
+                                (as-> a (collect-bool-vars-in-fd-arg (:cnt x) a)))
+      (instance? FDGCC x) (reduce (fn [a [v c]]
+                                    (-> a
+                                        (as-> a2 (collect-bool-vars-in-fd-arg v a2))
+                                        (as-> a2 (collect-bool-vars-in-fd-arg c a2))))
+                                  (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+                                  (:val-counts x))
+      (instance? FDElement x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:coll x))
+                                  (as-> a (collect-bool-vars-in-fd-arg (:idx x) a))
                                   (as-> a (collect-bool-vars-in-fd-arg (:val x) a)))
-    (instance? FDNValueExpr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDTable x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDMinConstr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDMaxConstr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDAbsConstr x) (collect-bool-vars-in-fd-arg (:expr x) acc)
+      (instance? FDMulConstr x) (-> acc
+                                    (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
+                                    (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
+      (instance? FDLex x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                  (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:xs x))
+                                  (:ys x))
+      (instance? FDDisjunctive x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                          (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:starts x))
+                                          (:durations x))
+      (instance? FDDiffn x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                    acc
+                                    (concat (:xs x) (:ys x) (:dxs x) (:dys x)))
+      (instance? FDCumulative x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                             acc
+                                             (concat (:starts x) (:durations x) (:resources x)))
+                                     (as-> a (collect-bool-vars-in-fd-arg (:capacity x) a)))
+      (instance? FDGraphConstraint x)
+      (let [a1 (reduce (fn [a {:keys [var]}] (conj! a var)) acc (:nodes x))
+            a2 (reduce (fn [a {:keys [var]}] (conj! a var)) a1 (:edges x))
+            a3 (reduce (fn [a {:keys [cond]}] (collect-bool-vars-in-expr cond a)) a2 (:sources x))]
+        (reduce (fn [a {:keys [cond]}] (collect-bool-vars-in-expr cond a)) a3 (:dests x)))
+      (instance? FDCircuit x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:succs x))
+      (instance? FDRegular x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (instance? FDNValue x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+                                 (as-> a (collect-bool-vars-in-fd-arg (:cnt x) a)))
+      (instance? FDAssignment x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
+                                         (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:xs x))
+                                         (:ys x))
+      (instance? FDValuePrecede x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
 
-    (instance? FDRel x) (-> acc
-                            (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
-                            (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
-    (instance? FDMember x) (collect-bool-vars-in-fd-arg (:expr x) acc)
-    (instance? FDAllDifferent x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDCount x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-                              (as-> a (collect-bool-vars-in-fd-arg (:val x) a))
-                              (as-> a (collect-bool-vars-in-fd-arg (:cnt x) a)))
-    (instance? FDGCC x) (reduce (fn [a [v c]]
-                                  (-> a
-                                      (as-> a2 (collect-bool-vars-in-fd-arg v a2))
-                                      (as-> a2 (collect-bool-vars-in-fd-arg c a2))))
-                                (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-                                (:val-counts x))
-    (instance? FDElement x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:coll x))
-                                (as-> a (collect-bool-vars-in-fd-arg (:idx x) a))
-                                (as-> a (collect-bool-vars-in-fd-arg (:val x) a)))
-    (instance? FDTable x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDMinConstr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDMaxConstr x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDAbsConstr x) (collect-bool-vars-in-fd-arg (:expr x) acc)
-    (instance? FDMulConstr x) (-> acc
-                                  (as-> a (collect-bool-vars-in-fd-arg (:lhs x) a))
-                                  (as-> a (collect-bool-vars-in-fd-arg (:rhs x) a)))
-    (instance? FDLex x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:xs x))
-                                (:ys x))
-    (instance? FDDisjunctive x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                        (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:starts x))
-                                        (:durations x))
-    (instance? FDDiffn x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                  acc
-                                  (concat (:xs x) (:ys x) (:dxs x) (:dys x)))
-    (instance? FDCumulative x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                           acc
-                                           (concat (:starts x) (:durations x) (:resources x)))
-                                   (as-> a (collect-bool-vars-in-fd-arg (:capacity x) a)))
-    (instance? FDGraphConstraint x)
-    (let [a1 (reduce (fn [a {:keys [var]}] (conj a var)) acc (:nodes x))
-          a2 (reduce (fn [a {:keys [var]}] (conj a var)) a1 (:edges x))
-          a3 (reduce (fn [a {:keys [cond]}] (collect-bool-vars-in-expr cond a)) a2 (:sources x))]
-      (reduce (fn [a {:keys [cond]}] (collect-bool-vars-in-expr cond a)) a3 (:dests x)))
-    (instance? FDCircuit x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:succs x))
-    (instance? FDRegular x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-    (instance? FDNValue x) (-> (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
-                               (as-> a (collect-bool-vars-in-fd-arg (:cnt x) a)))
-    (instance? FDAssignment x) (reduce #(collect-bool-vars-in-fd-arg %2 %1)
-                                       (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:xs x))
-                                       (:ys x))
-    (instance? FDValuePrecede x) (reduce #(collect-bool-vars-in-fd-arg %2 %1) acc (:exprs x))
+      (sat/library-node? x)
+      (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in FD model: "
+                           (pr-str x))
+                      {:item x}))
 
-    (sat/library-node? x)
-    (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in FD model: "
-                         (pr-str x))
-                    {:item x}))
-
-    ;; Plain symbolic Boolean variable
-    :else (conj acc x)))
+      ;; Plain user defrecord used as a symbolic Boolean variable
+      :else (conj! acc x))))
 
 (defn- collect-bool-vars-in-fd-arg
   "Inside an FD arithmetic/relation argument, plain keys are FD vars, NOT Boolean vars,
    unless they are wrapped in FDBoolToInt or nested inside a Boolean formula."
   [x acc]
-  (cond
-    (or (fd-expr? x) (reifiable-formula? x))
-    (collect-bool-vars-in-expr x acc)
+  (if-not (instance? clojure.lang.IRecord x)
+    (if (and *validation-domains* (not (integer? x)) (not (boolean? x)))
+      (do (flatten-linear-expr x *validation-domains*) acc)
+      acc)
+    (cond
+      (or (fd-expr? x) (reifiable-formula? x))
+      (collect-bool-vars-in-expr x acc)
 
-    (integer? x) acc
-    (fd-constraint? x)
-    (if *validation-domains*
-      (throw (ex-info "Cannot use a non-reifiable constraint as an arithmetic operand"
-                      {:expr x}))
-      (collect-bool-vars-in-expr x acc))
-    *validation-domains* (do (flatten-linear-expr x *validation-domains*) acc)
-    :else acc))
+      (fd-constraint? x)
+      (if *validation-domains*
+        (throw (ex-info "Cannot use a non-reifiable constraint as an arithmetic operand"
+                        {:expr x}))
+        (collect-bool-vars-in-expr x acc))
+      *validation-domains* (do (flatten-linear-expr x *validation-domains*) acc)
+      :else acc)))
 
 (defn- validate-folded-operand! [x domains]
   (binding [*validation-domains* domains]
-    (collect-bool-vars-in-fd-arg x #{})))
+    (persistent! (collect-bool-vars-in-fd-arg x (transient #{})))))
 
 (defn- exact-quot
   "Exact truncated integer quotient a / b without 64-bit Long/MIN_VALUE / -1 overflow."
@@ -2303,45 +2332,145 @@
     (and (contains? doms3 val) (dom-empty? (:dom (get doms3 val)))) {:status :unsat}
     {:status :ok :domains doms3}))
 
+(defn- bitmap->dom
+  "Build an FD domain map directly from a dense boolean bitmap over [0..len) with
+   known count `cnt`, min index `mn`, max index `mx`, and offset `base`."
+  [^booleans bm base cnt mn mx]
+  (let [base (long base)
+        cnt (int cnt)
+        mn (int mn)
+        mx (int mx)]
+    (if (clojure.core/== cnt (clojure.core/inc (clojure.core/- mx mn)))
+      {:kind :range :lo (clojure.core/+ base mn) :hi (clojure.core/+ base mx)}
+      (loop [idx mn ss (sorted-set)]
+        (if (clojure.core/<= idx mx)
+          (recur (unchecked-inc-int idx)
+                 (if (aget bm idx) (conj ss (clojure.core/+ base idx)) ss))
+          {:kind :set :vals ss})))))
+
 (defn- preprocess-table-in
   "Validate arity, filter feasible tuples, and project column domains for top-level table-in.
    Returns {:status :unsat} or {:status :ok :domains doms' :constraint c'}."
   [c doms]
-  (b/cond
-    :let [exprs (:exprs c)
-          k (clojure.core/count exprs)
-          tuples (:tuples c)]
-    :do (doseq [t tuples]
-          (when (not= (clojure.core/count t) k)
-            (throw (ex-info "table-in tuple arity mismatch"
-                            {:expected k :actual (clojure.core/count t) :tuple t}))))
-    :let [valid-tuples
-          (filterv (fn [t]
-                     (every? (fn [j]
-                               (let [e (clojure.core/nth exprs j)
-                                     tv (long (clojure.core/nth t j))]
-                                 (if (integer? e)
-                                   (clojure.core/= (long e) tv)
-                                   (dom-contains? (:dom (get doms e)) tv))))
-                             (range k)))
-                   tuples)]
-    (empty? valid-tuples) {:status :unsat}
-    ;; Only projected columns can change. A repeated variable can have
-    ;; disjoint projections even when individual tuples passed the filter.
-    :let [doms' (reduce
-                  (fn [dm j]
-                    (let [e (clojure.core/nth exprs j)]
-                      (if-let [entry (get dm e)]
-                        (let [col-dom (dom-from-coll (map #(clojure.core/nth % j) valid-tuples))
-                              nd (dom-intersect (:dom entry) col-dom)]
-                          (if (dom-empty? nd)
-                            (reduced nil)
-                            (assoc dm e (assoc entry :dom nd))))
-                        dm)))
-                  doms
-                  (range k))]
-    (nil? doms') {:status :unsat}
-    {:status :ok :domains doms' :constraint (assoc c :tuples valid-tuples)}))
+  (let [exprs (:exprs c)
+        k (int (clojure.core/count exprs))
+        raw-tuples (:tuples c)
+        tuples (if (vector? raw-tuples) raw-tuples (vec raw-tuples))
+        nt (int (clojure.core/count tuples))
+        ^booleans col-int? (boolean-array k)
+        ^longs col-const (long-array k)
+        ^objects col-dom (object-array k)
+        ^booleans col-range? (boolean-array k)
+        ^longs col-lo (long-array k)
+        ^longs col-hi (long-array k)]
+    (loop [j (int 0)]
+      (when (clojure.core/< j k)
+        (let [e (clojure.core/nth exprs j)]
+          (if (integer? e)
+            (do (aset col-int? j true)
+                (aset col-const j (long e)))
+            (let [d (:dom (get doms e))]
+              (aset col-dom j d)
+              (when (and d (clojure.core/= (:kind d) :range))
+                (aset col-range? j true)
+                (aset col-lo j (long (:lo d)))
+                (aset col-hi j (long (:hi d)))))))
+        (recur (unchecked-inc-int j))))
+    ;; Single-pass arity validation + feasibility filtering (zero-alloc when all tuples survive)
+    (let [valid-tuples
+          (loop [i (int 0)
+                 kept nil]
+            (if (clojure.core/< i nt)
+              (let [t (clojure.core/nth tuples i)]
+                (when (not= (clojure.core/count t) k)
+                  (throw (ex-info "table-in tuple arity mismatch"
+                                  {:expected k :actual (clojure.core/count t) :tuple t})))
+                (let [ok? (loop [j (int 0)]
+                            (if (clojure.core/< j k)
+                              (let [tv (long (clojure.core/nth t j))
+                                    pass? (if (aget col-int? j)
+                                            (clojure.core/== (aget col-const j) tv)
+                                            (if (aget col-range? j)
+                                              (and (clojure.core/<= (aget col-lo j) tv)
+                                                   (clojure.core/<= tv (aget col-hi j)))
+                                              (dom-contains? (aget col-dom j) tv)))]
+                                (if pass?
+                                  (recur (unchecked-inc-int j))
+                                  false))
+                              true))]
+                  (if ok?
+                    (recur (unchecked-inc-int i) (if kept (conj! kept t) nil))
+                    (let [tr (or kept
+                                 (loop [p (int 0) acc (transient [])]
+                                   (if (clojure.core/< p i)
+                                     (recur (unchecked-inc-int p) (conj! acc (clojure.core/nth tuples p)))
+                                     acc)))]
+                      (recur (unchecked-inc-int i) tr)))))
+              (if kept (persistent! kept) tuples)))
+          nv (int (clojure.core/count valid-tuples))]
+      (if (zero? nv)
+        {:status :unsat}
+        ;; Project columns; skip domain rebuild when every current domain value is supported
+        (let [doms'
+              (loop [j (int 0) dm doms]
+                (if (clojure.core/< j k)
+                  (let [e (clojure.core/nth exprs j)]
+                    (if-let [entry (get dm e)]
+                      (let [cur-dom (:dom entry)]
+                        (cond
+                          (dom-empty? cur-dom) nil
+
+                          (and (clojure.core/= (:kind cur-dom) :range)
+                               (let [span (inc' (-' (long (:hi cur-dom)) (long (:lo cur-dom))))]
+                                 (and (clojure.core/> span 0) (clojure.core/<= span 256))))
+                          (let [lo (long (:lo cur-dom))
+                                hi (long (:hi cur-dom))
+                                span (clojure.core/inc (clojure.core/- hi lo))
+                                ^booleans seen (boolean-array (int span))
+                                dm' (loop [i 0 cnt 0 mn span mx -1]
+                                      (if (clojure.core/< i nv)
+                                        (let [tv (long (clojure.core/nth (clojure.core/nth valid-tuples i) j))]
+                                          (if (and (clojure.core/<= lo tv) (clojure.core/<= tv hi))
+                                            (let [idx (clojure.core/- tv lo)]
+                                              (if (aget seen (int idx))
+                                                (recur (unchecked-inc i) cnt mn mx)
+                                                (do (aset seen (int idx) true)
+                                                    (recur (unchecked-inc i)
+                                                           (unchecked-inc cnt)
+                                                           (if (clojure.core/< idx mn) idx mn)
+                                                           (if (clojure.core/> idx mx) idx mx)))))
+                                            (recur (unchecked-inc i) cnt mn mx)))
+                                        (cond
+                                          (zero? cnt) nil
+                                          (clojure.core/== cnt span) dm
+                                          :else
+                                          (assoc dm e (assoc entry :dom (bitmap->dom seen lo cnt mn mx))))))]
+                            (when dm'
+                              (recur (unchecked-inc-int j) dm')))
+
+                          :else
+                          (let [^HashSet hs (HashSet.)]
+                            (loop [i (int 0)]
+                              (when (clojure.core/< i nv)
+                                (let [tv (long (clojure.core/nth (clojure.core/nth valid-tuples i) j))]
+                                  (when (dom-contains? cur-dom tv)
+                                    (.add hs (Long/valueOf tv))))
+                                (recur (unchecked-inc-int i))))
+                            (cond
+                              (.isEmpty hs) nil
+                              (clojure.core/= (.size hs) (dom-size cur-dom)) (recur (unchecked-inc-int j) dm)
+                              :else
+                              (recur (unchecked-inc-int j)
+                                     (assoc dm e (assoc entry :dom (dom-from-coll hs))))))))
+                      (recur (unchecked-inc-int j) dm)))
+                  dm))]
+          (if (nil? doms')
+            {:status :unsat}
+            {:status :ok
+             :domains doms'
+             :constraint (if (identical? valid-tuples raw-tuples)
+                           c
+                           (assoc c :tuples valid-tuples))}))))))
 
 (defn- exact-pow
   "Compute exact integer a^k for k >= 0 using auto-promoting Clojure arithmetic."
@@ -4532,105 +4661,185 @@
 
 (defn- expand-regular-fast
   "Fast path for FDRegular with no :any wildcards and plain FD vars / integer constants.
-   Pre-builds outgoing [sid sym tid] transition triples once and reuses them across layers."
+   Uses dense 0..Q-1 primitive arrays and bitmaps for forward/backward reachability
+   and directly constructs contiguous state domains without sorted-set overhead."
   [^FDRegular c dm fresh-aux-fd]
   (let [exprs (:exprs c)
         start-st (:start c)
         accept-set (:accept c)
         transitions (:transitions c)
-        all-states (reduce (fn [acc [st sym-map]]
-                             (let [a1 (conj acc st)]
-                               (reduce (fn [a2 [_ target]]
-                                         (if (set? target) (into a2 target) (conj a2 target)))
-                                       a1
-                                       sym-map)))
-                           (into #{start-st} accept-set)
-                           transitions)
-        state->id (into {} (map-indexed (fn [i st] [st i]) all-states))
-        start-id (state->id start-st)
-        accept-ids (into #{} (map state->id) accept-set)
-        edges (reduce (fn [m [st sym-map]]
-                        (let [sid (state->id st)
-                              by-sym (reduce (fn [sm [sym target]]
-                                               (assoc sm (long sym)
-                                                      (if (set? target)
-                                                        (into #{} (map state->id) target)
-                                                        #{(state->id target)})))
-                                             {}
-                                             sym-map)
-                              triples (persistent!
-                                        (reduce (fn [out [sym tids]]
-                                                  (reduce #(conj! %1 [sid sym %2]) out tids))
-                                                (transient [])
-                                                by-sym))]
-                          (assoc m sid triples)))
-                      {}
-                      transitions)
-        n (clojure.core/count exprs)
-        ;; Forward reachability collecting valid triples per layer
-        [layers end-states]
+        ;; Map states to compact 0..Q-1 integer IDs
+        state->id (let [m0 (transient {})
+                        intern-st (fn [m s]
+                                    (if (some? (get m s))
+                                      m
+                                      (assoc! m s (clojure.core/count m))))
+                        m1 (intern-st m0 start-st)
+                        m2 (reduce intern-st m1 accept-set)
+                        m3 (reduce (fn [m [st sym-map]]
+                                     (let [m' (intern-st m st)]
+                                       (reduce (fn [m'' [_ target]]
+                                                 (if (set? target)
+                                                   (reduce intern-st m'' target)
+                                                   (intern-st m'' target)))
+                                               m'
+                                               sym-map)))
+                                   m2
+                                   transitions)]
+                    (persistent! m3))
+        q (int (clojure.core/count state->id))
+        start-id (int (get state->id start-st))
+        ^booleans accept-arr (boolean-array q)
+        _ (doseq [a accept-set] (aset accept-arr (int (get state->id a)) true))
+        ^objects edges-arr (object-array q)
+        _ (doseq [[st sym-map] transitions]
+            (let [sid (int (get state->id st))
+                  by-sym (reduce (fn [sm [sym target]]
+                                   (let [lsym (long sym)]
+                                     (if (set? target)
+                                       (reduce (fn [m t]
+                                                 (update m lsym (fnil conj #{}) (int (get state->id t))))
+                                               sm
+                                               target)
+                                       (update sm lsym (fnil conj #{}) (int (get state->id target))))))
+                                 {}
+                                 sym-map)
+                  triples (persistent!
+                            (reduce (fn [out [sym tids]]
+                                      (reduce #(conj! %1 [sid sym %2]) out tids))
+                                    (transient [])
+                                    by-sym))]
+              (aset edges-arr sid triples)))
+        n (int (clojure.core/count exprs))
+        ^objects layers (object-array n)
+        ;; Forward reachability using dense int/boolean arrays
+        ^ints cur-list0 (int-array q)
+        _ (aset cur-list0 0 start-id)
+        [ok-fwd? end-list end-cnt]
         (loop [t 0
-               states #{start-id}
-               acc (transient [])]
+               ^ints cur-list cur-list0
+               cur-cnt 1]
           (if (clojure.core/< t n)
-            (let [e (clojure.core/nth exprs t)
-                  dom (when-not (integer? e) (:dom (get dm e)))
-                  e-long (if (integer? e) (long e) 0)
+            (let [e (clojure.core/nth exprs (int t))
+                  is-int? (integer? e)
+                  e-long (if is-int? (long e) 0)
+                  dom (when-not is-int? (:dom (get dm e)))
+                  is-range? (and (not is-int?) dom (clojure.core/= (:kind dom) :range))
+                  dlo (if is-range? (long (:lo dom)) 0)
+                  dhi (if is-range? (long (:hi dom)) 0)
+                  ^booleans nxt-bm (boolean-array q)
+                  ^ints nxt-list (int-array q)
                   arcs (transient [])
-                  nxt (transient #{})]
-              (doseq [sid states]
-                (doseq [tr (get edges sid)]
-                  (let [sym (long (clojure.core/nth tr 1))]
-                    (when (if (integer? e)
-                            (clojure.core/== e-long sym)
-                            (dom-contains? dom sym))
-                      (conj! arcs tr)
-                      (conj! nxt (clojure.core/nth tr 2))))))
-              (let [arcs-v (persistent! arcs)]
-                (if (empty? arcs-v)
-                  [nil #{}]
-                  (recur (unchecked-inc t) (persistent! nxt) (conj! acc arcs-v)))))
-            [(persistent! acc) states]))
-        end-valid (into #{} (filter accept-ids) end-states)]
-    (if (empty? end-valid)
+                  nxt-cnt
+                  (long
+                    (loop [ci 0 nc 0]
+                      (if (clojure.core/< ci cur-cnt)
+                        (let [sid (aget cur-list (int ci))
+                              trs (aget edges-arr sid)]
+                          (if (nil? trs)
+                            (recur (unchecked-inc ci) nc)
+                            (let [ntrs (long (clojure.core/count trs))
+                                  nc' (long
+                                        (loop [ti 0 nc2 nc]
+                                          (if (clojure.core/< ti ntrs)
+                                            (let [tr (clojure.core/nth trs (int ti))
+                                                  sym (long (clojure.core/nth tr 1))]
+                                              (if (if is-int?
+                                                    (clojure.core/== e-long sym)
+                                                    (if is-range?
+                                                      (and (clojure.core/<= dlo sym)
+                                                           (clojure.core/<= sym dhi))
+                                                      (dom-contains? dom sym)))
+                                                (let [tid (int (clojure.core/nth tr 2))]
+                                                  (conj! arcs tr)
+                                                  (if (aget nxt-bm tid)
+                                                    (recur (unchecked-inc ti) nc2)
+                                                    (do (aset nxt-bm tid true)
+                                                        (aset nxt-list (int nc2) tid)
+                                                        (recur (unchecked-inc ti) (unchecked-inc nc2)))))
+                                                (recur (unchecked-inc ti) nc2)))
+                                            nc2)))]
+                              (recur (unchecked-inc ci) nc'))))
+                        nc)))
+                  arcs-v (persistent! arcs)]
+              (if (zero? (clojure.core/count arcs-v))
+                [false nil 0]
+                (do (aset layers (int t) arcs-v)
+                    (recur (unchecked-inc t) nxt-list nxt-cnt))))
+            [true cur-list cur-cnt]))]
+    (if-not ok-fwd?
       [dm [false]]
-      ;; Backward pruning reusing the exact [sid sym tid] triple vectors
-      (let [[valid-layers layer-tuples]
-            (loop [t (dec n)
-                   live end-valid
-                   v-layers (assoc (vec (repeat (inc n) #{})) n end-valid)
-                   l-tuples (vec (repeat n []))]
-              (if (neg? t)
-                [v-layers l-tuples]
-                (let [layer (clojure.core/nth layers t)
-                      tuples (transient [])
-                      prev (transient #{})]
-                  (dotimes [i (clojure.core/count layer)]
-                    (let [tr (clojure.core/nth layer i)]
-                      (when (contains? live (clojure.core/nth tr 2))
-                        (conj! tuples tr)
-                        (conj! prev (clojure.core/nth tr 0)))))
-                  (let [tv (persistent! tuples)
-                        pv (persistent! prev)]
-                    (if (empty? tv)
-                      [nil nil]
-                      (recur (dec t) pv (assoc v-layers t pv) (assoc l-tuples t tv)))))))]
-        (if (nil? valid-layers)
+      (let [^booleans end-bm (boolean-array q)
+            ^ints end-arr end-list
+            [ev-cnt ev-mn ev-mx]
+            (loop [ci 0 cnt 0 mn (long q) mx -1]
+              (if (clojure.core/< ci (long end-cnt))
+                (let [sid (long (aget end-arr (int ci)))]
+                  (if (and (aget accept-arr (int sid)) (not (aget end-bm (int sid))))
+                    (do (aset end-bm (int sid) true)
+                        (recur (unchecked-inc ci)
+                               (unchecked-inc cnt)
+                               (if (clojure.core/< sid mn) sid mn)
+                               (if (clojure.core/> sid mx) sid mx)))
+                    (recur (unchecked-inc ci) cnt mn mx)))
+                [cnt mn mx]))]
+        (if (zero? (long ev-cnt))
           [dm [false]]
-          (let [[st-vars dm2]
-                (reduce (fn [[vs d] t]
-                          (let [[av d'] (fresh-aux-fd (dom-from-coll (clojure.core/nth valid-layers t)) d)]
-                            [(conj vs av) d']))
-                        [[] dm]
-                        (range (inc n)))
-                cs2 (mapv (fn [t]
-                            (->FDTable [(clojure.core/nth st-vars t)
-                                        (clojure.core/nth exprs t)
-                                        (clojure.core/nth st-vars (inc t))]
-                                       (clojure.core/nth layer-tuples t)
-                                       true))
-                          (range n))]
-            [dm2 cs2]))))))
+          ;; Backward pruning building exact domains & pruned layer tuples directly
+          (let [^objects layer-doms (object-array (inc n))
+                ^objects layer-tuples (object-array n)
+                _ (aset layer-doms n (bitmap->dom end-bm 0 ev-cnt ev-mn ev-mx))
+                ok-bwd?
+                (loop [t (dec (long n))
+                       ^booleans live-bm end-bm]
+                  (if (neg? t)
+                    true
+                    (let [layer (aget layers (int t))
+                          nl (long (clojure.core/count layer))
+                          ^booleans prev-bm (boolean-array q)
+                          tuples (transient [])
+                          [pcnt pmn pmx]
+                          (loop [i 0 cnt 0 mn (long q) mx -1]
+                            (if (clojure.core/< i nl)
+                              (let [tr (clojure.core/nth layer (int i))
+                                    tid (int (clojure.core/nth tr 2))]
+                                (if (aget live-bm tid)
+                                  (let [sid (long (clojure.core/nth tr 0))]
+                                    (conj! tuples tr)
+                                    (if (aget prev-bm (int sid))
+                                      (recur (unchecked-inc i) cnt mn mx)
+                                      (do (aset prev-bm (int sid) true)
+                                          (recur (unchecked-inc i)
+                                                 (unchecked-inc cnt)
+                                                 (if (clojure.core/< sid mn) sid mn)
+                                                 (if (clojure.core/> sid mx) sid mx)))))
+                                  (recur (unchecked-inc i) cnt mn mx)))
+                              [cnt mn mx]))
+                          tv (persistent! tuples)]
+                      (if (zero? (clojure.core/count tv))
+                        false
+                        (do (aset layer-tuples (int t) tv)
+                            (aset layer-doms (int t) (bitmap->dom prev-bm 0 pcnt pmn pmx))
+                            (recur (unchecked-dec t) prev-bm))))))]
+            (if-not ok-bwd?
+              [dm [false]]
+              (let [^objects st-vars (object-array (inc n))
+                    dm2 (loop [t (int 0) d dm]
+                          (if (clojure.core/<= t n)
+                            (let [[av d'] (fresh-aux-fd (aget layer-doms t) d)]
+                              (aset st-vars t av)
+                              (recur (unchecked-inc-int t) d'))
+                            d))
+                    cs2 (loop [t (int 0) acc (transient [])]
+                          (if (clojure.core/< t n)
+                            (recur (unchecked-inc-int t)
+                                   (conj! acc (->FDTable [(aget st-vars t)
+                                                          (clojure.core/nth exprs t)
+                                                          (aget st-vars (unchecked-inc-int t))]
+                                                         (aget layer-tuples t)
+                                                         true)))
+                            (persistent! acc)))]
+                [dm2 cs2]))))))))
 
 (defn- expand-regular
   "Expand FDRegular (DFA/NFA) via forward + backward reachability pruning into layered GAC FDTables.
@@ -4841,29 +5050,161 @@
                 [dm cs1]))
             [dm cs]))))))
 
+(defn- simple-bool-lit?
+  "True if `lit` in Boolean position (arith? = false) is guaranteed unchanged by desugar-expr-node."
+  [lit known-bools]
+  (let [k (if (instance? Not lit) (.-literal ^Not lit) lit)]
+    (if-not (instance? clojure.lang.IRecord k)
+      true
+      (contains? known-bools k))))
+
 (defn- simple-boolean-clause? [c]
   ;; Called after Boolean key collection and the FD collision check. A single
   ;; negation of a known key cannot introduce auxiliary variables or guards.
-  (and (sat/or? c)
+  (and (instance? Or c)
        (every? (fn [lit]
-                 (let [k (if (sat/not? lit) (:literal lit) lit)]
+                 (let [k (if (instance? Not lit) (.-literal ^Not lit) lit)]
                    (contains? *known-bool-vars* k)))
-               (:literals c))))
+               (.-literals ^Or c))))
+
+(defn- simple-fd-leaf? [x doms]
+  (or (integer? x) (contains? doms x)))
+
+(defn- simple-fd-rel? [c doms]
+  (and (instance? FDRel c)
+       (simple-fd-leaf? (.-lhs ^FDRel c) doms)
+       (simple-fd-leaf? (.-rhs ^FDRel c) doms)))
+
+(defn- simple-bool-or-rel? [x doms known-bools]
+  (let [k (if (instance? Not x) (.-literal ^Not x) x)]
+    (cond
+      (not (instance? clojure.lang.IRecord k)) true
+      (instance? FDRel k) (and (simple-fd-leaf? (.-lhs ^FDRel k) doms)
+                               (simple-fd-leaf? (.-rhs ^FDRel k) doms))
+      :else (contains? known-bools k))))
+
+(defn- fast-passthrough-constraint
+  "If top-level constraint `c` requires zero desugaring (produces no aux vars, extra constraints,
+   or definedness guards), return the normalized constraint directly; else return ::desugar."
+  [c doms known-bools]
+  (if-not (instance? clojure.lang.IRecord c)
+    c
+    (cond
+      (instance? Or c)
+      (let [ls (.-literals ^Or c)]
+        (if (vector? ls)
+          (let [n (clojure.core/count ls)]
+            (loop [i 0]
+              (if (clojure.core/< i n)
+                (if (simple-bool-or-rel? (clojure.core/nth ls i) doms known-bools)
+                  (recur (unchecked-inc i))
+                  ::desugar)
+                c)))
+          (if (every? #(simple-bool-or-rel? % doms known-bools) ls)
+            (sat/->Or (vec ls))
+            ::desugar)))
+
+      (instance? Imp c)
+      (if (and (simple-bool-or-rel? (.-literal1 ^Imp c) doms known-bools)
+               (simple-bool-or-rel? (.-literal2 ^Imp c) doms known-bools))
+        c
+        ::desugar)
+
+      (instance? Constraint c)
+      (let [ls (.-literals ^Constraint c)]
+        (if (vector? ls)
+          (let [n (clojure.core/count ls)]
+            (loop [i 0]
+              (if (clojure.core/< i n)
+                (if (simple-bool-lit? (clojure.core/nth ls i) known-bools)
+                  (recur (unchecked-inc i))
+                  ::desugar)
+                c)))
+          (if (every? #(simple-bool-lit? % known-bools) ls)
+            (assoc c :literals (vec ls))
+            ::desugar)))
+
+      (instance? FDRel c)
+      (if (and (simple-fd-leaf? (.-lhs ^FDRel c) doms)
+               (simple-fd-leaf? (.-rhs ^FDRel c) doms))
+        c
+        ::desugar)
+
+      (instance? Not c)
+      (if (simple-bool-lit? (.-literal ^Not c) known-bools) c ::desugar)
+
+      (instance? Iff c)
+      (if (and (simple-bool-or-rel? (.-literal1 ^Iff c) doms known-bools)
+               (simple-bool-or-rel? (.-literal2 ^Iff c) doms known-bools))
+        c
+        ::desugar)
+
+      (instance? Xor c)
+      (if (and (simple-bool-or-rel? (.-literal1 ^Xor c) doms known-bools)
+               (simple-bool-or-rel? (.-literal2 ^Xor c) doms known-bools))
+        c
+        ::desugar)
+
+      (instance? And c)
+      (let [ls (.-literals ^And c)]
+        (if (vector? ls)
+          (let [n (clojure.core/count ls)]
+            (loop [i 0]
+              (if (clojure.core/< i n)
+                (if (simple-bool-or-rel? (clojure.core/nth ls i) doms known-bools)
+                  (recur (unchecked-inc i))
+                  ::desugar)
+                c)))
+          (if (every? #(simple-bool-or-rel? % doms known-bools) ls)
+            (sat/->And (vec ls))
+            ::desugar)))
+
+      (or (instance? FDTable c) (instance? FDRegular c) (instance? FDAllDifferent c))
+      (let [es (:exprs c)]
+        (if (vector? es)
+          (let [n (clojure.core/count es)]
+            (loop [i 0]
+              (if (clojure.core/< i n)
+                (if (simple-fd-leaf? (clojure.core/nth es i) doms)
+                  (recur (unchecked-inc i))
+                  ::desugar)
+                c)))
+          (if (every? #(simple-fd-leaf? % doms) es)
+            (assoc c :exprs (vec es))
+            ::desugar)))
+
+      (instance? PBConstraint c)
+      (let [ts (.-terms ^PBConstraint c)]
+        (if (vector? ts)
+          (let [n (clojure.core/count ts)]
+            (loop [i 0]
+              (if (clojure.core/< i n)
+                (if (simple-bool-lit? (second (clojure.core/nth ts i)) known-bools)
+                  (recur (unchecked-inc i))
+                  ::desugar)
+                c)))
+          ::desugar))
+
+      (contains? known-bools c) c
+
+      :else ::desugar)))
 
 (defn- append-constraints! [cs more]
   (if (seq more) (reduce conj! cs more) cs))
 
 (defn- desugar-constraints [constraints domains obj-expr fresh-aux-fd fresh-aux-bool]
-  (let [n (clojure.core/count constraints)]
+  (let [n (clojure.core/count constraints)
+        known-bools *known-bool-vars*]
     (loop [i 0 dm domains cs (transient [])]
       (if (clojure.core/< i n)
-        (let [c (clojure.core/nth constraints i)]
-          (if (simple-boolean-clause? c)
-            (recur (inc i) dm (conj! cs (sat/->Or (vec (:literals c)))))
+        (let [c (clojure.core/nth constraints i)
+              fast (fast-passthrough-constraint c dm known-bools)]
+          (if (not (identical? fast ::desugar))
+            (recur (unchecked-inc i) dm (conj! cs fast))
             (let [[c' dm' extra defs] (desugar-expr-node c dm fresh-aux-fd fresh-aux-bool)]
-              (recur (inc i) dm' (-> (conj! cs c')
-                                     (append-constraints! extra)
-                                     (append-constraints! defs))))))
+              (recur (unchecked-inc i) dm' (-> (conj! cs c')
+                                               (append-constraints! extra)
+                                               (append-constraints! defs))))))
         (if (some? obj-expr)
           (let [[obj' dm' extra defs] (desugar-expr-node obj-expr dm fresh-aux-fd fresh-aux-bool true)]
             [obj' dm' (-> cs (append-constraints! extra) (append-constraints! defs) persistent!)])
@@ -4929,11 +5270,15 @@
     (and empty-domain? (not keep-keys?)) {:unsat? true}
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
-    :let [bool-vars (reduce #(collect-bool-vars-in-expr %2 %1)
-                            (if (some? obj-expr)
-                              (collect-bool-vars-in-fd-arg obj-expr declared-bool-vars)
-                              declared-bool-vars)
-                            constraints)
+    :let [bool-vars (persistent!
+                      (reduce #(collect-bool-vars-in-expr %2 %1)
+                              (let [acc0 (transient (if (instance? clojure.lang.IEditableCollection declared-bool-vars)
+                                                      declared-bool-vars
+                                                      (set declared-bool-vars)))]
+                                (if (some? obj-expr)
+                                  (collect-bool-vars-in-fd-arg obj-expr acc0)
+                                  acc0))
+                              constraints))
           unsat-result (cond-> {:unsat? true}
                          keep-keys?
                          (assoc :user-fd-vars (keys init-domains) :user-bools bool-vars))
