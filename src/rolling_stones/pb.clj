@@ -18,7 +18,8 @@
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
            [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]
            [org.sat4j.tools ManyCore]
-           [rolling_stones.sat Not PBConstraint]))
+           [rolling_stones.sat Not PBConstraint]
+           [rolling_stones.solver CdclEngine CoreGuidedOpt CoreGuidedOpt$LazyCutCallback CoreGuidedOpt$OptResult NeonSolver]))
 
 ;; ---------------------------------------------------------------------------
 ;; Data types
@@ -1285,15 +1286,55 @@
       (throw (ex-info "Cannot set :strategy on a solver that does not implement org.sat4j.minisat.core.ICDCL"
                       {:strategy strategy :solver-class (class solver)})))))
 
+(def ^:dynamic *use-neon-solver*
+  "When true, use NeonSolver as the default underlying SAT/PB solver."
+  true)
+
+(defn- add-clauses-fast! [^NeonSolver solver clauses]
+  (let [buf-vol (volatile! (int-array 64))]
+    (doseq [cl clauses]
+      (if (vector? cl)
+        (let [^IPersistentVector v cl
+              n (.count v)
+              ^ints buf (let [^ints b @buf-vol]
+                          (if (clojure.core/> n (alength b))
+                            (vreset! buf-vol (int-array (max n (* 2 (alength b)))))
+                            b))]
+          (loop [i 0]
+            (when (clojure.core/< i n)
+              (aset buf i (.intValue ^Number (.nth v i)))
+              (recur (unchecked-inc i))))
+          (.addClauseArray solver buf n))
+        (.addClause solver (vec-int cl))))))
+
+(defn- add-card-fast! [^NeonSolver solver constraint]
+  (let [lits (:literals constraint)
+        n (count lits)
+        ^ints arr (int-array n)
+        k (int (:n constraint))]
+    (if (vector? lits)
+      (let [^IPersistentVector v lits]
+        (loop [i 0]
+          (when (clojure.core/< i n)
+            (aset arr i (.intValue ^Number (.nth v i)))
+            (recur (unchecked-inc i)))))
+      (loop [xs (seq lits) i 0]
+        (when xs
+          (aset arr i (int (first xs)))
+          (recur (next xs) (unchecked-inc i)))))
+    (case (:type constraint)
+      :at-most (.addAtMostArray solver arr n k)
+      :at-least (.addAtLeastArray solver arr n k)
+      :exactly (.addExactlyArray solver arr n k))))
+
 (defn- build-solver
-  "Create and populate a Sat4j solver from integer-level IR:
+  "Create and populate a solver from integer-level IR:
    {:num-vars n, :clauses [...], :cards [...], :pbs [...]}.
-   Automatically dispatches to minisat.SolverFactory/newDefault when no PB
-   constraints or optimization objective are present (and no :solver-fn is given).
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
   [{:keys [num-vars clauses cards pbs solver-fn strategy needs-pb?]}]
   (let [^ISolver solver (cond
                           solver-fn (solver-fn)
+                          *use-neon-solver* (NeonSolver.)
                           needs-pb? (SolverFactory/newDefault)
                           :else (org.sat4j.minisat.SolverFactory/newDefault))
         nvars (max 1 (int (or num-vars 1)))]
@@ -1301,14 +1342,23 @@
     (.newVar solver nvars)
     (.setExpectedNumberOfClauses solver (+ (count clauses) (count cards) (count pbs)))
     (try
-      (doseq [cl clauses]
-        (.addClause solver (vec-int cl)))
-      (doseq [c cards]
-        (add-card-to-solver! solver c))
-      (when (seq pbs)
-        (let [^IPBSolver pb-solver solver]
-          (doseq [pb pbs]
-            (add-norm-pb-to-solver! pb-solver pb))))
+      (if (instance? NeonSolver solver)
+        (let [^NeonSolver ns solver]
+          (add-clauses-fast! ns clauses)
+          (doseq [c cards]
+            (add-card-fast! ns c))
+          (when (seq pbs)
+            (doseq [pb pbs]
+              (add-norm-pb-to-solver! ns pb))))
+        (do
+          (doseq [cl clauses]
+            (.addClause solver (vec-int cl)))
+          (doseq [c cards]
+            (add-card-to-solver! solver c))
+          (when (seq pbs)
+            (let [^IPBSolver pb-solver solver]
+              (doseq [pb pbs]
+                (add-norm-pb-to-solver! pb-solver pb))))))
       solver
       (catch ContradictionException _
         (.reset solver)
@@ -2011,6 +2061,58 @@
                      nv)]
         (vec (range 1 (inc max-id)))))))
 
+(defn- norm-obj-fits-long? [norm-obj]
+  (let [terms (:terms norm-obj)
+        limit 288230376151711744] ;; 2^58: plenty of headroom for 2*weightSum in signed long
+    (and (every? (fn [[c _]] (and (integer? c) (clojure.core/<= c limit))) terms)
+         (clojure.core/<= (reduce +' 0 (map first terms)) limit))))
+
+(defn- run-neon-optimization
+  "Native Java optimization on NeonSolver (Lex-Bit, Stratified OLL, Native Long Binary/Linear PB)."
+  [^NeonSolver solver norm-obj num-vars opt-mode budget timeout-atom allow-suboptimal? lazy-cuts-fn]
+  (let [terms (:terms norm-obj)
+        n (count terms)
+        ^ints ext-lits (int-array n)
+        ^longs coeffs (long-array n)
+        _ (loop [i 0 xs (seq terms)]
+            (when xs
+              (let [[c l] (first xs)]
+                (aset coeffs i (long c))
+                (aset ext-lits i (int l)))
+              (recur (unchecked-inc i) (next xs))))
+        mode-int (case opt-mode :binary 1 :linear 2 0)
+        rem-ms (long (if (and budget (clojure.core/= (:mode budget) :ms))
+                       (let [r (quot (clojure.core/- (long (:deadline-ns budget)) (System/nanoTime)) 1000000)]
+                         (if (clojure.core/<= r 0) -1 (max 1 r)))
+                       0))
+        rem-conf (long (if (and budget (clojure.core/= (:mode budget) :conflicts))
+                         (let [used (clojure.core/+ (long (:used-conflicts budget))
+                                                    (max 0 (clojure.core/- (solver-conflicts solver)
+                                                                           (long (:start-conflicts budget 0)))))
+                               r (clojure.core/- (long (:limit budget)) used)]
+                           (if (clojure.core/<= r 0) -1 r))
+                         0))]
+    (if (or (neg? rem-ms) (neg? rem-conf))
+      (do (set-timeout-atom! timeout-atom) nil)
+      (let [^CoreGuidedOpt$LazyCutCallback cb
+            (when lazy-cuts-fn
+              (reify CoreGuidedOpt$LazyCutCallback
+                (checkAndAddCuts [_ raw-arr]
+                  (let [cuts (lazy-cuts-fn (vec raw-arr))]
+                    (if (non-empty-cuts? cuts)
+                      (if (add-lazy-cuts! solver cuts) 1 -1)
+                      0)))))
+            ^CoreGuidedOpt$OptResult res
+            (CoreGuidedOpt/optimize solver ext-lits coeffs n (int mode-int)
+                                    rem-ms rem-conf (boolean allow-suboptimal?) cb)]
+        (when (.timedOut res)
+          (set-timeout-atom! timeout-atom))
+        (when-let [m (.model res)]
+          {:model (trim-model (vec m) num-vars)
+           :objective (compute-user-objective norm-obj (.objective res))
+           :optimal? (.optimal res)
+           :lazy-cut-rounds (.lazyCutRounds res)})))))
+
 (defn solve-ir
   "Experimental. Solve a compiled integer-level IR:
    {:num-vars n :clauses [...] :cards [...] :pbs [...] :unsat? bool}
@@ -2049,7 +2151,10 @@
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
      :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
-     use-sat-opt?
+     (and use-sat-opt?
+          (not (and (instance? NeonSolver solver)
+                    (clojure.core/= (:kind sat-opt) :binary)
+                    (some? objective))))
      (b/cond
        :when-let [res (run-sat-var-optimization solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)]
        (-> res
@@ -2065,12 +2170,18 @@
        :let [norm-obj (normalize-objective objective)
              terms (:terms norm-obj)
              obj-span (reduce +' 0 (map first terms))
+             use-neon-opt? (and (instance? NeonSolver solver)
+                                (norm-obj-fits-long? norm-obj))
              use-bin-pb? (and (seq terms)
                               (or (clojure.core/= opt-mode :binary)
                                   (and (clojure.core/= opt-mode :auto)
                                        (clojure.core/> obj-span 64))))]
-       :when-let [res (if use-bin-pb?
+       :when-let [res (cond
+                        use-neon-opt?
+                        (run-neon-optimization ^NeonSolver solver norm-obj num-vars opt-mode budget timeout-atom allow-suboptimal? lazy-cuts-fn)
+                        use-bin-pb?
                         (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)
+                        :else
                         (run-pb-optimization ^IPBSolver solver norm-obj budget timeout-atom allow-suboptimal? lazy-cuts-fn))]
        (-> res
            (update :model complete-int-model model-vars)
