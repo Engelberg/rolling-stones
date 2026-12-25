@@ -328,3 +328,61 @@
     (is (empty? (bv/solutions (conj model false) {:distinct-by []})))
     (is (= :unknown (try (bv/solutions model {:distinct-by [:unknown]})
                          (catch clojure.lang.ExceptionInfo e (:key (ex-data e))))))))
+
+(deftest bv-dag-memoization-and-equiv-cache-test
+  (testing "Distinct BV* record classes with identical fields never collide in expression cache"
+    ;; BVAdd/BVXor/BVAnd/BVOr share [:exprs]; BVNot/BVNeg share [:expr]; BVShift/BVRotate share [:expr :shift]
+    (let [sol (bv/solve [(bv/in-all [:x :y :s1 :s2 :s3 :s4 :n1 :n2 :r1 :r2] 8)
+                         (bv/= :x 0x5A)
+                         (bv/= :y 0x3C)
+                         (bv/= :s1 (bv/+ :x :y))
+                         (bv/= :s2 (bv/xor :x :y))
+                         (bv/= :s3 (bv/and :x :y))
+                         (bv/= :s4 (bv/or :x :y))
+                         (bv/= :n1 (bv/not :x))
+                         (bv/= :n2 (bv/- :x))
+                         (bv/= :r1 (bv/shl :x 3))
+                         (bv/= :r2 (bv/rol :x 3))])]
+      (is (= {:x 0x5A :y 0x3C
+              :s1 (bit-and (+ 0x5A 0x3C) 0xFF)
+              :s2 (bit-xor 0x5A 0x3C)
+              :s3 (bit-and 0x5A 0x3C)
+              :s4 (bit-or 0x5A 0x3C)
+              :n1 (bit-and (bit-not 0x5A) 0xFF)
+              :n2 (bit-and (- 0x5A) 0xFF)
+              :r1 (bit-and (bit-shift-left 0x5A 3) 0xFF)
+              :r2 (bit-and (bit-or (bit-shift-left 0x5A 3) (unsigned-bit-shift-right 0x5A 5)) 0xFF)}
+             sol))))
+
+  (testing "Separately constructed structurally equal subexpressions deduplicate identically to let-sharing"
+    (let [make-sub #(bv/+ (bv/* % 13) 7)
+          st-shared (let [e (make-sub :x)]
+                      (bv/stats [(bv/in-all [:x :y] 8)
+                                 (bv/= e :y)
+                                 (bv/< e 200)]))
+          st-fresh  (bv/stats [(bv/in-all [:x :y] 8)
+                               (bv/= (make-sub :x) :y)
+                               (bv/< (make-sub :x) 200)])]
+      (is (= (:sat-vars st-shared) (:sat-vars st-fresh)))
+      (is (= (:clauses st-shared) (:clauses st-fresh)))))
+
+  (testing "Same constant-only compound expr reused across different widths does not collide in L1 IdentityHashMap"
+    (let [c (bv/+ 1 2)
+          sol (bv/solve [(bv/in :x 4) (bv/in :y 8)
+                         (bv/= :x c) (bv/= :y c)])]
+      (is (= {:x 3 :y 3} sol))))
+
+  (testing "Deep 60-round shared-local DAG compiles in linear time (no exponential hasheq or AST blowup)"
+    (let [step-clj (fn [s]
+                     (let [s1 (bit-and (bit-xor s (bit-shift-left s 3)) 0xFF)]
+                       (bit-and (bit-xor s1 (unsigned-bit-shift-right s1 5)) 0xFF)))
+          step-bv  (fn [s]
+                     (let [s1 (bv/xor s (bv/shl s 3))]
+                       (bv/xor s1 (bv/shr s1 5))))
+          e60      (nth (iterate step-bv :x) 60)
+          expected (nth (iterate step-clj 0xA5) 60)
+          t0       (System/nanoTime)
+          sol      (bv/solve [(bv/in :x 8) (bv/= :x 0xA5) (bv/in :out 8) (bv/= :out e60)])
+          ms       (/ (- (System/nanoTime) t0) 1e6)]
+      (is (= {:x 0xA5 :out expected} sol))
+      (is (< ms 2000.0)))))

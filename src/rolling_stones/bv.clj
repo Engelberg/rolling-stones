@@ -36,13 +36,11 @@
         [a b] (if (lit-order? a b) [a b] [b a])]
     [op a b c]))
 
-(defn- gc-get [gc-vol k]
-  (when gc-vol
-    (.valAt ^clojure.lang.ITransientMap @gc-vol k)))
+(defn- gc-get [^java.util.HashMap gc ek]
+  (when ek (.get gc ek)))
 
-(defn- gc-put! [gc-vol k v]
-  (when gc-vol
-    (vreset! gc-vol (assoc! ^clojure.lang.ITransientMap @gc-vol k v)))
+(defn- gc-put! [^java.util.HashMap gc ek v]
+  (when ek (.put gc ek v))
   v)
 
 (defn bit-and!
@@ -55,16 +53,16 @@
     (clojure.core/= a b) a
     (clojure.core/= a (lit-not b)) false
     :else
-    (let [gc (:gate-cache ctx)
-          k (when gc (lit-pair-key :and a b))]
-      (if-let [cached (gc-get gc k)]
+    (let [^java.util.HashMap gc (:gate-cache ctx)
+          ek (when gc (pb/equiv-key (lit-pair-key :and a b)))]
+      (if-let [cached (gc-get gc ek)]
         cached
         (let [r (pb/fresh-aux! ctx)]
           (pb/emit-clause! ctx [(sat/! r) a])
           (pb/emit-clause! ctx [(sat/! r) b])
           (pb/emit-clause! ctx [r (lit-not a) (lit-not b)])
           (pb/emit-gate! ctx 1 r a b)
-          (gc-put! gc k r))))))
+          (gc-put! gc ek r))))))
 
 (defn bit-or!
   "Experimental. Emit full Tseitin CNF for (a OR b) and return resulting literal/boolean."
@@ -95,9 +93,9 @@
           ba (if na? (:literal a) a)
           bb (if nb? (:literal b) b)
           flip? (not= na? nb?)
-          gc (:gate-cache ctx)
-          k (when gc (lit-pair-key :xor ba bb))
-          r (clojure.core/or (gc-get gc k)
+          ^java.util.HashMap gc (:gate-cache ctx)
+          ek (when gc (pb/equiv-key (lit-pair-key :xor ba bb)))
+          r (clojure.core/or (gc-get gc ek)
                 (let [r (pb/fresh-aux! ctx)
                       nba (lit-not ba)
                       nbb (lit-not bb)]
@@ -106,7 +104,7 @@
                   (pb/emit-clause! ctx [r nba bb])
                   (pb/emit-clause! ctx [r ba nbb])
                   (pb/emit-gate! ctx 2 r ba bb)
-                  (gc-put! gc k r)))]
+                  (gc-put! gc ek r)))]
       (if flip? (lit-not r) r))))
 
 (defn half-add!
@@ -132,9 +130,9 @@
     (clojure.core/= b cin)          [a b]
     (clojure.core/= b (lit-not cin)) [(lit-not a) a]
     :else
-    (let [gc (:gate-cache ctx)
-          k (when gc (lit-triple-key :fa a b cin))]
-      (if-let [cached (gc-get gc k)]
+    (let [^java.util.HashMap gc (:gate-cache ctx)
+          ek (when gc (pb/equiv-key (lit-triple-key :fa a b cin)))]
+      (if-let [cached (gc-get gc ek)]
         cached
         (let [s (pb/fresh-aux! ctx)
               cout (pb/fresh-aux! ctx)
@@ -158,7 +156,7 @@
           (pb/emit-clause! ctx [cout nb nc])
           (pb/emit-gate! ctx 3 s a b cin)
           (pb/emit-gate! ctx 4 cout a b cin)
-          (gc-put! gc k [s cout]))))))
+          (gc-put! gc ek [s cout]))))))
 
 (defn add-unsigned-bits!
   "Experimental. Ripple-carry unsigned adder for LSB-first bit vectors xs and ys.
@@ -257,9 +255,9 @@
                        (clojure.core/= yi borrow)           yi
                        (clojure.core/= yi (lit-not borrow)) nxi
                        :else
-                       (let [gc (:gate-cache ctx)
-                             k (when gc (lit-triple-key :maj nxi yi borrow))]
-                         (if-let [cached (gc-get gc k)]
+                       (let [^java.util.HashMap gc (:gate-cache ctx)
+                             ek (when gc (pb/equiv-key (lit-triple-key :maj nxi yi borrow)))]
+                         (if-let [cached (gc-get gc ek)]
                            cached
                            (let [b (pb/fresh-aux! ctx)
                                  nb (sat/! b)
@@ -272,7 +270,7 @@
                              (pb/emit-clause! ctx [b xi nbi])
                              (pb/emit-clause! ctx [b (lit-not yi) nbi])
                              (pb/emit-gate! ctx 4 b nxi yi borrow)
-                             (gc-put! gc k b)))))]
+                             (gc-put! gc ek b)))))]
           (recur (inc i) next-b))
         borrow))))
 
@@ -623,11 +621,44 @@
                          " (declare with bv/in or bv/in-all)")
                     {:expr expr}))))
 
+(defn- count-ast-nodes
+  "Walk at most `rem` AST nodes to check whether `expr` is small enough for structural L2 hashing.
+   Deep shared-local DAGs (> 64 tree paths) skip L2 structural hashing and rely on O(1)
+   IdentityHashMap L1 + bit-level :gate-cache, avoiding exponential recursive hasheq traversal."
+  ^long [expr ^long rem]
+  (if (clojure.core/<= rem 0)
+    0
+    (let [r (dec rem)]
+      (cond
+        (clojure.core/or (instance? BVAnd expr) (instance? BVOr expr)
+                         (instance? BVXor expr) (instance? BVAdd expr))
+        (reduce (fn [^long acc e]
+                  (let [n (count-ast-nodes e acc)]
+                    (if (clojure.core/<= n 0) (reduced 0) n)))
+                r
+                (:exprs expr))
+
+        (clojure.core/or (instance? BVNot expr) (instance? BVNeg expr)
+                         (instance? BVShift expr) (instance? BVRotate expr)
+                         (instance? BVSlice expr))
+        (count-ast-nodes (:expr expr) r)
+
+        (clojure.core/or (instance? BVSub expr) (instance? BVMul expr))
+        (let [r1 (count-ast-nodes (:lhs expr) r)]
+          (if (clojure.core/<= r1 0) 0 (count-ast-nodes (:rhs expr) r1)))
+
+        (instance? BVConcat expr)
+        (let [r1 (count-ast-nodes (:hi expr) r)]
+          (if (clojure.core/<= r1 0) 0 (count-ast-nodes (:lo expr) r1)))
+
+        :else r))))
+
 (defn- lower-bv-expr
   "Lower a bitvector expression into an LSB-first vector of `width` symbolic literals/booleans.
-   Memoizes compound expressions per compile context to prevent exponential AST blowup on shared DAGs."
+   Memoizes compound expressions per compile context using an O(1) IdentityHashMap L1 cache
+   backed by a structural EquivKey HashMap L2 cache."
   [ctx expr target-width]
-  (let [{:keys [widths expr-cache]} (bv-ctx ctx)
+  (let [{:keys [widths ^java.util.IdentityHashMap expr-id-cache ^java.util.HashMap expr-cache]} (bv-ctx ctx)
         w (clojure.core/or target-width (infer-width expr widths))]
     (when-not w
       (throw (ex-info "Cannot infer bitvector width for expression" {:expr expr})))
@@ -649,10 +680,20 @@
           (mapv #(->BVBitLit expr %) (range w)))
 
         :else
-        (let [ck (when expr-cache [expr w])]
-          (if-let [cached (gc-get expr-cache ck)]
-            cached
-            (let [res
+        (let [l1 (when expr-id-cache
+                   (when-let [v (.get expr-id-cache expr)]
+                     (when (clojure.core/= (count v) w) v)))]
+          (if l1
+            l1
+            (let [ek (when (clojure.core/and expr-cache
+                                             (clojure.core/pos? (count-ast-nodes expr 64)))
+                       (pb/equiv-key [expr w]))
+                  l2 (when ek (.get expr-cache ek))]
+              (if l2
+                (do
+                  (when expr-id-cache (.put expr-id-cache expr l2))
+                  l2)
+                (let [res
                   (cond
                     (instance? BVNot expr)
                     (mapv lit-not (lower-bv-expr ctx (:expr expr) w))
@@ -748,7 +789,9 @@
 
                     :else
                     (throw (ex-info (str "Unsupported bitvector expression: " (pr-str expr)) {:expr expr})))]
-              (gc-put! expr-cache ck res))))))))
+                  (when expr-id-cache (.put expr-id-cache expr res))
+                  (when ek (.put expr-cache ek res))
+                  res)))))))))
 
 (defn- lower-pair [ctx lhs rhs]
   (let [{:keys [widths]} (bv-ctx ctx)
@@ -954,7 +997,9 @@
                        {}
                        items)
         constraints (filterv (complement decl?) items)
-        ctx (pb/make-int-compile-ctx {:widths widths :expr-cache (volatile! (transient {}))})
+        ctx (pb/make-int-compile-ctx {:widths widths
+                                      :expr-id-cache (java.util.IdentityHashMap.)
+                                      :expr-cache (java.util.HashMap.)})
         _ (doseq [v (::session/background-bools opts)] (pb/record-user-bool! ctx v))
         _ (doseq [c constraints]
             (pb/post-formula c ctx :pos))

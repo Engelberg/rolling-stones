@@ -565,6 +565,20 @@
 
 (def ^:private aux-sentinel (sat/->AuxVar 0))
 
+(deftype EquivKey [x ^int h]
+  Object
+  (hashCode [_] h)
+  (equals [_ other]
+    (and (instance? EquivKey other)
+         (clojure.lang.Util/equiv x (.-x ^EquivKey other)))))
+
+(defn equiv-key
+  "Experimental. Wrap a Clojure value for use as a key in a java.util.HashMap
+   using Clojure equiv/hasheq semantics (so distinct defrecord classes with
+   identical fields never collide under Java .equals)."
+  ^EquivKey [x]
+  (EquivKey. x (clojure.lang.Util/hasheq x)))
+
 (defn make-compile-ctx
   "Experimental. Create a fresh compilation context for polarity-aware lowering."
   ([] (make-compile-ctx nil))
@@ -576,7 +590,7 @@
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
-    :gate-cache (volatile! (transient {}))
+    :gate-cache (java.util.HashMap.)
     :ext        ext}))
 
 (defn make-int-compile-ctx
@@ -596,7 +610,7 @@
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
-    :gate-cache (volatile! (transient {}))
+    :gate-cache (java.util.HashMap.)
     :ext        ext}))
 
 (defn ctx-unsat!
