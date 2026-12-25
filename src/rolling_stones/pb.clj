@@ -576,6 +576,7 @@
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
+    :gate-cache (volatile! (transient {}))
     :ext        ext}))
 
 (defn make-int-compile-ctx
@@ -594,6 +595,7 @@
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
+    :gate-cache (volatile! (transient {}))
     :ext        ext}))
 
 (defn ctx-unsat!
