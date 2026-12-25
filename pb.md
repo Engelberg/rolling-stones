@@ -1,6 +1,6 @@
 # Pseudo-Boolean Engine (`rolling-stones.pb`)
 
-`rolling-stones.pb` is the lower-level Pseudo-Boolean (0–1 linear integer) compilation and Sat4j execution layer that powers `rolling-stones.core`, `rolling-stones.fd`, and `rolling-stones.bv`.
+`rolling-stones.pb` is the lower-level Pseudo-Boolean (0–1 linear integer) compilation and solver execution layer that powers `rolling-stones.core`, `rolling-stones.fd`, and `rolling-stones.bv`.
 
 Most users do not need to call `rolling-stones.pb` directly:
 - In `rolling-stones.core`, weighted maps on `at-most`, `at-least`, `exactly`, `:minimize`, and `:maximize` cover standard Pseudo-Boolean modeling with a cleaner Clojure interface.
@@ -55,7 +55,7 @@ where `terms` may be either a weighted map `{lit1 c1, lit2 c2, ...}` or a sequen
 In symbolic mode, literals can be arbitrary Clojure values, `(! v)` negations, or nested `rolling-stones.sat` formulas. `PBConstraint` participates in polarity-aware compilation:
 - Top-level `(IMP guard (pb/<= ...))` and `(OR g1 g2 (pb/>= ...))` use **zero-Tseitin guarded PB** constraints (adding the guard literal directly with weight `rhs` rather than introducing an auxiliary variable).
 - Nested PB constraints use **half-reification** when they appear in a single polarity (`:pos` or `:neg`) and full reification only when needed (`:both`, e.g., inside `IFF` or `XOR`).
-- Normalized PB constraints whose coefficients all reduce to `1` automatically downgrade to pure SAT clauses or native Sat4j cardinality constraints, allowing pure-SAT problems to auto-dispatch to `org.sat4j.minisat.SolverFactory/newDefault` (`:solver :sat`).
+- Normalized PB constraints whose coefficients all reduce to `1` automatically downgrade to pure SAT clauses or native cardinality constraints, keeping pure-SAT problems in pure-SAT mode (`:solver :sat`, dispatching to `org.sat4j.minisat.SolverFactory/newDefault` when using `:solver :sat4j`).
 
 Objectives in `pb/solve-pb` and `pb/solve-symbolic-pb` accept a weighted map `{lit weight, ...}`, a sequence of `[coeff lit]` pairs `[[coeff lit] ...]`, or `{:terms ... :offset n}` (where `:terms` may also be a weighted map or pair sequence):
 
@@ -84,19 +84,19 @@ Use [`pb/backbone-pb` or `pb/backbone-symbolic-pb`](AdvancedTopicsTuningDebuggin
 
 To explain a contradiction, pass the model to a standalone feasibility solve. Request [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores) with `#rs/model`, `#rs/track` or `rolling-stones.core/label`, or use `:return :unsat-core-all-constraints` to consider every top-level constraint.
 
-### Custom Sat4j Solvers (`:solver-fn`)
+### Solver Backends (`:solver` and `:solver-fn`)
 
-By default, `rolling-stones.pb` auto-dispatches to Sat4j's MiniSat solver (`org.sat4j.minisat.SolverFactory/newDefault`) when no PB constraints or PB objective are present, and to `org.sat4j.pb.SolverFactory/newDefault` otherwise.
+By default, `rolling-stones.pb` uses the built-in `:neon` backend (`rolling-stones.sat/*default-solver*`). Pass `{:solver :sat4j}` (or bind `rolling-stones.sat/*default-solver*`) to use Sat4j 2.3.6 instead — which auto-dispatches to `org.sat4j.minisat.SolverFactory/newDefault` when no PB constraints or PB objective are present, and to `org.sat4j.pb.SolverFactory/newDefault` otherwise. The active backend is reported as `:engine` (`:neon`, `:sat4j`, or `:custom`) in solution metadata and `pb/ir-stats`. See [Solver Backend Selection](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver) for details.
 
-You can pass `:solver-fn` (a 0-arg function returning a Sat4j `ISolver` / `IPBSolver`) in any solver's options map to experiment with specialized Sat4j engines such as Cutting Planes, RoundingSat, Glucose21, or Sat4j's parallel portfolio (`ManyCore` / `newBoth`):
+You can also pass `:solver-fn` (mutually exclusive with `:solver`; a 0-arg function returning a Sat4j `ISolver` / `IPBSolver`) in any solver's options map to experiment with specialized Sat4j engines such as Cutting Planes, RoundingSat, Glucose21, or Sat4j's parallel portfolio (`ManyCore` / `newBoth`):
 
 ```clojure
 => (let [sol (pb/solve-symbolic-pb
                [(pb/>= [[4 :a] [3 :b] [2 :c]] 5)]
                {:minimize [[10 :a] [3 :b] [7 :c]]
                 :solver-fn #(org.sat4j.pb.SolverFactory/newCuttingPlanes)})]
-     [sol (select-keys (meta sol) [:objective :optimal? :solver])])
-[[(! :a) :b :c] {:objective 10, :optimal? true, :solver :custom}]
+     [sol (select-keys (meta sol) [:objective :optimal? :solver :engine])])
+[[(! :a) :b :c] {:objective 10, :optimal? true, :solver :custom, :engine :custom}]
 ```
 
 *(Note: when passing a custom `:solver-fn` for a problem with PB constraints or a PB objective, make sure the factory returns an `org.sat4j.pb.IPBSolver`.)*
@@ -123,9 +123,9 @@ The functions below, the compilation context, and the symbolic and integer inter
 * Compilation and IR
   + `compile-symbolic-pb` — polarity-aware compilation of symbolic items into `{:clauses :cards :pbs :user-bools :unsat?}`
   + `compiled->int-ir` — maps compiled symbolic structures to an integer-level IR with `:sym->int` / `:int->lit` transforms
-  + `solve-ir`, `solutions-ir` — execute Sat4j directly on an integer-level IR
-  + `ir-stats` — compute compiled solver statistics from an IR without invoking Sat4j
+  + `solve-ir`, `solutions-ir` — execute the solver directly on an integer-level IR
+  + `ir-stats` — compute compiled solver statistics from an IR without invoking the solver
 * Compilation context and helpers
-  + `make-compile-ctx`, `finalize-ctx`, `ctx-unsat!`, `ctx-unsat?`, `fresh-aux!`, `record-user-bool!`
-  + `emit-clause!`, `emit-card!`, `emit-pb-ge!`, `emit-guarded-pb-ge!`, `reify-norm-pb-ge!`
+  + `make-compile-ctx`, `make-int-compile-ctx`, `finalize-ctx`, `finalize-int-ir`, `ctx-unsat!`, `ctx-unsat?`, `fresh-aux!`, `record-user-bool!`
+  + `emit-clause!`, `emit-card!`, `emit-xor!`, `emit-pb-ge!`, `emit-guarded-pb-ge!`, `reify-norm-pb-ge!`
   + `normalize-linear-expr`, `normalize-ge`, `normalize-le`, `normalize-pb-constraint`, `flip-polarity`

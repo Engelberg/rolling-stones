@@ -24,6 +24,7 @@ To deal with this, there is an alternative way to get information about the solv
   :card-constraints 0,
   :starts 0,
   :clauses 2,
+  :engine :neon,
   :propagations 0,
   :solver :sat}}
 ```
@@ -173,12 +174,13 @@ When solving with `:minimize` or `:maximize`, `:opt-strategy` controls how the s
 (fd/solve constraints {:minimize cost-expr :opt-strategy :binary})
 ```
 
-- **`:auto`** *(default)* — Picks automatically:
-  1. **Pure-SAT binary search** (`:sat-order` or `:sat-binary` in `fd/stats`) when optimizing a single `:order` or `:binary` FD variable on a PB-free model — stays in MiniSat (`:solver :sat`) with zero PB constraints!
-  2. **Binary PB search** (`:pb-binary`) when a PB objective's weight span is `> 64`.
-  3. **Linear PB search** (`:pb-linear`) via Sat4j's `PseudoOptDecorator` when a PB objective's weight span is `<= 64`.
-- **`:binary`** — Assumption-guarded binary search over the objective range ($O(\log \text{span})$ solver calls). Typically much faster than `:linear` when the objective spans hundreds or thousands of values.
-- **`:linear`** — Linear descending/ascending search via Sat4j's `PseudoOptDecorator` (each step demands a strictly better objective than the previous incumbent). Can outperform `:binary` when the objective has a narrow span or improves in large jumps, and pairs well with `:allow-suboptimal? true` when you want monotonically improving incumbents under a timeout.
+- **`:auto`** *(default)* � Picks automatically:
+  1. **Pure-SAT single-variable optimization** (`:sat-order` or `:sat-binary` in `fd/stats`) when optimizing a single `:order` or `:binary` FD variable on a PB-free model (using assumption-based binary search for `:order`, and on `:neon` native MSB-to-LSB lexicographic bit optimization for `:binary` and bitvector objectives).
+  2. **Automatic PB optimization** for general weighted or multi-term objectives:
+     - On **`:neon`**, automatically selects among lexicographic bit optimization (for power-of-2 weights), core-guided OLL (for sparse low-weight objectives when `:allow-suboptimal?` is false), binary PB search (wider spans), and linear PB search (narrow spans).
+     - On **`:sat4j`**, uses **binary PB search** (`:pb-binary`) when the objective's weight span is `> 64`, and **linear PB search** (`:pb-linear`) when the span is `<= 64`.
+- **`:binary`** � Assumption-guarded binary search over the objective range ($O(\log \text{span})$ solver calls, or lexicographic bit search on `:neon` for power-of-2 objectives). Typically much faster than `:linear` when the objective spans hundreds or thousands of values.
+- **`:linear`** � Linear descending/ascending search (each step demands a strictly better objective than the previous incumbent, using `:neon`'s native PB loop or Sat4j's `PseudoOptDecorator`). Can outperform `:binary` when the objective has a narrow span or improves in large jumps, and pairs well with `:allow-suboptimal? true` when you want monotonically improving incumbents under a timeout.
 
 ---
 
@@ -191,35 +193,67 @@ Subgraph and cycle constraints (`fd/hcp`, `fd/connected`, `fd/path`, `fd/tree`, 
 ```
 
 - **`:auto`** *(default)* — Uses `:eager` rank/distance variables for graphs with `<= 128` nodes, and switches to `:lazy` incremental subtour/cutset elimination for larger graphs (`> 128` nodes).
-- **`:eager`** — Encodes connectivity/single-cycle upfront using order- or binary-encoded rank/distance variables. Often faster on small-to-medium graphs (or dense graphs with tight side constraints) because Sat4j learns from connectivity conflicts immediately.
+- **`:eager`** — Encodes connectivity/single-cycle upfront using order- or binary-encoded rank/distance variables. Often faster on small-to-medium graphs (or dense graphs with tight side constraints) because the SAT solver learns from connectivity conflicts immediately.
 - **`:lazy`** — Uses a CEGAR (Counterexample-Guided Abstraction Refinement) loop: solves the degree/structural relaxation first, checks if the resulting subgraph is connected / a single cycle, and if not, adds targeted cutset clauses incrementally and re-solves (retaining all learned clauses). Dramatically smaller initial encodings on large sparse graphs (e.g., large grid Hamiltonian cycles or TSP instances).
 
 You can inspect whether lazy cuts are active via `:lazy-graphs` in `fd/stats` and how many refinement rounds occurred via `:lazy-cut-rounds` in `(meta sol)`.
 
 ---
 
-## 4. Phase Selection Strategy (`:strategy`)
+## 4. Solver Backend Selection (`:solver`)
 
-Supported values for `:strategy` in the solver's options map:
+Rolling Stones ships with two built-in Java solver backends, selectable via the `:solver` option on any `solve`, `solutions`, `backbone`, or `open-session` call:
+
+- **`:neon`** *(default)* - Rolling Stones' built-in CDCL / Cardinality / Pseudo-Boolean / GF(2) XOR / Lookahead solver. Generally substantially faster than Sat4j across SAT, cardinality, XOR, scheduling, and optimization workloads.
+- **`:sat4j`** - The classic Sat4j 2.3.6 solver (`org.sat4j.minisat` / `org.sat4j.pb`).
+
+```clojure
+;; Use the default built-in :neon solver
+(sat/solve clauses)
+
+;; Explicitly select Sat4j for a single call or session
+(fd/solve constraints {:solver :sat4j})
+(sat/open-session fd/solve constraints {:solver :sat4j})
+```
+
+You can also change the default backend dynamically for a block of code by binding `rolling-stones.sat/*default-solver*`:
+
+```clojure
+(require '[rolling-stones.sat :as rs-sat])
+
+(binding [rs-sat/*default-solver* :sat4j]
+  (fd/solve constraints))
+```
+
+The active backend is reported under `:engine` (`:neon`, `:sat4j`, or `:custom`) in solution metadata, `stats`, and `:solution-report` maps (while `:solver` continues to report the problem class `:sat`, `:pb`, `:custom`, or `:unsat`). `:solver` cannot be combined with a custom `:solver-fn`.
+
+---
+
+## 5. Phase Selection Strategy (`:strategy`)
+
+Supported values for `:strategy` in the solver's options map in both neon and sat4j solvers:
 
 - `:rsat` — RSAT phase saving (remembers each variable's last assigned truth value across backtracks; Sat4j's standard phase-saving strategy).
 - `:negative` — Always try `false` first. Often helpful on sparse problems (e.g., selecting small subgraphs or assigning few variables to `true`) or when trying to keep variable values low.
 - `:positive` — Always try `true` first. Useful when you want the solver to lean toward enabling variables or exploring denser solutions first.
 - `:random` — Pick `true` or `false` randomly on each decision. Especially useful when a problem has many valid solutions and you want to **sample different/random solutions** across calls (for example, generating random Sudoku boards, mazes, or test instances) rather than getting the same deterministic solution every time.
+
+Additional supported values for `:strategy` in sat4j:
+
 - `:last-learned` — Prefer the polarity in which the variable appeared in the most recently learned conflict clause.
 - `:rsat-learned` — Combines RSAT phase saving with `:last-learned` on conflict clauses.
 - `:auto-erase` — Phase caching that periodically erases saved phases to avoid getting stuck in a poor region of the search space.
 - Any `org.sat4j.minisat.core.IPhaseSelectionStrategy` instance for custom Java strategies.
 
-In practice, you can leave `:strategy` unset for most problems — reach for `:random` when you want solution diversity, or experiment with `:negative`, `:positive`, `:rsat-learned`, or `:auto-erase` when tuning a particularly tough search problem.
+In practice, you can leave `:strategy` unset for most problems — reach for `:random` when you want solution diversity, or experiment with alternative strategies when tuning a particularly tough search problem.
 
 [Backbone searches](#forced-values-backbone) default to `:random` because a single alternative solution can show that many assignments vary. An explicit `:strategy` or a custom `:solver-fn` takes precedence. For an open [session](#incremental-solving), set the strategy when opening it. Subsequent ordinary queries keep their original strategy.
 
 ---
 
-## 5. Custom Sat4j Solver Engines (`:solver-fn`)
+## 6. Custom Sat4j Solver Engines (`:solver-fn`)
 
-By default, `rolling-stones` dispatches to `org.sat4j.minisat.SolverFactory/newDefault` for pure-SAT models (`:solver :sat`) and `org.sat4j.pb.SolverFactory/newDefault` when PB constraints or a PB objective are present (`:solver :pb`).
+When `:solver :sat4j` is selected, `rolling-stones` dispatches to `org.sat4j.minisat.SolverFactory/newDefault` for pure-SAT models (`:solver :sat`) and `org.sat4j.pb.SolverFactory/newDefault` when PB constraints or a PB objective are present (`:solver :pb`).
 
 You can plug in any alternative Sat4j 2.3.6 solver factory via `:solver-fn`:
 
@@ -242,12 +276,12 @@ You can plug in any alternative Sat4j 2.3.6 solver factory via `:solver-fn`:
 
 ---
 
-## 6. Modeling Tips for Speed
+## 7. Modeling Tips for Speed
 
-1. **Check `fd/stats` first:** If `:solver` is `:pb` when you expected pure SAT, look at `:pb-constraints` — sometimes rephrasing a single constraint (or using `fd/all-different`, `fd/count`, `fd/cardinality`, or single-variable `:minimize`) keeps the entire model in pure MiniSat (`:sat`), which is often an order of magnitude faster.
+1. **Check `fd/stats` first:** If `:solver` is `:pb` when you expected pure SAT, look at `:pb-constraints` — sometimes rephrasing a single constraint (or using `fd/all-different`, `fd/count`, `fd/cardinality`, or single-variable `:minimize`) keeps the entire model in pure SAT (`:sat`), avoiding pseudo-Boolean overhead, which is often an order of magnitude faster (especially with `:solver :sat4j`).
 2. **Keep domains tight:** Tight initial bounds in `fd/in` shrink `:direct`/`:order` variable counts and tighten intermediate hoisted bounds for `fd/*`, `fd/abs`, and `fd/min-of`.
 3. **Break symmetries:** If your model has interchangeable labels (colors, identical machines/bins) or symmetric rows/columns, adding `fd/value-precede-chain`, `fd/increasing`, or `fd/lex<=` can shrink UNSAT and optimization proof times by orders of magnitude.
-4. **Prefer `fd/bool-all` + `at-most`/`at-least`/`exactly` for pure 0/1 subproblems:** Native Sat4j cardinality constraints are propagated directly without expanding linear sums.
+4. **Prefer `fd/bool-all` + `at-most`/`at-least`/`exactly` for pure 0/1 subproblems:** Native cardinality constraints are propagated directly without expanding linear sums.
 
 ---
 
@@ -281,7 +315,7 @@ Similarly, the `query-session` function lives in the core namespace. This works 
 
 Each query uses only its own assumptions. In the example, the second query can set `:b` to 1 because the first query's restriction on `:a` has expired. Supply a sequence or set of conditions that must all hold.
 
-Set `:strategy`, `:solver-fn` and, for FD, `:graph-encoding` if you wish when opening the session. Supply `:timeout` or `:timeout-on-conflicts` and an optional `:timeout-atom` on each query. In addition to saving time by retaining the compiled state of the model, Sat4j can also reuse learned clauses and valid graph cuts which may save time as well on repeated queries. `(sat/stats session)` returns cached compilation statistics for the session. Search counters in the report and solution metadata cover just that call, including any graph refinements and proof checks.
+Set `:solver`, `:strategy`, `:solver-fn` and, for FD, `:graph-encoding` if you wish when opening the session. Supply `:timeout` or `:timeout-on-conflicts` and an optional `:timeout-atom` on each query. In addition to saving time by retaining the compiled state of the model, the solver can also reuse learned clauses and valid graph cuts which may save time as well on repeated queries. `(sat/stats session)` returns cached compilation statistics for the session. Search counters in the report and solution metadata cover just that call, including any graph refinements and proof checks.
 
 It is good practice to use open-session within `with-open` to make sure the session is appropriately released. Sessions do not support optimization (:minimize/:maximize) or the ability to generate more than one solution.
 

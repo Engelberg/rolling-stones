@@ -2,20 +2,22 @@
 
 *"I can't get no..."*
 
-Rolling Stones is a Clojure interface to the Sat4j satisfaction solver.
+Rolling Stones is a Clojure interface to a Java satisfaction solver.
 
 A satisfaction solver uses a combination of brute force searching and clever heuristics to determine whether a given Boolean formula is satisfiable, that is, whether an assignment of truth values for the Boolean variables exists that causes the entire formula to be true.
 
 Satisfiability (aka SAT) was the first computer science problem to be proven NP-complete.  Most other NP-complete problems are proven NP-complete by showing that a reduction to SAT exists.  This makes a SAT solver an especially powerful tool, because many interesting problems (NP-complete and otherwise) can be encoded as a SAT problem.  SAT solving heuristics are an area of intensive study in academic research, and recent advancements in SAT solvers allow us to crack many classes of moderately complex SAT problems in short order.
 
-New to version 2.0: Rolling Stones can also solve many types of constraint programming problems that operate on integers with finite domains. It does this by compiling the constraints into Boolean formulas and then applying the Sat4j solver. The performance of the SAT solver on constraint programming problems is competitive with pure constraint programming solvers. The major features that are new in 2.0 are noted in the documentation with the v2.0 label.
+New to version 2.0: Rolling Stones can also solve many types of constraint programming problems that operate on integers with finite domains. It does this by compiling the constraints into Boolean formulas and then applying the Java SAT solver. The performance of the SAT solver on constraint programming problems is competitive with pure constraint programming solvers. The major features that are new in 2.0 are noted in the documentation with the v2.0 label.
+
+New to version 2.0.2: Rolling Stones originally was a wrapper for the Sat4j solver, but now ships with its own SAT solver (also written in Java for speed) as the default solver. Sat4j is still available as an option.
 
 ## Usage
 
 Rolling Stones currently requires Clojure 1.9 or higher.
 
 ```
-[rolling-stones "2.0.1"]
+[rolling-stones "2.0.2"]
 
 (require '[rolling-stones.core :as sat :refer [! at-least at-most exactly]])
 ```
@@ -28,7 +30,7 @@ Example of Conjunctive Normal Form (written in infix notation):
 
 p AND (p OR q) AND ((NOT p) OR q OR (NOT r))
 
-SAT4j expects us to use integers (starting from 1) for our variables, and negative integers represent the NOT of a variable.  If we let 1 stand for p, 2 stand for q, and 3 stand for r, the above formula would be expressed in Clojure as:
+The SAT solver expects us to use integers (starting from 1) for our variables, and negative integers represent the NOT of a variable.  If we let 1 stand for p, 2 stand for q, and 3 stand for r, the above formula would be expressed in Clojure as:
 
 `[[1] [1 2] [-1 2 -3]]`
 
@@ -42,29 +44,24 @@ We can solve this as follows:
 ```
 
 This answer tells us that if variable 1 (p) is set to true and variables 2 and 3 (q and r) are set to false, the overall formula will be true.
-A variety of statistics about Sat4j's solving process are attached as metadata to the solution:
+A variety of statistics about the solving process are attached as metadata to the solution:
 
 ```clojure
 => (meta (sat/solve [[1] [1 2] [-1 2 -3]]))
 {:pb-constraints 0,
- :shortcuts 0,
  :decisions 2,
  :reduced-db 0,
- :learned-ternary-clauses 0,
- :root-simplifications 0,
+ :root-simplifications 1,
  :conflicts 0,
- :update-lbd 0,
  :sat-vars 3,
  :reduced-literals 0,
  :card-constraints 0,
- :ignored-clauses 0,
- :imported-units 0,
+ :imported-units 1,
  :starts 1,
  :clauses 3,
- :changed-reason 0,
- :learned-binary-clauses 0,
+ :engine :neon,
+ :learned-binary-clauses 1,
  :propagations 3,
- :inspects 1,
  :learned-clauses 0,
  :solver :sat,
  :learned-literals 0}
@@ -88,7 +85,7 @@ nil
 
 #### Cardinality Constraints
 
-The underlying SAT solver, Sat4j, is especially interesting because it supports additional *constraints* in which you specify that at least, at most, or exactly some number of a set of variables must be true.
+The underlying SAT solver is especially interesting because it supports additional *constraints* in which you specify that at least, at most, or exactly some number of a set of variables must be true.
 
 Examples of constraints:
 
@@ -185,7 +182,7 @@ In the context of sat/solve-symbolic-formula, `exactly`, `at-least`, `at-most`, 
 
 Behind the scenes, Rolling Stones is expanding the formula into conjunctive normal form by way of something called Tseitin encoding, which introduces a temporary variable for each sub-expression in the formula.  It solves the expression using the above solver, and then reports back the values of all the original variables (ignoring the temporary variables it created).
 
-As you can see, the combination of the speedy underlying Sat4j Java-based solver and the high-level ease of manipulating symbolic data via Clojure makes for a very powerful combination.
+As you can see, the combination of the speedy underlying Java-based SAT solver and the high-level ease of manipulating symbolic data via Clojure makes for a very powerful combination.
 
 ### Working with the output
 
@@ -313,7 +310,7 @@ false
 All solvers accept timeout controls in their options map:
 
 - `:timeout` — Wall-clock time limit in milliseconds. If a solve times out, it returns `nil` (or stops the lazy sequence in `solutions`). You can also pass an integer directly in place of the options map as a shorthand, e.g. `(sat/solve constraints 5000)`.
-- `:timeout-on-conflicts` — Limit on the number of Sat4j search conflicts (mutually exclusive with `:timeout`). Conflict-based limits are reproducible across machines and avoid Sat4j's millisecond timer-thread GC caveat (where a solver with a millisecond timeout remains ineligible for garbage collection until the timeout duration elapses).
+- `:timeout-on-conflicts` — Limit on the number of search conflicts (mutually exclusive with `:timeout`). Conflict-based limits are reproducible across machines.
 - `:timeout-atom` — An atom that is reset to `true` if a timeout occurs, letting you distinguish a timeout from an unsatisfiable model (since both return `nil`).
 - `:allow-suboptimal?` — Relevant when optimizing with `:minimize` or `:maximize` under a timeout. By default (`false`), timing out before optimality is *proven* returns `nil`, even if valid solutions were already found. Setting `:allow-suboptimal? true` returns the **best solution found before the timeout** instead, with `:optimal? false` and `:objective <best-value-found>` in its metadata (and `:timeout-atom` still set to `true`). If optimality is proven before the timeout, `:optimal?` is `true`; if no feasible solution was found in time, it still returns `nil`.
 
@@ -334,7 +331,7 @@ Note that `solutions` returns a lazy sequence, so if you pass `:timeout` to `sol
 
 #### **v2.0:** Strategy selection
 
-When Sat4j branches on a Boolean variable during search, it has to decide whether to try setting that variable to `true` or `false` first. This choice is called the *phase selection strategy*. By default, Sat4j uses its built-in phase-saving heuristic (remembering the last polarity assigned to each variable before backtracking).
+When the SAT solver branches on a Boolean variable during search, it has to decide whether to try setting that variable to `true` or `false` first. This choice is called the *phase selection strategy*. By default, the solver uses its built-in phase-saving heuristic (remembering the last polarity assigned to each variable before backtracking).
 
 You can override this behavior in the options map of any solver by passing `:strategy`. The most interesting alternative strategy to be aware of is `:random` which branches randomly:
 
@@ -342,9 +339,7 @@ You can override this behavior in the options map of any solver by passing `:str
 (sat/solve constraints {:strategy :random})
 ```
 
-By default, Sat4j uses a fixed seed for the random number generator shared by `:random` searches. Restarting the JVM and repeating the same solver calls under the same conditions can reproduce the sequence of random choices.
-
-See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selection-strategy-strategy) for other options.
+See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#5-phase-selection-strategy-strategy) for other options.
 
 ## SAT Solver API Summary
 
@@ -368,6 +363,7 @@ See [Phase Selection Strategy](AdvancedTopicsTuningDebugging.md#4-phase-selectio
   + [`:minimize`](#optimization), [`:maximize`](#optimization)
   + [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions)
   + [`:strategy`](#v20-strategy-selection)
+  + [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver)
 * Manipulating integer solutions
   + Use clojure.core's [`pos?`](#integer-variable-solutions), [`neg?`](#integer-variable-solutions), and [`-`](#integer-variable-solutions)
   + [`true-integer-variables`](#integer-variable-solutions) builds a set of the true integer variables, i.e., the positive integers
@@ -734,9 +730,9 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
   + [Graphs, paths & circuits](#graphs-paths--circuits): [`connected`](GalleryOfGlobalConstraints.md#connected), [`acyclic`](GalleryOfGlobalConstraints.md#acyclic), [`tree`](GalleryOfGlobalConstraints.md#tree), [`path`](GalleryOfGlobalConstraints.md#path), [`hcp`](GalleryOfGlobalConstraints.md#hcp), [`circuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit), [`subcircuit`](GalleryOfGlobalConstraints.md#circuit--subcircuit)
 * Solving & Diagnostics
   + [`backbone`](AdvancedTopicsTuningDebugging.md#forced-values-backbone) find forced assignments
-  + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTopicsTuningDebugging.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTopicsTuningDebugging.md#3-graph-connectivity--cycle-encoding-graph-encoding), [`:return :solution-report`](AdvancedTopicsTuningDebugging.md#solution-reports), [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores).
+  + [`solve`](#setting-up-the-bounds-for-your-variables) returns a `{var value ...}` solution map (or `nil` if unsatisfiable/timed out); supports [`:timeout`](#timeouts--suboptimal-solutions), [`:timeout-on-conflicts`](#timeouts--suboptimal-solutions), [`:timeout-atom`](#timeouts--suboptimal-solutions), [`:minimize`](#minimizemaximize), [`:maximize`](#minimizemaximize), [`:allow-suboptimal?`](#timeouts--suboptimal-solutions), [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver), [`:strategy`](#v20-strategy-selection), [`:opt-strategy`](AdvancedTopicsTuningDebugging.md#2-optimization-strategy-opt-strategy), [`:graph-encoding`](AdvancedTopicsTuningDebugging.md#3-graph-connectivity--cycle-encoding-graph-encoding), [`:return :solution-report`](AdvancedTopicsTuningDebugging.md#solution-reports), [`:return :unsat-core`](AdvancedTopicsTuningDebugging.md#unsatisfiable-cores).
   + [`solutions`](#setting-up-the-bounds-for-your-variables) returns a lazy sequence of all distinct solution maps (or all tied optimal solutions when [`:minimize`](#minimizemaximize) or [`:maximize`](#minimizemaximize) is given)
-  + [`stats`](#stats) compiles the model without invoking Sat4j and returns a map of variable, encoding, and constraint counts
+  + [`stats`](#stats) compiles the model without invoking the SAT solver and returns a map of variable, encoding, and constraint counts
   + Call `clojure.core/meta` on any solution to inspect solver statistics (plus `:objective` and `:optimal?` when optimizing)
 * Working with Solutions & Graph Constraints
   + [`int-values`](#working-with-fd-solutions) extracts a sub-map of integer-valued keys from a solution
@@ -757,11 +753,12 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 ## AI Disclosure
 
 Version 2.0 was primarily written by Gemini Neon, with design direction from me. Incremental solving and unsatisfiable core features were primarily written by Astra 6.3.
+Version 2.0.2 features a new SAT solver written by Gemini Neon.
 Version 1.0.3 is the most recent version written without the use of AI.
 
 ## Acknowledgements
 
-Rolling Stones is built on top of [Sat4j](https://www.sat4j.org/) by Daniel Le Berre and Anne Parrain.
+Rolling Stones was originally built on top of [Sat4j](https://www.sat4j.org/) by Daniel Le Berre and Anne Parrain.
 
 Version 2.0 was inspired by my experience with the Picat programming language, a Prolog dialect with an integrated SAT solver. The finite-domain constraint-to-SAT compiler (`rolling-stones.fd`) draws heavily on research from the SAT-based constraint programming community, in particular:
 
