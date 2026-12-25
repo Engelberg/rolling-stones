@@ -366,9 +366,10 @@
                                        {:opt-strategy :wrong}))))
 
   (testing "#17: Repeated optimization probes honor single monotonic wall-clock deadline"
-    (let [ta (atom false)
-          ;; Hard PHP(9,8) clause set + objective to ensure solver hits wall-clock timeout cleanly
-          pigeons 9
+    ;; PHP(9,8) is hard for pure resolution (Sat4j), whereas NeonSolver proves it UNSAT in <1ms via
+    ;; Cutting Planes. Test Sat4j on unguarded PHP(9,8) and NeonSolver on guarded PHP(9,8) so BOTH
+    ;; solvers exercise repeated optimization probes against a monotonic wall-clock deadline.
+    (let [pigeons 9
           holes 8
           at-least-one (for [p (range pigeons)]
                          (vec (for [h (range holes)] [:p p h])))
@@ -376,16 +377,37 @@
                             p1 (range pigeons)
                             p2 (range (inc p1) pigeons)]
                         [(! [:p p1 h]) (! [:p p2 h])])
+          ta-sat4j (atom false)
           t0 (System/nanoTime)
-          res (pb/solve-symbolic-pb (concat at-least-one at-most-one)
-                                    {:minimize [[1 [:p 0 0]]]
-                                     :opt-strategy :binary
-                                     :timeout 60
-                                     :timeout-atom ta})
-          elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
-      (is (nil? res))
-      (is (true? @ta))
-      (is (< elapsed-ms 2000))))
+          res-sat4j (pb/solve-symbolic-pb (concat at-least-one at-most-one)
+                                          {:minimize [[1 [:p 0 0]]]
+                                           :opt-strategy :binary
+                                           :solver :sat4j
+                                           :timeout 60
+                                           :timeout-atom ta-sat4j})
+          elapsed-sat4j (/ (- (System/nanoTime) t0) 1e6)
+          guarded-alo (for [p (range pigeons)]
+                        (into [:escape] (for [h (range holes)] [:p p h])))
+          guarded-amo (for [h (range holes)
+                            p1 (range pigeons)
+                            p2 (range (inc p1) pigeons)]
+                        [:escape (! [:p p1 h]) (! [:p p2 h])])
+          ta-neon (atom false)
+          t1 (System/nanoTime)
+          res-neon (pb/solve-symbolic-pb (concat guarded-alo guarded-amo)
+                                         {:minimize [[1 :escape]]
+                                          :opt-strategy :binary
+                                          :solver :neon
+                                          :strategy :positive
+                                          :timeout 60
+                                          :timeout-atom ta-neon})
+          elapsed-neon (/ (- (System/nanoTime) t1) 1e6)]
+      (is (nil? res-sat4j))
+      (is (true? @ta-sat4j))
+      (is (< elapsed-sat4j 2000))
+      (is (nil? res-neon))
+      (is (true? @ta-neon))
+      (is (< elapsed-neon 2000))))
 
   (testing "#17: :allow-suboptimal? returns feasible incumbent on wall-clock and conflict timeouts"
     ;; Guard PHP(9,8) with :escape so :escape=true is immediately feasible (0 conflicts with :positive),

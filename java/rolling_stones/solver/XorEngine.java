@@ -49,11 +49,23 @@ final class XorEngine {
     int extractedXors = 0;
     int derivedUnits = 0;
 
+    // Explicitly added parity equations (via ISolver.addParity / native XOR emission)
+    private final ArrayList<RawXor> explicitXors = new ArrayList<>();
+    boolean explicitDirty = false;
+    private boolean explicitFallbackToCnf = false;
+
     XorEngine(CdclEngine engine) {
         this.e = engine;
     }
 
     void reset() {
+        clearMatrixState();
+        explicitXors.clear();
+        explicitDirty = false;
+        explicitFallbackToCnf = false;
+    }
+
+    private void clearMatrixState() {
         numCols = 0;
         numWords = 0;
         numRows = 0;
@@ -61,6 +73,130 @@ final class XorEngine {
         extractedXors = 0;
         derivedUnits = 0;
         reasonTop = 0;
+    }
+
+    boolean hasExplicitXors() {
+        return !explicitXors.isEmpty();
+    }
+
+    /**
+     * Add an explicit parity constraint: even==true => sum(lits) == 0 (mod 2),
+     * even==false => sum(lits) == 1 (mod 2). Returns false on immediate level-0 contradiction.
+     */
+    boolean addExplicitParity(int[] internalLits, int len, boolean even) {
+        if (e.depth > 0) e.backtrack(0);
+        if (e.inconsistent) return false;
+        boolean rhs = !even;
+        int[] vars = new int[len];
+        int vn = 0;
+        for (int i = 0; i < len; i++) {
+            int l = internalLits[i];
+            if ((l & 1) == 1) rhs = !rhs;
+            vars[vn++] = l >>> 1;
+        }
+        Arrays.sort(vars, 0, vn);
+        // Cancel duplicate pairs (v ^ v = 0) and fold level-0 assigned vars!
+        int out = 0;
+        int i = 0;
+        while (i < vn) {
+            if (i + 1 < vn && vars[i] == vars[i + 1]) {
+                i += 2; // v ^ v = 0
+                continue;
+            }
+            int v = vars[i++];
+            byte vv = e.val[v << 1];
+            if (vv > 0) {
+                rhs = !rhs;
+            } else if (vv == 0) {
+                vars[out++] = v;
+            }
+        }
+        if (out == 0) {
+            if (rhs) { e.inconsistent = true; return false; }
+            return true;
+        }
+        if (out == 1) {
+            int lit = rhs ? (vars[0] << 1) : ((vars[0] << 1) | 1);
+            if (e.val[lit] < 0) { e.inconsistent = true; return false; }
+            if (e.val[lit] == 0) {
+                e.assignLevel0(lit);
+                if (e.propagate() != 0) { e.inconsistent = true; return false; }
+            }
+            return true;
+        }
+        int[] trimmed = Arrays.copyOf(vars, out);
+        RawXor rx = new RawXor(trimmed, rhs);
+        explicitXors.add(rx);
+        if (out == 2) {
+            int l0 = trimmed[0] << 1, l1 = trimmed[1] << 1;
+            if (rhs) {
+                e.addBinaryDirect(l0, l1);
+                e.addBinaryDirect(l0 ^ 1, l1 ^ 1);
+            } else {
+                e.addBinaryDirect(l0 ^ 1, l1);
+                e.addBinaryDirect(l0, l1 ^ 1);
+            }
+        }
+        if (explicitFallbackToCnf) {
+            return encodeXorToCnf(trimmed, rhs);
+        }
+        explicitDirty = true;
+        return true;
+    }
+
+    /** Fallback Tseitin 3-XOR CNF encoding if an explicit XOR system exceeds 4096 variables. */
+    private boolean encodeXorToCnf(int[] vars, boolean rhs) {
+        int n = vars.length;
+        if (n <= 2) return true;
+        int cur = vars[0];
+        for (int i = 1; i < n - 1; i++) {
+            int nextV = vars[i];
+            int aux = e.allocInternalAuxVar();
+            // aux <=> cur ^ nextV  (i.e. aux ^ cur ^ nextV = 0)
+            if (!add3XorClauses(cur, nextV, aux, false)) return false;
+            cur = aux;
+        }
+        // cur ^ vars[n-1] = rhs
+        int l0 = cur << 1, l1 = vars[n - 1] << 1;
+        if (rhs) {
+            e.addBinaryDirect(l0, l1);
+            e.addBinaryDirect(l0 ^ 1, l1 ^ 1);
+        } else {
+            e.addBinaryDirect(l0 ^ 1, l1);
+            e.addBinaryDirect(l0, l1 ^ 1);
+        }
+        return e.propagate() == 0;
+    }
+
+    private boolean add3XorClauses(int v0, int v1, int v2, boolean rhs) {
+        int a = v0 << 1, b = v1 << 1, c = v2 << 1;
+        int[] cl = new int[3];
+        // Clauses forbid assignments with wrong parity (s0 ^ s1 ^ s2 == rhs ? even : odd)
+        for (int m = 0; m < 8; m++) {
+            int p0 = (m >> 2) & 1, p1 = (m >> 1) & 1, p2 = m & 1;
+            // Assignment (x0 = 1-p0, x1 = 1-p1, x2 = 1-p2) falsifies clause (a^p0 | b^p1 | c^p2)
+            // Wait: literal (v<<1)|p is FALSE when x = (p == 0 ? 0 : 1)!
+            int x0 = p0, x1 = p1, x2 = p2;
+            boolean par = ((x0 ^ x1 ^ x2) == 1);
+            if (par != rhs) {
+                cl[0] = a | p0;
+                cl[1] = b | p1;
+                cl[2] = c | p2;
+                if (!e.addClause(cl, 3)) return false;
+            }
+        }
+        return true;
+    }
+
+    boolean verifyExplicitXors(byte[] val) {
+        for (RawXor rx : explicitXors) {
+            boolean par = false;
+            for (int v : rx.vars) {
+                if (val[v << 1] > 0) par = !par;
+            }
+            if (par != rx.rhs) return false;
+        }
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -84,24 +220,30 @@ final class XorEngine {
     boolean extractAndEliminate() {
         if (e.depth > 0) e.backtrack(0);
         if (e.inconsistent) return false;
-        if (e.numVars < 3 || e.clauseCount < 4 || e.clauseCount > 120_000) return true;
+        explicitDirty = false;
+        clearMatrixState();
+        final boolean hasExplicit = !explicitXors.isEmpty();
+        if (!hasExplicit && (e.numVars < 3 || e.clauseCount < 4 || e.clauseCount > 120_000)) return true;
 
         final int[] arena = e.arena;
         final byte[] val = e.val;
 
+        ArrayList<RawXor> xors = new ArrayList<>(explicitXors.size() + 16);
+        xors.addAll(explicitXors);
+
         // Fast count of ternary & 4-ary irredundant clauses (zero allocations!)
         int cnt3 = 0, cnt4 = 0;
-        for (int i = 0; i < e.clauseCount; i++) {
-            int cref = e.clauseRefs[i];
-            int hdr0 = arena[cref];
-            if (hdr0 < 0 || (hdr0 & 0x10000000) != 0) continue;
-            int clen = hdr0 & 0x0FFFFFFF;
-            if (clen == 3) cnt3++;
-            else if (clen == 4) cnt4++;
+        if (e.clauseCount >= 4 && e.clauseCount <= 120_000) {
+            for (int i = 0; i < e.clauseCount; i++) {
+                int cref = e.clauseRefs[i];
+                int hdr0 = arena[cref];
+                if (hdr0 < 0 || (hdr0 & 0x10000000) != 0) continue;
+                int clen = hdr0 & 0x0FFFFFFF;
+                if (clen == 3) cnt3++;
+                else if (clen == 4) cnt4++;
+            }
         }
-        if (cnt3 < 4 && cnt4 < 8) return true;
-
-        ArrayList<RawXor> xors = new ArrayList<>();
+        if (!hasExplicit && cnt3 < 4 && cnt4 < 8) return true;
 
         // A. Zero-boxing primitive open-addressed hash table for 3-XORs!
         // Table keys: packed 63-bit key (v0:21, v1:21, v2:21) + 1 (0 = empty)
@@ -114,6 +256,7 @@ final class XorEngine {
             int[] masks = new int[cap];
 
             for (int i = 0; i < e.clauseCount; i++) {
+                if ((i & 1023) == 0 && e.isTimeExpired()) return true;
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0 || (hdr0 & 0x10000000) != 0 || (hdr0 & 0x0FFFFFFF) != 3) continue;
@@ -177,6 +320,7 @@ final class XorEngine {
             int[] masks = new int[cap];
 
             for (int i = 0; i < e.clauseCount; i++) {
+                if ((i & 1023) == 0 && e.isTimeExpired()) return true;
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0 || (hdr0 & 0x10000000) != 0 || (hdr0 & 0x0FFFFFFF) != 4) continue;
@@ -225,8 +369,8 @@ final class XorEngine {
             }
         }
 
-        // Only bother extracting 2-XORs (binary equivalences) if we have >= 2 higher-order XORs!
-        if (xors.size() < 2) return true;
+        // Only bother extracting 2-XORs (binary equivalences) if we have explicit XORs or >= 2 higher-order XORs!
+        if (!hasExplicit && xors.size() < 2) return true;
 
         // B. Extract binary 2-XORs (u ^ v = 0 or u ^ v = 1) involving variables touching the XOR system
         boolean[] inXorVar = new boolean[e.numVars + 1];
@@ -260,16 +404,16 @@ final class XorEngine {
         }
 
         extractedXors = xors.size();
-        if (extractedXors < 2) return true;
+        if (!hasExplicit && extractedXors < 2) return true;
 
-        return buildAndReduceMatrix(xors);
+        return buildAndReduceMatrix(xors, hasExplicit);
     }
 
     // -----------------------------------------------------------------------
     // 2. Level-0 64-bit Word Gauss-Jordan RREF
     // -----------------------------------------------------------------------
 
-    private boolean buildAndReduceMatrix(ArrayList<RawXor> xors) {
+    private boolean buildAndReduceMatrix(ArrayList<RawXor> xors, boolean hasExplicit) {
         // Compress variable IDs to dense columns 0..numCols-1
         varToCol = new int[e.numVars + 1];
         Arrays.fill(varToCol, -1);
@@ -284,9 +428,23 @@ final class XorEngine {
                 }
             }
         }
-        // Limit matrix size so huge non-linear circuits don't waste time in O(R^2 * W) elimination
-        if (numCols == 0 || numCols > 4096 || xors.size() > 4096) {
-            reset();
+        // Limit matrix size so huge non-linear circuits don't waste time in O(R^2 * W) elimination.
+        // If explicit XORs exist and exceed the matrix cap, safely fall back to Tseitin CNF clauses!
+        if (numCols == 0) {
+            clearMatrixState();
+            return true;
+        }
+        if (numCols > 4096 || xors.size() > 4096) {
+            clearMatrixState();
+            if (hasExplicit) {
+                explicitFallbackToCnf = true;
+                for (RawXor rx : explicitXors) {
+                    if (!encodeXorToCnf(rx.vars, rx.rhs)) {
+                        e.inconsistent = true;
+                        return false;
+                    }
+                }
+            }
             return true;
         }
         colToVar = Arrays.copyOf(tmpColToVar, numCols);
@@ -315,6 +473,10 @@ final class XorEngine {
         Arrays.fill(pivotColOfRow, -1);
 
         for (int col = 0; col < numCols && pivotRow < rawRows; col++) {
+            if ((col & 31) == 0 && e.isTimeExpired()) {
+                clearMatrixState();
+                return true;
+            }
             int w = col >>> 6;
             long mask = 1L << (col & 63);
             int sel = -1;
@@ -449,8 +611,8 @@ final class XorEngine {
                     rem.add(new RawXor(Arrays.copyOf(tmp, len), curRhs));
                 }
             }
-            if (rem.size() >= 1 && rem.size() < xors.size()) {
-                return buildAndReduceMatrix(rem);
+            if (rem.size() >= 1 && (rem.size() < xors.size() || hasExplicit)) {
+                return buildAndReduceMatrix(rem, hasExplicit);
             }
             if (rem.isEmpty()) {
                 active = false;
@@ -464,8 +626,8 @@ final class XorEngine {
         }
 
         // Initialize incremental 2-watched-column echelon propagator for remaining weight >= 3 rows!
-        // Cap live Gaussian rows at 512 so propagation stays super-fast
-        if (keptRows > 512) {
+        // Cap live Gaussian rows at 512 for CNF-extracted XORs (never drop explicit XORs!)
+        if (!hasExplicit && keptRows > 512) {
             active = false;
             return true;
         }
@@ -478,11 +640,12 @@ final class XorEngine {
         this.colWatchRows = new int[numCols][];
         this.colWatchLen = new int[numCols];
 
+        boolean initFoundUnit = false;
         for (int i = 0; i < keptRows; i++) {
             int bc = basicCol[i];
             int wc = findUnassignedNonBasic(i, bc);
             if (wc < 0) {
-                // Only basicCol is unassigned -> propagate immediately at level 0!
+                // Only basicCol is unassigned (or all assigned) -> check/propagate at level 0!
                 boolean valNeed = computeRowParityExcluding(i, bc);
                 int v = colToVar[bc];
                 int lit = valNeed ? (v << 1) : ((v << 1) | 1);
@@ -490,14 +653,56 @@ final class XorEngine {
                 if (e.val[lit] == 0) {
                     e.assignLevel0(lit);
                     derivedUnits++;
+                    initFoundUnit = true;
                     if (e.propagate() != 0) { e.inconsistent = true; return false; }
                 }
+                basicCol[i] = -1;
                 watchCol[i] = bc;
             } else {
                 watchCol[i] = wc;
                 addColWatch(bc, i);
                 addColWatch(wc, i);
             }
+        }
+        if (initFoundUnit) {
+            // Re-fold newly discovered units so every active row has 2 unassigned watched columns!
+            ArrayList<RawXor> rem = new ArrayList<>(keptRows);
+            for (int i = 0; i < keptRows; i++) {
+                if (basicCol[i] < 0) continue;
+                boolean curRhs = rhs[i];
+                int[] tmp = new int[numCols];
+                int len = 0;
+                long[] row = mat[i];
+                for (int k = 0; k < numWords; k++) {
+                    long bits = row[k];
+                    while (bits != 0L) {
+                        int c = (k << 6) + Long.numberOfTrailingZeros(bits);
+                        int v = colToVar[c];
+                        byte vv = e.val[v << 1];
+                        if (vv > 0) curRhs = !curRhs;
+                        else if (vv == 0) tmp[len++] = v;
+                        bits &= bits - 1;
+                    }
+                }
+                if (len == 0) {
+                    if (curRhs) { e.inconsistent = true; return false; }
+                } else if (len == 1) {
+                    int lit = curRhs ? (tmp[0] << 1) : ((tmp[0] << 1) | 1);
+                    if (e.val[lit] < 0) { e.inconsistent = true; return false; }
+                    if (e.val[lit] == 0) {
+                        e.assignLevel0(lit);
+                        derivedUnits++;
+                        if (e.propagate() != 0) { e.inconsistent = true; return false; }
+                    }
+                } else {
+                    rem.add(new RawXor(Arrays.copyOf(tmp, len), curRhs));
+                }
+            }
+            if (rem.isEmpty()) {
+                active = false;
+                return true;
+            }
+            return buildAndReduceMatrix(rem, hasExplicit);
         }
         active = true;
         return true;

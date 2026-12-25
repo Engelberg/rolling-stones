@@ -3,6 +3,10 @@
 
 (def ^:dynamic *timeout-on-conflicts* false)
 
+(def ^:dynamic *default-solver*
+  "Default underlying SAT/PB solver backend: :neon (default) or :sat4j."
+  :neon)
+
 ;; ---------------------------------------------------------------------------
 ;; Cardinality & Pseudo-Boolean constraints
 ;; ---------------------------------------------------------------------------

@@ -235,6 +235,37 @@
                        :value strategy
                        :supported #{:positive :negative :random :rsat :rsat-learned :last-learned :auto-erase}})))))
 
+(def ^:dynamic *use-neon-solver*
+  "Deprecated compatibility flag. Prefer `:solver :neon|:sat4j` or `rolling-stones.sat/*default-solver*`."
+  true)
+
+(def ^:private valid-solvers #{:neon :sat4j})
+
+(defn validate-solver-choice!
+  "Validate :solver / :solver-fn options and resolve the effective backend (:neon, :sat4j, or :custom)."
+  [{:keys [solver solver-fn]}]
+  (when (and (some? solver) (some? solver-fn))
+    (throw (ex-info "Cannot specify both :solver and :solver-fn"
+                    {:solver solver :solver-fn solver-fn})))
+  (when (and (some? solver) (not (contains? valid-solvers solver)))
+    (throw (ex-info (str "Unknown :solver " (pr-str solver)
+                         "; expected :neon or :sat4j")
+                    {:option :solver
+                     :value solver
+                     :supported valid-solvers})))
+  (if solver-fn
+    :custom
+    (let [chosen (or solver
+                     (when (false? *use-neon-solver*) :sat4j)
+                     sat/*default-solver*)]
+      (when-not (contains? valid-solvers chosen)
+        (throw (ex-info (str "Unknown rolling-stones.sat/*default-solver* " (pr-str chosen)
+                             "; expected :neon or :sat4j")
+                        {:option :solver
+                         :value chosen
+                         :supported valid-solvers})))
+      chosen)))
+
 (defn validate-opt-strategy!
   "Validate :opt-strategy value when provided."
   [opt-strategy]
@@ -302,6 +333,7 @@
       (throw (ex-info "Cannot specify both :minimize and :maximize"
                       {:minimize (:minimize m) :maximize (:maximize m)})))
     (validate-opt-strategy! (:opt-strategy m))
+    (validate-solver-choice! m)
     (resolve-phase-strategy (:strategy m))
     (when (some? (:block-vars m))
       (validate-block-vars! (:block-vars m)))
@@ -1286,10 +1318,6 @@
       (throw (ex-info "Cannot set :strategy on a solver that does not implement org.sat4j.minisat.core.ICDCL"
                       {:strategy strategy :solver-class (class solver)})))))
 
-(def ^:dynamic *use-neon-solver*
-  "When true, use NeonSolver as the default underlying SAT/PB solver."
-  true)
-
 (defn- add-clauses-fast! [^NeonSolver solver clauses]
   (let [buf-vol (volatile! (int-array 64))]
     (doseq [cl clauses]
@@ -1331,19 +1359,20 @@
   "Create and populate a solver from integer-level IR:
    {:num-vars n, :clauses [...], :cards [...], :pbs [...]}.
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses cards pbs solver-fn strategy needs-pb?]}]
-  (let [^ISolver solver (cond
-                          solver-fn (solver-fn)
-                          *use-neon-solver* (NeonSolver.)
-                          needs-pb? (SolverFactory/newDefault)
-                          :else (org.sat4j.minisat.SolverFactory/newDefault))
+  [{:keys [num-vars clauses cards pbs solver solver-fn strategy needs-pb?]}]
+  (let [backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
+        ^ISolver s (cond
+                     solver-fn (solver-fn)
+                     (clojure.core/= backend :neon) (NeonSolver.)
+                     needs-pb? (SolverFactory/newDefault)
+                     :else (org.sat4j.minisat.SolverFactory/newDefault))
         nvars (max 1 (int (or num-vars 1)))]
-    (configure-strategy! solver strategy)
-    (.newVar solver nvars)
-    (.setExpectedNumberOfClauses solver (+ (count clauses) (count cards) (count pbs)))
+    (configure-strategy! s strategy)
+    (.newVar s nvars)
+    (.setExpectedNumberOfClauses s (+ (count clauses) (count cards) (count pbs)))
     (try
-      (if (instance? NeonSolver solver)
-        (let [^NeonSolver ns solver]
+      (if (instance? NeonSolver s)
+        (let [^NeonSolver ns s]
           (add-clauses-fast! ns clauses)
           (doseq [c cards]
             (add-card-fast! ns c))
@@ -1352,16 +1381,16 @@
               (add-norm-pb-to-solver! ns pb))))
         (do
           (doseq [cl clauses]
-            (.addClause solver (vec-int cl)))
+            (.addClause s (vec-int cl)))
           (doseq [c cards]
-            (add-card-to-solver! solver c))
+            (add-card-to-solver! s c))
           (when (seq pbs)
-            (let [^IPBSolver pb-solver solver]
+            (let [^IPBSolver pb-solver s]
               (doseq [pb pbs]
                 (add-norm-pb-to-solver! pb-solver pb))))))
-      solver
+      s
       (catch ContradictionException _
-        (.reset solver)
+        (.reset s)
         nil))))
 
 (defn- normalize-objective
@@ -1594,6 +1623,7 @@
 (defn ^:no-doc open-search [ir opts]
   (when-not (:unsat? ir)
     (when-let [solver (build-solver (assoc ir
+                                         :solver (:solver opts)
                                          :solver-fn (:solver-fn opts)
                                          :strategy (:strategy opts)
                                          :needs-pb? (boolean (seq (:pbs ir)))))]
@@ -2004,7 +2034,8 @@
         :card-constraints 0
         :pb-constraints 0
         :total-constraints 0}
-       (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
+       (let [{:keys [objective sat-opt opt-strategy solver solver-fn]} opts
+             backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
              opt-mode (or opt-strategy :auto)
              use-sat-opt? (and (some? sat-opt)
                                (empty? (:pbs ir))
@@ -2017,6 +2048,7 @@
              clause-lits (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses))
              base {:unsat? false
                    :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                   :engine backend
                    :sat-vars (int (or (:num-vars ir) 0))
                    :clauses n-clauses
                    :clause-literals clause-lits
@@ -2134,7 +2166,8 @@
      :let [opts (validate-solver-opts! opts)
            budget (or (::budget opts) (make-budget (resolve-timeout-spec opts)))]
      (:unsat? ir) nil
-     :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver-fn strategy lazy-cuts-fn]} opts
+     :let [{:keys [timeout-atom objective sat-opt opt-strategy allow-suboptimal? solver solver-fn strategy lazy-cuts-fn]} opts
+           backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
            opt-mode (or opt-strategy :auto)
            use-sat-opt? (and (some? sat-opt)
                              (empty? (:pbs ir))
@@ -2146,8 +2179,9 @@
                            :clauses (count (:clauses ir))
                            :card-constraints (count (:cards ir))
                            :pb-constraints (count (:pbs ir))
-                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                           :engine backend}]
+     :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
      :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
@@ -2263,7 +2297,8 @@
   [ir opts budget ^VecInt initial-bc extra-stats]
   (b/cond
     (:unsat? ir) nil
-    :let [{:keys [timeout-atom block-vars solver-fn strategy lazy-cuts-fn]} opts
+    :let [{:keys [timeout-atom block-vars solver solver-fn strategy lazy-cuts-fn]} opts
+          backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
           needs-pb? (boolean (seq (:pbs ir)))
           num-vars (int (or (:num-vars ir) 0))
           model-vars (:model-vars ir)
@@ -2271,8 +2306,9 @@
                           :clauses (count (:clauses ir))
                           :card-constraints (count (:cards ir))
                           :pb-constraints (count (:pbs ir))
-                          :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)}]
-    :when-let [^ISolver solver (build-solver (assoc ir :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
+                          :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                          :engine backend}]
+    :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
     :when (if initial-bc
             (try (.addBlockingClause solver initial-bc) true
                  (catch ContradictionException _ false))
@@ -2730,7 +2766,7 @@
         stats (model-stats adapter compiled compile-opts start)
         all (into (:user-bools compiled) ((:variables adapter) compiled))
         ;; Keep arbitrary caller options and lazy model inputs out of ordinary sessions.
-        build (partial build-search (select-keys opts [:strategy :solver-fn]))]
+        build (partial build-search (select-keys opts [:strategy :solver :solver-fn]))]
     (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!
                   (when retain? {:items items :opts compile-opts}))))
 

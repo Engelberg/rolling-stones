@@ -291,6 +291,50 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         }
     }
 
+    public void addParityArray(int[] extLits, int len, boolean even) throws ContradictionException {
+        ensureLitBuf(len);
+        for (int i = 0; i < len; i++) {
+            litBuf[i] = extLitToInt(extLits[i]);
+        }
+        hasModel = false;
+        if (!engine.addParity(litBuf, len, even)) {
+            throw new ContradictionException("Contradiction on addParity");
+        }
+    }
+
+    /** Ultra-fast batch ingestion directly from a compiled IntClauseStore (zero per-clause Clojure calls!). */
+    public void addClauseStore(IntClauseStore store) throws ContradictionException {
+        if (store.isUnsat()) {
+            throw new ContradictionException("Contradiction in IntClauseStore");
+        }
+        int[] data = store.rawData();
+        int used = store.usedInts();
+        int p = 0;
+        hasModel = false;
+        while (p < used) {
+            int len = data[p++];
+            ensureLitBuf(len);
+            for (int i = 0; i < len; i++) {
+                litBuf[i] = extLitToInt(data[p++]);
+            }
+            if (!engine.addClause(litBuf, len)) {
+                throw new ContradictionException("Contradiction on addClauseStore");
+            }
+        }
+    }
+
+    public boolean verifyCurrentModel() {
+        return hasModel && engine.verifyModel();
+    }
+
+    public void setRecordProof(boolean enable) {
+        engine.recordProof = enable;
+    }
+
+    public boolean verifyUnsatRupProof() {
+        return engine.verifyUnsatRupProof();
+    }
+
     // -----------------------------------------------------------------------
     // ISolver constraint methods
     // -----------------------------------------------------------------------
@@ -747,7 +791,14 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override public boolean removeConstr(IConstr c) { return false; }
     @Override public boolean removeSubsumedConstr(IConstr c) { return false; }
     @Override public IConstr addParity(IVecInt literals, boolean even) {
-        throw new UnsupportedOperationException("addParity not implemented");
+        int len = literals.size();
+        ensureLitBuf(len);
+        for (int i = 0; i < len; i++) {
+            litBuf[i] = extLitToInt(literals.get(i));
+        }
+        hasModel = false;
+        engine.addParity(litBuf, len, even);
+        return null;
     }
     @Override public IConstr addConstr(Constr constr) {
         throw new UnsupportedOperationException("addConstr not implemented");

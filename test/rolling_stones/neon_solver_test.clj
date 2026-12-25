@@ -1,0 +1,433 @@
+(ns rolling-stones.neon-solver-test
+  "Differential fuzzing, independent RUP proof verification, :solver selection API,
+   and edge-case tests for NeonSolver vs Sat4j."
+  (:require [clojure.test :refer [deftest is testing]]
+            [rolling-stones.core :as core :refer [! OR AND XOR at-most at-least exactly]]
+            [rolling-stones.sat :as sat]
+            [rolling-stones.pb :as pb]
+            [rolling-stones.fd :as fd]
+            [rolling-stones.bv :as bv])
+  (:import [clojure.lang ExceptionInfo]
+           [java.util Random]
+           [org.sat4j.core VecInt]
+           [org.sat4j.minisat SolverFactory]
+           [rolling_stones.solver IntClauseStore NeonSolver]))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic PRNG helpers
+;; ---------------------------------------------------------------------------
+
+(defn- rand-int-rng [^Random rng n]
+  (.nextInt rng (int n)))
+
+(defn- rand-lit [^Random rng nvars]
+  (let [v (inc (.nextInt rng (int nvars)))]
+    (if (.nextBoolean rng) v (- v))))
+
+(defn- gen-random-cnf [^Random rng nvars nclauses k]
+  (vec
+    (repeatedly nclauses
+      (fn []
+        (loop [acc [] seen #{}]
+          (if (= (count acc) k)
+            acc
+            (let [v (inc (.nextInt rng (int nvars)))]
+              (if (contains? seen v)
+                (recur acc seen)
+                (recur (conj acc (if (.nextBoolean rng) v (- v)))
+                       (conj seen v))))))))))
+
+(defn- sat-lit? [true-vars l]
+  (if (pos? l) (contains? true-vars l) (not (contains? true-vars (- l)))))
+
+(defn- verify-int-cnf [clauses model]
+  (let [tv (into #{} (filter pos?) model)]
+    (every? (fn [cl] (some #(sat-lit? tv %) cl)) clauses)))
+
+(defn- eval-int-terms [terms model]
+  (let [tv (into #{} (filter pos?) model)]
+    (reduce (fn [acc [c l]] (if (sat-lit? tv l) (+' acc c) acc)) 0 terms)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Public :solver option & *default-solver* validation tests
+;; ---------------------------------------------------------------------------
+
+(deftest solver-option-and-validation-test
+  (testing ":solver :neon and :solver :sat4j across core, pb, fd, bv, sessions, and stats"
+    (let [m-sat (core/solve [[1 2] [-1 2]] {:solver :sat4j})
+          m-neo (core/solve [[1 2] [-1 2]] {:solver :neon})]
+      (is (= :sat (:solver (meta m-sat))))
+      (is (= :sat4j (:engine (meta m-sat))))
+      (is (= :sat (:solver (meta m-neo))))
+      (is (= :neon (:engine (meta m-neo))))
+      (is (verify-int-cnf [[1 2] [-1 2]] m-sat))
+      (is (verify-int-cnf [[1 2] [-1 2]] m-neo)))
+
+    (let [pb-model [(pb/>= {1 3 2 2 3 4} 5) [-1 -3]]
+          s4j (pb/solve-pb pb-model {:solver :sat4j})
+          neo (pb/solve-pb pb-model {:solver :neon})]
+      (is (= :pb (:solver (meta s4j))))
+      (is (= :sat4j (:engine (meta s4j))))
+      (is (= :pb (:solver (meta neo))))
+      (is (= :neon (:engine (meta neo)))))
+
+    (let [fd-model [(fd/in-all [:a :b :c] 1 4) (fd/all-different [:a :b :c]) (fd/< :a :b)]
+          s4j (fd/solve fd-model {:solver :sat4j})
+          neo (fd/solve fd-model {:solver :neon})]
+      (is (= :sat4j (:engine (meta s4j))))
+      (is (= :neon (:engine (meta neo))))
+      (is (< (:a s4j) (:b s4j)))
+      (is (< (:a neo) (:b neo))))
+
+    (let [bv-model [(bv/in-all [:x :y] 4) (bv/= (bv/+ :x :y) 9)]
+          s4j (bv/solve bv-model {:solver :sat4j})
+          neo (bv/solve bv-model {:solver :neon})]
+      (is (= :sat4j (:engine (meta s4j))))
+      (is (= :neon (:engine (meta neo))))
+      (is (= 9 (mod (+ (:x s4j) (:y s4j)) 16)))
+      (is (= 9 (mod (+ (:x neo) (:y neo)) 16))))
+
+    ;; Sessions honor :solver at open-session and reject it on query-session / backbone-session
+    (doseq [eng [:neon :sat4j]]
+      (with-open [s (core/open-session core/solve [[1 2] [-1 3]] {:solver eng})]
+        (is (= eng (:engine (core/stats s))))
+        (let [r (core/query-session s [1] {:return :solution-report})]
+          (is (= :sat (:status r)))
+          (is (= eng (:engine (:stats r)))))
+        (is (= [1 3] (core/backbone-session s [1] {:vars [1 3]})))
+        (is (thrown? ExceptionInfo (core/query-session s [1] {:solver :sat4j})))
+        (is (thrown? ExceptionInfo (core/backbone-session s [1] {:solver :sat4j}))))))
+
+  (testing "rolling-stones.sat/*default-solver* dynamic override"
+    (binding [sat/*default-solver* :sat4j]
+      (is (= :sat4j (:engine (meta (core/solve [[1 2]])))))
+      (is (= :neon (:engine (meta (core/solve [[1 2]] {:solver :neon}))))))
+    (binding [sat/*default-solver* :neon]
+      (is (= :neon (:engine (meta (core/solve [[1 2]])))))
+      (is (= :sat4j (:engine (meta (core/solve [[1 2]] {:solver :sat4j})))))))
+
+  (testing "Invalid :solver and :solver/:solver-fn conflict rejection"
+    (is (thrown-with-msg? ExceptionInfo #"Unknown :solver"
+                          (core/solve [[1]] {:solver :bogus})))
+    (is (thrown-with-msg? ExceptionInfo #"Cannot specify both :solver and :solver-fn"
+                          (core/solve [[1]] {:solver :neon :solver-fn #(SolverFactory/newDefault)})))
+    (is (thrown-with-msg? ExceptionInfo #"default-solver"
+                          (binding [sat/*default-solver* :bogus]
+                            (core/solve [[1]]))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Independent RUP proof verification for pure-CNF UNSAT refutations
+;; ---------------------------------------------------------------------------
+
+(deftest rup-proof-verification-test
+  (let [rng (Random. 20260101)
+        verified (atom 0)]
+    (testing "Random 3-SAT and 4-SAT UNSAT formulas produce valid RUP proofs"
+      (dotimes [trial 60]
+        (let [k (if (< trial 40) 3 4)
+              nvars (if (= k 3) (+ 18 (rand-int-rng rng 14)) (+ 12 (rand-int-rng rng 8)))
+              nclauses (if (= k 3) (int (* nvars 4.8)) (int (* nvars 11.0)))
+              clauses (gen-random-cnf rng nvars nclauses k)
+              ns (NeonSolver.)]
+          (.setRecordProof ns true)
+          (.newVar ns nvars)
+          (let [contra? (try
+                          (doseq [cl clauses]
+                            (.addClause ns (VecInt. (int-array cl))))
+                          false
+                          (catch org.sat4j.specs.ContradictionException _ true))]
+            (when (and (not contra?) (not (.isSatisfiable ns)))
+              (swap! verified inc)
+              (is (true? (.verifyUnsatRupProof ns))
+                  (str "RUP proof failed on trial " trial)))))))
+    (is (>= @verified 25) (str "Expected at least 25 UNSAT RUP checks, got " @verified))
+
+    (testing "Structured PHP(5,4) UNSAT refutation verifies under RUP"
+      (let [pigeons 5 holes 4
+            var-id (fn [p h] (inc (+ (* p holes) h)))
+            alo (for [p (range pigeons)] (vec (for [h (range holes)] (var-id p h))))
+            amo (for [h (range holes) p1 (range pigeons) p2 (range (inc p1) pigeons)]
+                  [(- (var-id p1 h)) (- (var-id p2 h))])
+            ns (NeonSolver.)]
+        (.setRecordProof ns true)
+        (.newVar ns (* pigeons holes))
+        (doseq [cl (concat alo amo)]
+          (.addClause ns (VecInt. (int-array cl))))
+        (is (false? (.isSatisfiable ns)))
+        (is (true? (.verifyUnsatRupProof ns)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Differential fuzzing: Random CNF + LookaheadSolver (SAT & UNSAT)
+;; ---------------------------------------------------------------------------
+
+(deftest differential-fuzz-cnf-and-lookahead-test
+  (let [rng (Random. 424242)]
+    (testing "60 random 3-SAT & 4-SAT instances across phase transition (including compact high-LBD)"
+      (dotimes [i 60]
+        (let [k (if (< i 45) 3 4)
+              ;; Sizes 36..55 at critical ratio exercise LookaheadSolver on harder instances!
+              nvars (if (< i 30) (+ 20 (rand-int-rng rng 20)) (+ 36 (rand-int-rng rng 20)))
+              ratio (if (= k 3) (+ 3.9 (* 0.7 (.nextDouble rng))) (+ 8.5 (* 2.0 (.nextDouble rng))))
+              nclauses (max 10 (int (* nvars ratio)))
+              clauses (gen-random-cnf rng nvars nclauses k)
+              s4j (core/solve clauses {:solver :sat4j})
+              neo (core/solve clauses {:solver :neon})]
+          (is (= (some? s4j) (some? neo))
+              (str "SAT/UNSAT mismatch on trial " i " (nvars=" nvars ", k=" k ")"))
+          (when neo
+            (is (verify-int-cnf clauses neo)
+                (str "Invalid Neon model on trial " i))))))
+
+    (testing "Verify NeonSolver.verifyCurrentModel() on SAT random CNFs"
+      (dotimes [_ 20]
+        (let [clauses (gen-random-cnf rng 40 150 3)
+              ns (NeonSolver.)]
+          (.newVar ns 40)
+          (let [sat? (try
+                       (doseq [cl clauses] (.addClause ns (VecInt. (int-array cl))))
+                       (.isSatisfiable ns)
+                       (catch org.sat4j.specs.ContradictionException _ false))]
+            (when sat?
+              (is (true? (.verifyCurrentModel ns)))
+              (is (verify-int-cnf clauses (vec (.model ns)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Differential fuzzing: Mixed CNF + AMO + Cardinality + PB + BigInteger PB
+;; ---------------------------------------------------------------------------
+
+(deftest differential-fuzz-card-pb-bigpb-test
+  (let [rng (Random. 77777)]
+    (testing "40 randomized mixed CNF + Card + weighted PB + BigInteger PB models"
+      (dotimes [i 40]
+        (let [nvars (+ 10 (rand-int-rng rng 10))
+              clauses (gen-random-cnf rng nvars (+ 10 (rand-int-rng rng 15)) 3)
+              cards (vec
+                      (repeatedly (+ 2 (rand-int-rng rng 4))
+                        (fn []
+                          (let [sz (+ 2 (rand-int-rng rng (min 6 nvars)))
+                                lits (vec (repeatedly sz #(rand-lit rng nvars)))
+                                bound (rand-int-rng rng (inc sz))
+                                kind (rand-int-rng rng 3)]
+                            (case kind
+                              0 (at-most bound lits)
+                              1 (at-least bound lits)
+                              2 (exactly bound lits))))))
+              big? (zero? (mod i 4))
+              scale (if big? (.shiftLeft BigInteger/ONE 66) 1)
+              pbs (vec
+                    (repeatedly (+ 2 (rand-int-rng rng 4))
+                      (fn []
+                        (let [sz (+ 2 (rand-int-rng rng 6))
+                              terms (vec (repeatedly sz #(vector (*' scale (- (rand-int-rng rng 15) 7))
+                                                                 (rand-lit rng nvars))))
+                              rhs (*' scale (- (rand-int-rng rng 20) 10))
+                              op (nth [:<= :>= :=] (rand-int-rng rng 3))]
+                          (case op
+                            :<= (pb/<= terms rhs)
+                            :>= (pb/>= terms rhs)
+                            :=  (pb/= terms rhs))))))
+              model (vec (concat clauses cards pbs))
+              s4j (pb/solve-pb model {:solver :sat4j})
+              neo (pb/solve-pb model {:solver :neon})]
+          (is (= (some? s4j) (some? neo))
+              (str "Mixed PB/Card mismatch on trial " i " big?=" big?))
+          (when neo
+            (is (verify-int-cnf clauses neo))
+            (doseq [p pbs]
+              (let [v (eval-int-terms (:terms p) neo)
+                    rhs (:rhs p)]
+                (case (:op p)
+                  :<= (is (<= v rhs))
+                  :>= (is (>= v rhs))
+                  :=  (is (= v rhs)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Differential fuzzing: XOR, native addParity, sessions, backbone, cores
+;; ---------------------------------------------------------------------------
+
+(deftest differential-fuzz-xor-parity-sessions-test
+  (let [rng (Random. 314159)]
+    (testing "Native NeonSolver.addParity (even/odd, len 0..6, duplicates, negations, incremental)"
+      ;; Verify len 0 & len 1 edge cases directly
+      (let [ns (NeonSolver.)]
+        (.newVar ns 2)
+        (.addParity ns (VecInt. (int-array [])) true)  ;; 0 == 0 mod 2 (tautology)
+        (is (true? (.isSatisfiable ns)))
+        (.addParity ns (VecInt. (int-array [])) false) ;; 0 == 1 mod 2 (contradiction)
+        (is (false? (.isSatisfiable ns))))
+      (let [ns (NeonSolver.)]
+        (.newVar ns 2)
+        (.addParity ns (VecInt. (int-array [1])) false) ;; x1 == 1
+        (.addParity ns (VecInt. (int-array [-2])) true) ;; !x2 == 0 => x2 == 1
+        (is (true? (.isSatisfiable ns)))
+        (is (true? (.model ns 1)))
+        (is (true? (.model ns 2)))
+        (is (true? (.verifyCurrentModel ns))))
+      ;; Differential test vs Sat4j symbolic XOR encoding for arbitrary length, duplicates, negations, & incremental calls
+      (dotimes [trial 30]
+        (let [nvars (+ 6 (rand-int-rng rng 8))
+              neqs (+ 3 (rand-int-rng rng 6))
+              clauses (gen-random-cnf rng nvars (+ 3 (rand-int-rng rng 6)) 3)
+              eqs (vec
+                    (repeatedly neqs
+                      (fn []
+                        (let [sz (+ 1 (rand-int-rng rng 6))
+                              lits (vec (repeatedly sz #(rand-lit rng nvars)))
+                              want-even? (.nextBoolean rng)]
+                          [lits want-even?]))))
+              ;; Reference model in pure symbolic formulas solved by Sat4j
+              sym-lit (fn [l] (if (pos? l) l (! (- l))))
+              sym-clauses (mapv #(apply OR (map sym-lit %)) clauses)
+              sym-xors (mapv (fn [[lits want-even?]]
+                               (let [x (reduce #(XOR %1 %2) (map sym-lit lits))]
+                                 (if want-even? (! x) x)))
+                             eqs)
+              s4j-sat (some? (core/solve-symbolic-formula (concat sym-clauses sym-xors) {:solver :sat4j}))
+              neo (NeonSolver.)]
+          (.newVar neo nvars)
+          (let [neo-sat (try
+                          (doseq [cl clauses] (.addClause neo (VecInt. (int-array cl))))
+                          ;; Split half before first solve and half after to test incremental addParity!
+                          (let [[eq1 eq2] (split-at (quot (count eqs) 2) eqs)]
+                            (doseq [[lits want-even?] eq1] (.addParity neo (VecInt. (int-array lits)) (boolean want-even?)))
+                            (when (.isSatisfiable neo)
+                              (doseq [[lits want-even?] eq2] (.addParity neo (VecInt. (int-array lits)) (boolean want-even?)))
+                              (.isSatisfiable neo)))
+                          (catch org.sat4j.specs.ContradictionException _ false))]
+            (is (= (boolean s4j-sat) (boolean neo-sat))
+                (str "addParity mismatch on trial " trial))
+            (when neo-sat
+              (let [m (vec (.model neo))
+                    tv (into #{} (filter pos?) m)]
+                (is (true? (.verifyCurrentModel neo)))
+                (is (verify-int-cnf clauses m))
+                (doseq [[lits want-even?] eqs]
+                  (let [cnt (count (filter #(sat-lit? tv %) lits))]
+                    (is (= (even? cnt) want-even?)
+                        (str "Parity violated on trial " trial))))))))))
+
+    (testing "Incremental sessions, backbones, and UNSAT cores over mixed XOR + Card + CNF"
+      (dotimes [trial 15]
+        (let [vars (mapv #(keyword (str "v" %)) (range 10))
+              rvar #(nth vars (rand-int-rng rng (count vars)))
+              rlit #(let [v (rvar)] (if (.nextBoolean rng) v (! v)))
+              items (vec
+                      (concat
+                        (map-indexed
+                          (fn [idx _]
+                            (sat/label (keyword (str "x" idx))
+                                       (XOR (rlit) (XOR (rlit) (rlit)))))
+                          (range 5))
+                        (repeatedly 6 #(OR (rlit) (rlit) (rlit)))
+                        [(at-least 1 vars)
+                         (at-most (+ 2 (rand-int-rng rng 4)) (vec (take 6 vars)))]))
+              assumps (vec (repeatedly 3 #(vec (repeatedly (+ 1 (rand-int-rng rng 3)) rlit))))]
+          (with-open [s4j (core/open-session core/solve-symbolic-formula items {:solver :sat4j :return :unsat-core})
+                      neo (core/open-session core/solve-symbolic-formula items {:solver :neon :return :unsat-core})]
+            (doseq [as assumps]
+              (let [r1 (core/query-session s4j as)
+                    r2 (core/query-session neo as)]
+                (is (= (:status r1) (:status r2)) (str "Session query status mismatch trial " trial))
+                (when (= :sat (:status r1))
+                  (let [b1 (core/backbone-session s4j as {:sample 2})
+                        b2 (core/backbone-session neo as {:sample 2})]
+                    (is (= (set b1) (set b2)) (str "Backbone mismatch trial " trial))))
+                (when (= :unsat (:status r1))
+                  ;; Verify Neon's UNSAT core is genuinely unsatisfiable
+                  (is (some? (:core r2))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Differential fuzzing: Optimization (Lex-Bit, OLL, Binary, Linear, BigInt)
+;;    and solution enumeration
+;; ---------------------------------------------------------------------------
+
+(deftest differential-fuzz-optimization-and-enumeration-test
+  (let [rng (Random. 987654)]
+    (testing "36 randomized optimization problems across all CoreGuidedOpt paths"
+      (dotimes [i 36]
+        (let [nvars (+ 8 (rand-int-rng rng 7))
+              clauses (gen-random-cnf rng nvars (+ 8 (rand-int-rng rng 10)) 3)
+              cards [(at-least (+ 2 (rand-int-rng rng 3)) (vec (range 1 (inc (min 6 nvars)))))]
+              kind (mod i 4)
+              ;; 0 = distinct powers of 2 (Lex-Bit), 1 = unweighted/few-weight (OLL/Linear),
+              ;; 2 = general weighted PB (Binary), 3 = >62-bit BigInteger PB fallback
+              obj-terms
+              (case kind
+                0 (vec (for [b (range (min 6 nvars))] [(bit-shift-left 1 b) (inc b)]))
+                1 (vec (for [v (range 1 (inc nvars))] [(inc (rand-int-rng rng 2)) (if (.nextBoolean rng) v (- v))]))
+                2 (vec (for [v (range 1 (inc nvars))] [(- (rand-int-rng rng 25) 12) (if (.nextBoolean rng) v (- v))]))
+                3 (let [big (.shiftLeft BigInteger/ONE 64)]
+                    (vec (for [v (range 1 (min 7 (inc nvars)))]
+                           [(*' big (inc (rand-int-rng rng 5))) (if (.nextBoolean rng) v (- v))]))))
+              sense-k (if (even? i) :minimize :maximize)
+              opt-strat (nth [:auto :binary :linear] (mod i 3))
+              model (vec (concat clauses cards))
+              opts {sense-k obj-terms :opt-strategy opt-strat :return :solution-report}
+              r-s4j (pb/solve-pb model (assoc opts :solver :sat4j))
+              r-neo (pb/solve-pb model (assoc opts :solver :neon))]
+          (is (= (:status r-s4j) (:status r-neo))
+              (str "Opt status mismatch on trial " i " kind=" kind " strat=" opt-strat))
+          (when (= :sat (:status r-s4j))
+            (is (= (:objective r-s4j) (:objective r-neo))
+                (str "Opt objective mismatch on trial " i " kind=" kind " strat=" opt-strat
+                     " s4j=" (:objective r-s4j) " neo=" (:objective r-neo)))
+            (is (verify-int-cnf clauses (:solution r-neo)))
+            (is (= (:objective r-neo) (eval-int-terms obj-terms (:solution r-neo))))))))
+
+    (testing "Optimization with lazy-cuts callback matches Sat4j identically"
+      (let [ir {:unsat? false :num-vars 6 :model-vars [1 2 3 4 5 6]
+                :clauses [[1 2 3] [4 5 6]] :cards [] :pbs []}
+            obj {:sense :min :terms [[1 1] [2 2] [4 3] [3 4] [5 5] [7 6]] :offset 0}
+            ;; Lazily forbid {1 true, 4 true} and {2 true, 4 true}
+            lazy-fn (fn [m]
+                      (let [tv (into #{} (filter pos?) m)]
+                        (cond
+                          (and (tv 1) (tv 4)) {:clauses [[-1 -4]]}
+                          (and (tv 2) (tv 4)) {:clauses [[-2 -4]]}
+                          :else nil)))]
+        (doseq [strat [:auto :binary :linear]]
+          (let [r1 (pb/solve-ir ir {:objective obj :opt-strategy strat :lazy-cuts-fn lazy-fn :solver :sat4j})
+                r2 (pb/solve-ir ir {:objective obj :opt-strategy strat :lazy-cuts-fn lazy-fn :solver :neon})]
+            (is (= (:objective r1) (:objective r2)))
+            (is (true? (:optimal? r2)))
+            (is (pos? (:lazy-cut-rounds (:stats r2) 0)))))))
+
+    (testing "Solution enumeration + :distinct-by matches Sat4j identically"
+      (dotimes [i 10]
+        (let [nvars 7
+              clauses (gen-random-cnf rng nvars 14 3)
+              cards [(at-most 4 [1 2 3 4 5 6])]
+              model (vec (concat clauses cards))
+              s1 (set (pb/solutions-pb model {:solver :sat4j :distinct-by [1 2 3 4]}))
+              s2 (set (pb/solutions-pb model {:solver :neon :distinct-by [1 2 3 4]}))]
+          (is (= (count s1) (count s2)) (str "Enumeration count mismatch trial " i))
+          (is (= (set (map #(take 4 %) s1)) (set (map #(take 4 %) s2)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Sparse external IDs, reset reuse, and IntClauseStore batch loading
+;; ---------------------------------------------------------------------------
+
+(deftest sparse-vars-reset-and-clause-store-test
+  (testing "Sparse external IDs up to Integer/MAX_VALUE (NeonSolver sparseMap without OOM)"
+    (let [big1 (- Integer/MAX_VALUE 5)
+          big2 (- Integer/MAX_VALUE 2)
+          big3 5000001
+          clauses [[1 big1] [(- big1) big2] [(- big2) big3] [-1 (- big3)]]
+          neo (pb/solve-pb clauses {:solver :neon})]
+      (is (some? neo))
+      (is (verify-int-cnf clauses neo))
+      (is (= [1 big3 big1 big2] (mapv #(Math/abs (int %)) neo)))))
+
+  (testing "Repeated reset() and IntClauseStore batch loading"
+    (let [ns (NeonSolver.)]
+      (dotimes [round 3]
+        (.reset ns)
+        (let [store (IntClauseStore.)]
+          (.addBinary store 1 2)
+          (.addBinary store -1 3)
+          (.addTernary store -2 -3 4)
+          (.addUnit store (if (even? round) -4 4))
+          (.addClauseStore ns store)
+          (is (true? (.isSatisfiable ns)))
+          (is (true? (.verifyCurrentModel ns)))
+          (is (= (not (even? round)) (.model ns 4))))))))

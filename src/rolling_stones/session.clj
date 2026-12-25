@@ -5,7 +5,7 @@
   (:require [rolling-stones.sat :as sat])
   (:import [java.io Closeable]))
 
-(def open-options [:strategy :solver-fn :graph-encoding :formula-mode?])
+(def open-options [:strategy :solver :solver-fn :graph-encoding :formula-mode?])
 (def ^:private timeout-options [:timeout :timeout-on-conflicts :timeout-atom])
 (def query-options (conj timeout-options :return))
 (def backbone-options (conj query-options :sample :vars))
@@ -373,7 +373,7 @@
 (defn report-stats [stats counters]
   (merge (if (:unsat? stats)
            stats
-           (select-keys stats [:solver :sat-vars :clauses :card-constraints :pb-constraints]))
+           (select-keys stats [:solver :engine :sat-vars :clauses :card-constraints :pb-constraints]))
          initial-counters counters))
 
 (defn- query!

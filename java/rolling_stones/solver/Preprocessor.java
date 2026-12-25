@@ -93,6 +93,7 @@ final class Preprocessor {
 
         // Iterative Tarjan SCC over binWatches (edge p -> q means p => q)
         for (int start = 2; start <= maxLit; start++) {
+            if ((start & 511) == 0 && e.isTimeExpired()) return true;
             if (disc[start] != 0 || e.val[start] != 0 || e.binLen[start] == 0) continue;
 
             int top = 0;
@@ -182,6 +183,7 @@ final class Preprocessor {
             final int[] arena = e.arena;
             final byte[] val = e.val;
             for (int i = 0; i < e.clauseCount; i++) {
+                if ((i & 511) == 0 && e.isTimeExpired()) break;
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0) continue;
@@ -347,6 +349,7 @@ final class Preprocessor {
 
         for (int cIdx = 0; cIdx < candN; cIdx++) {
             if ((e.statPropagations - startProps) >= propBudget) break;
+            if ((cIdx & 31) == 0 && e.isTimeExpired()) break;
 
             int cref = (int) sortKeys[cIdx];
             int hdr0 = e.arena[cref];
@@ -529,6 +532,7 @@ final class Preprocessor {
         int workOps = 0;
 
         for (int idx = 0; idx < candN && found.size() < maxCliques && workOps < 200_000; idx++) {
+            if ((idx & 63) == 0 && e.isTimeExpired()) break;
             int seed = (int) order[idx];
             if (used[seed] || e.val[seed] != 0) continue;
 

@@ -289,6 +289,11 @@ public final class CdclEngine {
     public long statBinaryClauses = 0;
     public int totalAddedConstraints = 0;
 
+    // Optional RUP proof recording (pure-CNF verification mode; zero overhead when false!)
+    boolean recordProof = false;
+    final ArrayList<int[]> proofOrigClauses = new ArrayList<>();
+    final ArrayList<int[]> proofClauses = new ArrayList<>();
+
     // Subsystems: Preprocessor, GF(2) XOR engine, and RoundingSat CuttingPlanes
     final Preprocessor preprocessor = new Preprocessor(this);
     final XorEngine xorEngine = new XorEngine(this);
@@ -928,11 +933,29 @@ public final class CdclEngine {
     // Returns false if immediately UNSAT at level 0.
     // -----------------------------------------------------------------------
 
+    int allocInternalAuxVar() {
+        int v = numVars + 1;
+        ensureVars(v);
+        return v;
+    }
+
+    public boolean addParity(int[] rawLits, int rawLen, boolean even) {
+        lastSolveWasSat = false;
+        lastAssumptions = EMPTY_INT;
+        totalAddedConstraints++;
+        if (depth > 0) backtrack(0);
+        if (inconsistent) return false;
+        return xorEngine.addExplicitParity(rawLits, rawLen, even);
+    }
+
     public boolean addClause(int[] rawLits, int rawLen) {
         lastSolveWasSat = false;
         lastAssumptions = EMPTY_INT;
         if (depth > 0) backtrack(0);
         totalAddedConstraints++;
+        if (recordProof) {
+            proofOrigClauses.add(Arrays.copyOf(rawLits, rawLen));
+        }
         if (inconsistent) return false;
         if (rawLen == 0) {
             inconsistent = true;
@@ -2252,6 +2275,10 @@ public final class CdclEngine {
         // Backjump & assert asserting literal uipLit!
         backtrack(jumpLevel);
 
+        if (recordProof) {
+            proofClauses.add(Arrays.copyOf(learnedBuf, learnedLen));
+        }
+
         if (learnedLen == 1) {
             assign(uipLit, 0);
         } else if (learnedLen == 2) {
@@ -2726,25 +2753,45 @@ public final class CdclEngine {
         // Propagate any pending level-0 units
         if (depth == 0 && propagate() != 0) {
             inconsistent = true;
+            if (recordProof) proofClauses.add(EMPTY_INT);
             return STATUS_UNSAT;
         }
 
-        // One-time safe preprocessing (GF(2) XOR extraction+RREF, BIG SCC/Stamping, & CNF AMO Mining)
-        if (!preprocessed) {
+        // One-time safe preprocessing (skipped in pure-CNF RUP proof-recording mode!)
+        if (!recordProof && (!preprocessed || xorEngine.explicitDirty)) {
+            if (depth > 0) backtrack(0);
+            boolean firstTime = !preprocessed;
             preprocessed = true;
             if (!xorEngine.extractAndEliminate()) {
                 inconsistent = true;
                 return STATUS_UNSAT;
             }
-            if (!preprocessor.bigSimplify()) {
-                inconsistent = true;
-                return STATUS_UNSAT;
+            if (isTimeExpired()) {
+                backtrack(0);
+                timedOut = true;
+                return STATUS_TIMEOUT;
             }
-            // Mine implicit AMO cliques from dense binary CNF for Cutting Planes (zero BCP overhead!)
-            if (statBinaryClauses >= 24 && numVars <= 5_000 && clauseCount <= 20_000) {
-                java.util.ArrayList<int[]> cliques = preprocessor.mineBinaryAmoCliques(512);
-                if (!cliques.isEmpty()) {
-                    cuttingPlanes.registerMinedAmos(cliques);
+            if (firstTime) {
+                if (!preprocessor.bigSimplify()) {
+                    inconsistent = true;
+                    return STATUS_UNSAT;
+                }
+                if (isTimeExpired()) {
+                    backtrack(0);
+                    timedOut = true;
+                    return STATUS_TIMEOUT;
+                }
+                // Mine implicit AMO cliques from dense binary CNF for Cutting Planes (zero BCP overhead!)
+                if (statBinaryClauses >= 24 && numVars <= 5_000 && clauseCount <= 20_000) {
+                    java.util.ArrayList<int[]> cliques = preprocessor.mineBinaryAmoCliques(512);
+                    if (!cliques.isEmpty()) {
+                        cuttingPlanes.registerMinedAmos(cliques);
+                    }
+                }
+                if (isTimeExpired()) {
+                    backtrack(0);
+                    timedOut = true;
+                    return STATUS_TIMEOUT;
                 }
             }
             if (propagate() != 0) {
@@ -2773,7 +2820,8 @@ public final class CdclEngine {
 
                 if (depth == 0) {
                     inconsistent = true;
-                    unsatCore = new int[0];
+                    unsatCore = EMPTY_INT;
+                    if (recordProof) proofClauses.add(EMPTY_INT);
                     return STATUS_UNSAT;
                 }
 
@@ -2808,7 +2856,7 @@ public final class CdclEngine {
                 }
 
                 // Use RoundingSat Cutting Planes when conflict involves PB, Card, or AMO!
-                if (conflictInvolvesPbCardAmo(conflict)) {
+                if (!recordProof && conflictInvolvesPbCardAmo(conflict)) {
                     if (!cuttingPlanes.analyze(conflict)) {
                         analyze(conflict);
                     } else if (inconsistent) {
@@ -2824,7 +2872,7 @@ public final class CdclEngine {
             // No conflict -> check periodic DB reduction, vivification & rephasing INDEPENDENTLY of restarts!
             boolean needPurgePb = (!hasOriginalPB && cuttingPlanes.minedAmoCutsDisabled && learnedPbCount > 0);
             boolean needRephase = (phaseMode == PHASE_AUTO && statConflicts >= nextRephase);
-            boolean needVivify = preprocessor.shouldVivify();
+            boolean needVivify = (!recordProof && preprocessor.shouldVivify());
             boolean needReduce = statConflicts >= nextReduce;
             if (needReduce || needPurgePb || needVivify || needRephase) {
                 backtrack(0);
@@ -2832,12 +2880,18 @@ public final class CdclEngine {
                 else if (needPurgePb) reduceLearnedPBs();
                 if (!inconsistent && needVivify) {
                     if (!preprocessor.vivify()) return STATUS_UNSAT;
+                    if (isTimeExpired()) {
+                        backtrack(0);
+                        timedOut = true;
+                        return STATUS_TIMEOUT;
+                    }
                     if (preprocessor.lastVivifyAddedBinaries && !preprocessor.bigSimplify()) return STATUS_UNSAT;
                 }
                 if (needRephase) rephase();
                 if (inconsistent) return STATUS_UNSAT;
                 if (propagate() != 0) {
                     inconsistent = true;
+                    if (recordProof) proofClauses.add(EMPTY_INT);
                     return STATUS_UNSAT;
                 }
                 continue;
@@ -2882,7 +2936,7 @@ public final class CdclEngine {
             }
 
             // Check if compact high-LBD pure-CNF core -> hand off to dedicated L1-hot LookaheadSolver!
-            if (LookaheadSolver.shouldEngage(this, nAssump)) {
+            if (!recordProof && LookaheadSolver.shouldEngage(this, nAssump)) {
                 lookaheadAttempted = true;
                 LookaheadSolver la = new LookaheadSolver(this);
                 int laStatus = la.solveFromEngine();
@@ -2959,6 +3013,75 @@ public final class CdclEngine {
 
     public boolean isTrue(int v) {
         return val[v << 1] > 0;
+    }
+
+    /**
+     * Independent self-verification of the current model in val[] against every active
+     * clause, binary watch, AMO, Cardinality, PB, BigPB, and explicit XOR constraint.
+     */
+    public boolean verifyModel() {
+        for (int v = 1; v <= numVars; v++) {
+            if (val[v << 1] == 0) return false;
+        }
+        // 1. Binary clauses: (~p | q) for every q in binWatches[p]
+        int maxLit = 2 * numVars + 1;
+        for (int p = 2; p <= maxLit; p++) {
+            if (val[p] <= 0) continue; // ~p is true -> satisfied
+            int blen = binLen[p];
+            if (blen > 0) {
+                int[] bw = binWatches[p];
+                for (int i = 0; i < blen; i++) {
+                    if (val[bw[i]] <= 0) return false;
+                }
+            }
+        }
+        // 2. Arena clauses (irredundant & live learned)
+        for (int i = 0; i < clauseCount; i++) {
+            int cref = clauseRefs[i];
+            int hdr0 = arena[cref];
+            if (hdr0 < 0) continue;
+            int clen = hdr0 & CL_LEN_MASK;
+            int base = cref + 2;
+            boolean sat = false;
+            for (int k = 0; k < clen; k++) {
+                if (val[arena[base + k]] > 0) { sat = true; break; }
+            }
+            if (!sat) return false;
+        }
+        // 3. Native AMOs (at-most 1 true)
+        for (int[] lits : amos) {
+            int cnt = 0;
+            for (int l : lits) if (val[l] > 0 && ++cnt > 1) return false;
+        }
+        // 4. Native Cardinality (at-least d true)
+        for (CardConstr c : cards) {
+            int cnt = 0;
+            for (int l : c.lits) if (val[l] > 0) cnt++;
+            if (cnt < c.d) return false;
+        }
+        // 5. Native long PB constraints
+        for (PBConstr pb : pbs) {
+            long sum = 0;
+            for (int i = 0; i < pb.lits.length; i++) {
+                if (val[pb.lits[i]] > 0) sum += pb.coeffs[i];
+            }
+            if (sum < pb.rhs) return false;
+        }
+        // 6. BigInteger PB constraints
+        for (BigPBConstr bp : bigPbs) {
+            BigInteger sum = BigInteger.ZERO;
+            for (int i = 0; i < bp.lits.length; i++) {
+                if (val[bp.lits[i]] > 0) sum = sum.add(bp.coeffs[i]);
+            }
+            if (sum.compareTo(bp.rhs) < 0) return false;
+        }
+        // 7. Explicit parity constraints
+        if (!xorEngine.verifyExplicitXors(val)) return false;
+        return true;
+    }
+
+    public boolean verifyUnsatRupProof() {
+        return RupChecker.verifyInternal(numVars, proofOrigClauses, proofClauses);
     }
 
     public void clearLearned() {
@@ -3084,5 +3207,7 @@ public final class CdclEngine {
         cuttingPlanes.reset();
         lookaheadAttempted = false;
         preprocessed = false;
+        proofOrigClauses.clear();
+        proofClauses.clear();
     }
 }
