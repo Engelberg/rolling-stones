@@ -105,13 +105,21 @@
         (fn [] (.newInstance ctor empty-args))))
     (catch ClassNotFoundException _ nil)))
 
+(def ^:private ^:dynamic *eval-threads* 1)
+
 (defn- make-solver-opts [solver-kind needs-pb? timeout-ms]
   (let [ta (atom false)
         base {:timeout timeout-ms :timeout-atom ta}]
     (case solver-kind
       :sat4j (assoc base :solver-fn (sat4j-solver-fn needs-pb?))
       :neon  (if-let [mk (resolve-neon-factory)]
-               (assoc base :solver-fn (mk needs-pb?))
+               (assoc base :solver-fn
+                      (fn []
+                        (let [s ((mk needs-pb?))]
+                          (when (not= *eval-threads* 1)
+                            (.setThreads ^rolling_stones.solver.NeonSolver s
+                                         (int (pb/resolve-threads *eval-threads*))))
+                          s)))
                (throw (ex-info "NeonSolver class not compiled on classpath" {})))
       :default base)))
 
@@ -570,7 +578,7 @@
 
 (defn- parse-args [args]
   (loop [xs (seq args)
-         opts {:suite :dev :solver :sat4j :timeout-ms 20000 :runs 1 :filter nil}]
+         opts {:suite :dev :solver :sat4j :timeout-ms 20000 :runs 1 :filter nil :threads 1}]
     (if-not xs
       opts
       (let [a (first xs)]
@@ -579,11 +587,14 @@
           "--solver" (recur (nnext xs) (assoc opts :solver (keyword (second xs))))
           "--timeout-ms" (recur (nnext xs) (assoc opts :timeout-ms (Long/parseLong (second xs))))
           "--runs" (recur (nnext xs) (assoc opts :runs (Long/parseLong (second xs))))
+          "--threads" (let [tv (second xs)]
+                        (recur (nnext xs)
+                               (assoc opts :threads (if (= tv "auto") :auto (Long/parseLong tv)))))
           "--filter" (recur (nnext xs) (assoc opts :filter (set (str/split (second xs) #","))))
           (recur (next xs) opts))))))
 
 (defn -main [& args]
-  (let [{:keys [suite solver timeout-ms runs filter]} (parse-args args)
+  (let [{:keys [suite solver timeout-ms runs filter threads]} (parse-args args)
         all-benches (case suite
                       :dev (dev-suite)
                       :holdout (holdout-suite)
@@ -593,8 +604,9 @@
                                 (contains? filter (name (:category %))))
                            all-benches)
                   all-benches)]
-    (println (format "=== sat-eval: suite=%s solver=%s timeout=%dms runs=%d (%d cases) ==="
-                     (name suite) (name solver) timeout-ms runs (count benches)))
+    (binding [*eval-threads* threads]
+      (println (format "=== sat-eval: suite=%s solver=%s threads=%s timeout=%dms runs=%d (%d cases) ==="
+                       (name suite) (name solver) (pr-str threads) timeout-ms runs (count benches)))
     (if (= solver :both)
       (do
         (println (format "%-14s %-22s %9s %9s %8s %9s %9s %s"
@@ -640,11 +652,18 @@
                          "Category" "Benchmark" "Time" "Conflicts" "Status" "Obj"))
         (println (apply str (repeat 74 "-")))
         (flush)
-        (doseq [{:keys [category name build]} benches]
-          (let [runner (build)
-                res (run-one runner solver timeout-ms runs)]
-            (println (format "%-14s %-22s %7.1fms %9d %8s %s"
-                             (clojure.core/name category) name
-                             (double (:ms res)) (long (:conflicts res))
-                             (clojure.core/name (:status res)) (or (:objective res) "")))
-            (flush)))))))
+        (let [rows (mapv (fn [{:keys [category name build]}]
+                           (let [runner (build)
+                                 res (run-one runner solver timeout-ms runs)]
+                             (println (format "%-14s %-22s %7.1fms %9d %8s %s"
+                                              (clojure.core/name category) name
+                                              (double (:ms res)) (long (:conflicts res))
+                                              (clojure.core/name (:status res)) (or (:objective res) "")))
+                             (flush)
+                             res))
+                         benches)]
+          (println (apply str (repeat 74 "-")))
+          (println (format "  TOTAL (%d cases): %.1fms"
+                           (count rows)
+                           (reduce + 0.0 (map :ms rows))))))))
+    (shutdown-agents)))
