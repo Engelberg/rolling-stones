@@ -33,6 +33,7 @@ final class Preprocessor {
     private int[] vivCandidates = new int[256];
     private long nextVivifyConflicts = 2500;
     private int vivifyRounds = 0;
+    private int irredVivCursor = 0;
     boolean lastVivifyAddedBinaries = false;
 
     // Scratch stamp array for AMO mining
@@ -46,6 +47,7 @@ final class Preprocessor {
     void reset() {
         nextVivifyConflicts = 2500;
         vivifyRounds = 0;
+        irredVivCursor = 0;
         lastVivifyAddedBinaries = false;
         stampTick = 0;
     }
@@ -305,25 +307,52 @@ final class Preprocessor {
         long propBudget = Math.max(25_000L, Math.min(300_000L, e.statPropagations / 16));
         long startProps = e.statPropagations;
 
-        // Collect candidates: Core/Mid learned clauses (LBD <= 6) + short/medium irredundant clauses
+        // Collect candidates:
+        // 1. Core (tier 0) learned clauses first (highest value!)
+        // 2. Mid (tier 1) learned clauses (oldest/surviving first, up to 2048 total learned)
+        // 3. Sweep irredundant clauses (length 3..32, up to 2048) via rotating cursor
         int candN = 0;
         final int[] arena = e.arena;
-        for (int i = 0; i < e.clauseCount; i++) {
-            int cref = e.clauseRefs[i];
-            int hdr0 = arena[cref];
-            if (hdr0 < 0) continue;
-            int clen = hdr0 & 0x0FFFFFFF;
-            if (clen < 3 || clen > 32) continue;
-            boolean learned = (hdr0 & 0x10000000) != 0;
-            if (learned) {
+        int learnedAdded = 0;
+        for (int tierPass = 0; tierPass <= 1 && learnedAdded < 2048; tierPass++) {
+            for (int i = 0; i < e.clauseCount && learnedAdded < 2048; i++) {
+                int cref = e.clauseRefs[i];
+                int hdr0 = arena[cref];
+                if (hdr0 < 0 || (hdr0 & 0x10000000) == 0) continue;
                 int tier = (hdr0 & 0x60000000) >>> 29;
-                if (tier == 2) continue; // focus on Core & Mid learned clauses
+                if (tier != tierPass) continue;
+                int clen = hdr0 & 0x0FFFFFFF;
+                if (clen < 3 || clen > 32) continue;
+                if (candN == vivCandidates.length) {
+                    vivCandidates = Arrays.copyOf(vivCandidates, candN * 2);
+                }
+                vivCandidates[candN++] = cref;
+                learnedAdded++;
             }
-            if (candN == vivCandidates.length) {
-                vivCandidates = Arrays.copyOf(vivCandidates, candN * 2);
+        }
+        if (e.clauseCount > 0) {
+            int startCur = irredVivCursor % e.clauseCount;
+            int irredAdded = 0;
+            int scanned = 0;
+            int idx = startCur;
+            while (scanned < e.clauseCount && irredAdded < 2048) {
+                int cref = e.clauseRefs[idx];
+                int hdr0 = arena[cref];
+                if (hdr0 >= 0 && (hdr0 & 0x10000000) == 0) {
+                    int clen = hdr0 & 0x0FFFFFFF;
+                    if (clen >= 3 && clen <= 32) {
+                        if (candN == vivCandidates.length) {
+                            vivCandidates = Arrays.copyOf(vivCandidates, candN * 2);
+                        }
+                        vivCandidates[candN++] = cref;
+                        irredAdded++;
+                    }
+                }
+                idx++;
+                if (idx == e.clauseCount) idx = 0;
+                scanned++;
             }
-            vivCandidates[candN++] = cref;
-            if (candN >= 4096) break;
+            irredVivCursor = idx;
         }
 
         if (candN == 0) {

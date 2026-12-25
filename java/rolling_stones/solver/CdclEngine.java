@@ -2558,7 +2558,72 @@ public final class CdclEngine {
         arenaUsed = newUsed;
         arenaDead = 0;
         clauseCount = newClauseCount;
+        compactBinWatches();
     }
+
+    /**
+     * Prune level-0 satisfied/assigned entries and duplicates from binWatches at depth 0.
+     * Always 100% sound (level-0 units are permanent logical consequences of the formula).
+     */
+    void compactBinWatches() {
+        if (depth != 0 || inconsistent) return;
+        int maxLit = 2 * numVars + 1;
+        if (binCompactStamp.length <= maxLit) {
+            binCompactStamp = new int[maxLit + 2];
+        }
+        int totalEdges = 0;
+        for (int p = 2; p <= maxLit; p++) {
+            int len = binLen[p];
+            if (len == 0) continue;
+            int[] bw = binWatches[p];
+            byte vp = val[p];
+            if (vp < 0) {
+                // (~p | q) is already satisfied at level 0 because ~p is true!
+                binLen[p] = 0;
+                continue;
+            }
+            if (vp > 0) {
+                // p is true at level 0 -> every q in binWatches[p] is already forced true!
+                for (int i = 0; i < len; i++) {
+                    int q = bw[i];
+                    if (val[q] < 0) { inconsistent = true; return; }
+                    if (val[q] == 0) assign(q, 0);
+                }
+                binLen[p] = 0;
+                continue;
+            }
+            int tick = ++binCompactTick;
+            int out = 0;
+            boolean pForcedFalse = false;
+            for (int i = 0; i < len; i++) {
+                int q = bw[i];
+                byte vq = val[q];
+                if (vq > 0) continue; // (~p | true) satisfied at level 0
+                if (vq < 0) {
+                    // (~p | false) => ~p is a level-0 unit!
+                    pForcedFalse = true;
+                    break;
+                }
+                if (binCompactStamp[q] != tick) {
+                    binCompactStamp[q] = tick;
+                    bw[out++] = q;
+                }
+            }
+            if (pForcedFalse) {
+                binLen[p] = 0;
+                int np = p ^ 1;
+                if (val[np] < 0) { inconsistent = true; return; }
+                if (val[np] == 0) assign(np, 0);
+            } else {
+                binLen[p] = out;
+                totalEdges += out;
+            }
+        }
+        statBinaryClauses = totalEdges / 2;
+    }
+
+    private int[] binCompactStamp = new int[0];
+    private int binCompactTick = 0;
 
     // -----------------------------------------------------------------------
     // Phase Selection & Rephasing
@@ -2778,6 +2843,14 @@ public final class CdclEngine {
                 return STATUS_TIMEOUT;
             }
             if (firstTime) {
+                // Compact dead level-0 satisfied clauses & binary watches before BIG/BCP!
+                if (statRootUnits > 0 && (clauseCount > 0 || statBinaryClauses > 0)) {
+                    compactArena();
+                    if (inconsistent || propagate() != 0) {
+                        inconsistent = true;
+                        return STATUS_UNSAT;
+                    }
+                }
                 if (!preprocessor.bigSimplify()) {
                     inconsistent = true;
                     return STATUS_UNSAT;
