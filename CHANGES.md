@@ -2,10 +2,10 @@
 
 ## 2.0.2
 
-* Added Rolling Stones' built-in Java hybrid SAT/Cardinality/Pseudo-Boolean/GF(2)-XOR/Lookahead solver (`:neon`) as the default backend, with [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver) (`:neon` or `:sat4j`) on all solvers and `open-session` calls — plus the dynamic var `rolling-stones.sat/*default-solver*` — so Sat4j 2.3.6 remains available on demand.
-* Added opt-in multicore solving on `:neon` via [`:threads`](AdvancedTopicsTuningDebugging.md#parallel-solving-threads) (positive integer `N` or `:auto`, defaulting to `1`) across all solvers and `open-session` calls, combining delayed cooperative CDCL portfolio search with parallel Lookahead cube-and-conquer.
+* Added Rolling Stones' built-in Java hybrid SAT/Cardinality/Pseudo-Boolean/GF(2)-XOR/Lookahead/Bitsliced-Circuit solver (`:neon`) as the default backend, with [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver) (`:neon` or `:sat4j`) on all solvers and `open-session` calls — plus the dynamic var `rolling-stones.sat/*default-solver*` — so Sat4j 2.3.6 remains available on demand.
+* Added opt-in multicore solving on `:neon` via [`:threads`](AdvancedTopicsTuningDebugging.md#parallel-solving-threads) (positive integer `N` or `:auto`, defaulting to `1`) across all solvers and `open-session` calls, combining delayed cooperative CDCL portfolio search, parallel Lookahead cube-and-conquer, and parallel 64-wide bitsliced circuit evaluation.
 * Added `:engine` (`:neon`, `:sat4j`, or `:custom`) to solver metadata, `stats`, and `:solution-report` maps while preserving existing `:solver` (`:sat`, `:pb`, `:custom`, or `:unsat`) values.
-* Optimized Clojure-to-solver compilation with single-pass integer-first `IntClauseStore` emission (eliminating the symbolic-to-integer clause remapping pass), native `XOR`/`IFF` parity chain lowering, FD automaton caching and fast desugaring passthrough, and zero-auxiliary-variable GAC encodings for 2-column `fd/table-in` and deterministic `fd/regular` (DFA) constraints.
+* Optimized Clojure-to-solver compilation with single-pass integer-first `IntClauseStore` emission (eliminating the symbolic-to-integer clause remapping pass), native `XOR`/`IFF` parity chain lowering, `rolling-stones.bv` expression DAG memoization and canonical gate CSE, FD automaton caching and fast desugaring passthrough, and zero-auxiliary-variable GAC encodings for 2-column `fd/table-in` and deterministic `fd/regular` (DFA) constraints.
 
 ## 2.0.1
 
