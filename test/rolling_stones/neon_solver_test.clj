@@ -549,3 +549,78 @@
           r4 (fd/solve model {:minimize :x4 :solver :neon :threads 4})]
       (is (= 11 (:x4 r1)))
       (is (= 11 (:x4 r4))))))
+
+;; ---------------------------------------------------------------------------
+;; 10. BitsliceCircuitSolver (64-wide long evaluator) & BV DAG CSE tests
+;; ---------------------------------------------------------------------------
+
+(deftest bitslice-circuit-solver-test
+  (let [arx-round-clj (fn [x w k1 k2 r1 r2]
+                        (let [mask (dec (bit-shift-left 1 w))
+                              a (bit-and (+ x (bit-and (bit-xor (bit-shift-left x 1) k1) mask)) mask)
+                              b (bit-and (bit-or (bit-shift-left a r1) (unsigned-bit-shift-right a (- w r1))) mask)
+                              c (bit-and (+ (bit-xor b (unsigned-bit-shift-right b r2)) k2) mask)]
+                          c))
+        hash-3r-clj (fn [x w]
+                      (let [mask (dec (bit-shift-left 1 w))
+                            r1 (arx-round-clj x w 0x5A3C1 0x1F2E3 3 5)
+                            r2 (arx-round-clj (bit-and (+ r1 x) mask) w 0x3C5A7 0x9B7D1 7 4)
+                            r3 (arx-round-clj (bit-and (bit-xor r2 x) mask) w 0x71D3B 0x4E8A5 5 6)]
+                        (bit-and (+ r3 (bit-xor r1 r2)) mask)))
+        arx-round-bv (fn [x w k1 k2 r1 r2]
+                       (let [a (bv/+ x (bv/xor (bv/shl x 1) (bv/const k1 w)))
+                             b (bv/rol a r1)
+                             c (bv/+ (bv/xor b (bv/shr b r2)) (bv/const k2 w))]
+                         c))
+        hash-3r-bv (fn [x w]
+                     (let [r1 (arx-round-bv x w 0x5A3C1 0x1F2E3 3 5)
+                           r2 (arx-round-bv (bv/+ r1 x) w 0x3C5A7 0x9B7D1 7 4)
+                           r3 (arx-round-bv (bv/xor r2 x) w 0x71D3B 0x4E8A5 5 6)]
+                       (bv/+ r3 (bv/xor r1 r2))))]
+
+    (testing "SAT preimage & parallel :threads :auto on hard 16-bit non-invertible 3-round ARX circuit"
+      (let [w 16
+            target (hash-3r-clj 0xCAFE w)
+            model [(bv/in :x w) (bv/= (hash-3r-bv :x w) target)]
+            s1 (bv/solve model {:solver :neon :threads 1})
+            sp (bv/solve model {:solver :neon :threads :auto})]
+        (is (some? s1))
+        (is (= target (hash-3r-clj (:x s1) w)))
+        (is (some? sp))
+        (is (= target (hash-3r-clj (:x sp) w)))))
+
+    (testing "Exhaustive UNSAT proof (single-threaded & parallel) matches brute-force ground truth"
+      (let [w 14
+            imgs (set (map #(hash-3r-clj % w) (range (bit-shift-left 1 w))))
+            impossible (first (remove imgs (range (bit-shift-left 1 w))))
+            model [(bv/in :x w) (bv/= (hash-3r-bv :x w) impossible)]]
+        (is (some? impossible))
+        (is (nil? (bv/solve model {:solver :neon :threads 1})))
+        (is (nil? (bv/solve model {:solver :neon :threads :auto})))))
+
+    (testing "Exact solution enumeration & incremental session assumptions on multi-preimage circuit"
+      (let [w 14
+            target (hash-3r-clj 2814 w)
+            expected (set (filter #(= target (hash-3r-clj % w)) (range (bit-shift-left 1 w))))
+            model [(bv/in :x w) (bv/= (hash-3r-bv :x w) target)]
+            sols (set (map :x (bv/solutions model {:solver :neon})))]
+        (is (> (count expected) 1))
+        (is (= expected sols))
+        (with-open [sess (core/open-session bv/solve model {:solver :neon})]
+          (let [lo (apply min expected)
+                hi (apply max expected)
+                r-hit (core/query-session sess [(bv/>= :x hi)])
+                r-miss (core/query-session sess [(bv/> :x hi)] {:return :solution-report})]
+            (is (= hi (:x r-hit)))
+            (is (= :unsat (:status r-miss)))
+            (is (= lo (:x (core/query-session sess [(bv/<= :x lo)]))))))))
+
+    (testing "Automatic raw-CNF Tseitin gate recovery (zero :gates compiler metadata)"
+      (let [w 14
+            target (hash-3r-clj 2814 w)
+            compiled (#'bv/compile-bv-problem [(bv/in :x w) (bv/= (hash-3r-bv :x w) target)] {})
+            raw-ir (dissoc (:ir compiled) :gates)
+            res (pb/solve-ir raw-ir {:solver :neon})]
+        (is (some? res))
+        (let [decoded (#'bv/decode-bv-solution compiled (:model res))]
+          (is (= target (hash-3r-clj (:x decoded) w))))))))

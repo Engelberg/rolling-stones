@@ -271,7 +271,7 @@ public final class CdclEngine {
     private int[] scratchLits = new int[64];
 
     // Assumption UNSAT core & incremental trail-reuse state
-    private static final int[] EMPTY_INT = new int[0];
+    static final int[] EMPTY_INT = new int[0];
     int[] unsatCore = EMPTY_INT;
     private int[] lastAssumptions = EMPTY_INT;
     private boolean lastSolveWasSat = false;
@@ -282,12 +282,12 @@ public final class CdclEngine {
     int phaseMode = PHASE_AUTO;
     private static final java.util.concurrent.atomic.AtomicLong RNG_SEED_SEQ =
             new java.util.concurrent.atomic.AtomicLong(0x9E3779B97F4A7C15L);
-    private final Random rng = new Random(RNG_SEED_SEQ.getAndAdd(0x9E3779B97F4A7C15L));
+    final Random rng = new Random(RNG_SEED_SEQ.getAndAdd(0x9E3779B97F4A7C15L));
 
     // Timeout / budget state
     private long deadlineNanos = 0;
     private long conflictLimit = Long.MAX_VALUE;
-    private long startConflicts = 0;
+    long startConflicts = 0;
     private boolean hasTimeLimit = false;
     boolean hasConflictLimit = false;
     private boolean timedOut = false;
@@ -299,7 +299,7 @@ public final class CdclEngine {
     private int portfolioWorkerId = -1;
     private int sharedUnitCursor = 0;
     private int sharedClauseCursor = 0;
-    private boolean inPortfolioWorker = false;
+    boolean inPortfolioWorker = false;
 
     // Statistics
     public long statStarts = 0;
@@ -324,7 +324,26 @@ public final class CdclEngine {
     final XorEngine xorEngine = new XorEngine(this);
     final CuttingPlanes cuttingPlanes = new CuttingPlanes(this);
     boolean lookaheadAttempted = false;
+    boolean bitsliceAttempted = false;
+    boolean rawTseitinNoCircuit = false;
     private boolean preprocessed = false;
+
+    // Optional compiler-fed combinational gates: flat 5-tuples [op, outPosLit, in1, in2, in3]
+    int[] explicitGates = EMPTY_INT;
+    int explicitGateCount = 0;
+
+    public void addExplicitGate(int op, int outLit, int in1, int in2, int in3) {
+        int base = explicitGateCount * 5;
+        if (base + 5 > explicitGates.length) {
+            explicitGates = Arrays.copyOf(explicitGates, Math.max(base + 25, explicitGates.length * 2));
+        }
+        explicitGates[base]     = op;
+        explicitGates[base + 1] = outLit;
+        explicitGates[base + 2] = in1;
+        explicitGates[base + 3] = in2;
+        explicitGates[base + 4] = in3;
+        explicitGateCount++;
+    }
 
     public CdclEngine() {
         Arrays.fill(heapPos, -1);
@@ -1344,6 +1363,7 @@ public final class CdclEngine {
     public boolean addClause(int[] rawLits, int rawLen) {
         lastSolveWasSat = false;
         lastAssumptions = EMPTY_INT;
+        rawTseitinNoCircuit = false;
         if (depth > 0) backtrack(0);
         totalAddedConstraints++;
         if (recordProof) {
@@ -3209,6 +3229,7 @@ public final class CdclEngine {
         timedOut = false;
 
         this.startConflicts = statConflicts;
+        this.bitsliceAttempted = false;
         this.hasTimeLimit = timeoutNanos > 0;
         this.deadlineNanos = hasTimeLimit ? System.nanoTime() + timeoutNanos : 0;
         this.hasConflictLimit = maxConflicts > 0 && maxConflicts < Long.MAX_VALUE;
@@ -3429,6 +3450,24 @@ public final class CdclEngine {
                 backtrack(0);
                 timedOut = true;
                 return STATUS_TIMEOUT;
+            }
+
+            // Check if compact combinational circuit -> 64-wide Java long bitsliced evaluator!
+            if (BitsliceCircuitSolver.shouldEngage(this, nAssump)) {
+                bitsliceAttempted = true;
+                BitsliceCircuitSolver bs = new BitsliceCircuitSolver(this);
+                int bsStatus = bs.solveFromEngine(assumptions, threads);
+                if (bsStatus != BitsliceCircuitSolver.STATUS_FALLBACK) {
+                    if (bsStatus == STATUS_TIMEOUT) {
+                        backtrack(0);
+                        timedOut = true;
+                    } else if (bsStatus == STATUS_SAT) {
+                        lastSolveWasSat = true;
+                        lastSatNumVars = numVars;
+                        lastAssumptions = EMPTY_INT;
+                    }
+                    return bsStatus;
+                }
             }
 
             // Delayed multicore launch: Lookahead parallelizes at 250 conflicts; CDCL portfolio at 500 conflicts!
@@ -3765,6 +3804,10 @@ public final class CdclEngine {
         xorEngine.reset();
         cuttingPlanes.reset();
         lookaheadAttempted = false;
+        bitsliceAttempted = false;
+        rawTseitinNoCircuit = false;
+        explicitGates = EMPTY_INT;
+        explicitGateCount = 0;
         preprocessed = false;
         proofOrigClauses.clear();
         proofClauses.clear();

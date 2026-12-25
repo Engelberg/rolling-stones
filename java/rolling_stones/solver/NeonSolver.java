@@ -310,6 +310,23 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         }
     }
 
+    /** Register compiler-fed combinational gates (flat 5-tuples: [op, outExtLit, in1, in2, in3]). */
+    public void addGateArray(int[] extGates, int gateCount) {
+        for (int i = 0; i < gateCount; i++) {
+            int base = i * 5;
+            int op = extGates[base];
+            int outExt = extGates[base + 1];
+            int in1Ext = extGates[base + 2];
+            int in2Ext = extGates[base + 3];
+            int in3Ext = extGates[base + 4];
+            int outInt = extLitToInt(outExt);
+            int in1Int = extLitToInt(in1Ext);
+            int in2Int = extLitToInt(in2Ext);
+            int in3Int = (in3Ext != 0) ? extLitToInt(in3Ext) : 0;
+            engine.addExplicitGate(op, outInt, in1Int, in2Int, in3Int);
+        }
+    }
+
     /** Ultra-fast batch ingestion directly from a compiled IntClauseStore (zero per-clause Clojure calls!). */
     public void addClauseStore(IntClauseStore store) throws ContradictionException {
         if (store.isUnsat()) {

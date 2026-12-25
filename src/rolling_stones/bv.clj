@@ -63,6 +63,7 @@
           (pb/emit-clause! ctx [(sat/! r) a])
           (pb/emit-clause! ctx [(sat/! r) b])
           (pb/emit-clause! ctx [r (lit-not a) (lit-not b)])
+          (pb/emit-gate! ctx 1 r a b)
           (gc-put! gc k r))))))
 
 (defn bit-or!
@@ -104,6 +105,7 @@
                   (pb/emit-clause! ctx [(sat/! r) ba bb])
                   (pb/emit-clause! ctx [r nba bb])
                   (pb/emit-clause! ctx [r ba nbb])
+                  (pb/emit-gate! ctx 2 r ba bb)
                   (gc-put! gc k r)))]
       (if flip? (lit-not r) r))))
 
@@ -154,6 +156,8 @@
           (pb/emit-clause! ctx [cout na nb])
           (pb/emit-clause! ctx [cout na nc])
           (pb/emit-clause! ctx [cout nb nc])
+          (pb/emit-gate! ctx 3 s a b cin)
+          (pb/emit-gate! ctx 4 cout a b cin)
           (gc-put! gc k [s cout]))))))
 
 (defn add-unsigned-bits!
@@ -267,6 +271,7 @@
                              (pb/emit-clause! ctx [b xi (lit-not yi)])
                              (pb/emit-clause! ctx [b xi nbi])
                              (pb/emit-clause! ctx [b (lit-not yi) nbi])
+                             (pb/emit-gate! ctx 4 b nxi yi borrow)
                              (gc-put! gc k b)))))]
           (recur (inc i) next-b))
         borrow))))

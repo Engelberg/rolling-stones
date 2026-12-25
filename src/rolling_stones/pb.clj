@@ -592,6 +592,7 @@
     :cards      (volatile! (transient []))
     :pbs        (volatile! (transient []))
     :xors       (volatile! (transient []))
+    :gates      (volatile! (transient []))
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
@@ -636,6 +637,18 @@
   (if (instance? Not l)
     (clojure.core/- (intern-var! ctx (.-literal ^Not l)))
     (intern-var! ctx l)))
+
+(defn emit-gate!
+  "Experimental. Record a combinational gate definition [op out in1 in2 in3] in an integer-first ctx."
+  ([ctx op out in1 in2] (emit-gate! ctx op out in1 in2 nil))
+  ([ctx op out in1 in2 in3]
+   (when-let [gv (:gates ctx)]
+     (vswap! gv conj! (int op))
+     (vswap! gv conj! (int (intern-lit! ctx out)))
+     (vswap! gv conj! (int (intern-lit! ctx in1)))
+     (vswap! gv conj! (int (intern-lit! ctx in2)))
+     (vswap! gv conj! (if (some? in3) (int (intern-lit! ctx in3)) 0)))
+   nil))
 
 (defn fresh-aux!
   "Experimental. Allocate a fresh auxiliary Boolean variable in this context."
@@ -865,6 +878,15 @@
              cards (persistent! @(:cards ctx))
              pbs (persistent! @(:pbs ctx))
              xors (persistent! @(:xors ctx))
+             gates-vec (when-let [gv (:gates ctx)] (persistent! @gv))
+             gates-arr (when (seq gates-vec)
+                         (let [gn (count gates-vec)
+                               ^ints ga (int-array gn)]
+                           (loop [i 0]
+                             (when (clojure.core/< i gn)
+                               (aset ga i (.intValue ^Number (nth gates-vec i)))
+                               (recur (unchecked-inc i))))
+                           ga))
              lit->int (fn [l]
                         (if (sat/not? l)
                           (clojure.core/- (int (sym->int-map (:literal l))))
@@ -881,7 +903,8 @@
                        :clauses []
                        :cards cards
                        :pbs pbs}
-                (seq xors) (assoc :xors xors))
+                (seq xors) (assoc :xors xors)
+                gates-arr  (assoc :gates gates-arr))
           :vars vars
           :sym->int sym->int-map
           :lit->int lit->int
@@ -1734,7 +1757,7 @@
   "Create and populate a solver from integer-level IR:
    {:num-vars n, :clauses [...], :clause-store IntClauseStore, :cards [...], :pbs [...], :xors [...]}.
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses clause-store cards pbs xors solver solver-fn strategy threads needs-pb?]}]
+  [{:keys [num-vars clauses clause-store cards pbs xors gates solver solver-fn strategy threads needs-pb?]}]
   (let [backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
         n-threads (resolve-threads threads)
         ^ISolver s (cond
@@ -1772,7 +1795,10 @@
                                     b))]
                   (dotimes [i n]
                     (aset buf i (int (nth lits i))))
-                  (.addParityArray ns buf n (boolean even?)))))))
+                  (.addParityArray ns buf n (boolean even?))))))
+          (when gates
+            (let [^ints ga gates]
+              (.addGateArray ns ga (quot (alength ga) 5)))))
         (do
           (when clause-store
             (.loadIntoSolver ^IntClauseStore clause-store s))
