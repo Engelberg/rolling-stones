@@ -161,11 +161,22 @@ public final class CdclEngine {
         }
     }
     final ArrayList<PBConstr> pbs = new ArrayList<>();
+    long[] pbSlack = new long[16];
+    long[] pbMaxCoeff = new long[16];
     int learnedPbCount = 0;
-    int[][] pbWatches = new int[34][]; // interleaved [pbId, termIdx]
+    int[][] pbWatchPid = new int[34][];
+    long[][] pbWatchCoeff = new long[34][];
     int[] pbWatchLen = new int[34];
     boolean hasPB = false;
     boolean hasOriginalPB = false;
+
+    private void ensurePbCap(int pid) {
+        if (pid >= pbSlack.length) {
+            int nc = Math.max(pid + 1, pbSlack.length * 2);
+            pbSlack = Arrays.copyOf(pbSlack, nc);
+            pbMaxCoeff = Arrays.copyOf(pbMaxCoeff, nc);
+        }
+    }
 
     // BigInteger PB fallback for > 62-bit weights
     static final class BigPBConstr {
@@ -502,16 +513,21 @@ public final class CdclEngine {
             w.hasPB = true;
             w.hasOriginalPB = this.hasOriginalPB;
             w.learnedPbCount = this.learnedPbCount;
-            for (PBConstr pb : this.pbs) {
+            int nPb = this.pbs.size();
+            w.ensurePbCap(nPb);
+            for (int pid = 0; pid < nPb; pid++) {
+                PBConstr pb = this.pbs.get(pid);
                 PBConstr copy = new PBConstr(pb.lits, pb.coeffs, pb.rhs, pb.weightSum, pb.learned, pb.lbd);
                 copy.used = pb.used;
-                copy.slack = pb.slack;
                 w.pbs.add(copy);
+                w.pbSlack[pid] = this.pbSlack[pid];
+                w.pbMaxCoeff[pid] = this.pbMaxCoeff[pid];
             }
             for (int l = 2; l < maxLitLen; l++) {
                 int pl = this.pbWatchLen[l];
                 if (pl > 0) {
-                    w.pbWatches[l] = Arrays.copyOf(this.pbWatches[l], pl);
+                    w.pbWatchPid[l] = Arrays.copyOf(this.pbWatchPid[l], pl);
+                    w.pbWatchCoeff[l] = Arrays.copyOf(this.pbWatchCoeff[l], pl);
                     w.pbWatchLen[l] = pl;
                 }
             }
@@ -755,14 +771,16 @@ public final class CdclEngine {
         for (int i = 0; i < m; i++) {
             if (val[sl[i]] < 0) slk -= sc[i];
         }
-        pb.slack = slk;
 
         int pid = pbs.size();
         pbs.add(pb);
+        ensurePbCap(pid);
+        pbSlack[pid] = slk;
+        pbMaxCoeff[pid] = sc[0];
         learnedPbCount++;
         hasPB = true;
         for (int i = 0; i < m; i++) {
-            addPbWatch(sl[i] ^ 1, pid, i);
+            addPbWatch(sl[i] ^ 1, pid, sc[i]);
         }
 
         if (slk < 0) {
@@ -809,17 +827,19 @@ public final class CdclEngine {
 
         pbs.clear();
         learnedPbCount = 0;
+        ensurePbCap(kept.size());
         for (PBConstr pb : kept) {
             long slk = pb.weightSum - pb.rhs;
             for (int i = 0; i < pb.lits.length; i++) {
                 if (val[pb.lits[i]] < 0) slk -= pb.coeffs[i];
             }
-            pb.slack = slk;
             int pid = pbs.size();
             pbs.add(pb);
+            pbSlack[pid] = slk;
+            pbMaxCoeff[pid] = pb.coeffs[0];
             if (pb.learned) learnedPbCount++;
             for (int i = 0; i < pb.lits.length; i++) {
-                addPbWatch(pb.lits[i] ^ 1, pid, i);
+                addPbWatch(pb.lits[i] ^ 1, pid, pb.coeffs[i]);
             }
         }
         hasPB = !pbs.isEmpty();
@@ -891,7 +911,8 @@ public final class CdclEngine {
             amoWatchLen = Arrays.copyOf(amoWatchLen, newLitCap);
             cardWatches = Arrays.copyOf(cardWatches, newLitCap);
             cardWatchLen = Arrays.copyOf(cardWatchLen, newLitCap);
-            pbWatches = Arrays.copyOf(pbWatches, newLitCap);
+            pbWatchPid = Arrays.copyOf(pbWatchPid, newLitCap);
+            pbWatchCoeff = Arrays.copyOf(pbWatchCoeff, newLitCap);
             pbWatchLen = Arrays.copyOf(pbWatchLen, newLitCap);
             bigPbWatches = Arrays.copyOf(bigPbWatches, newLitCap);
             bigPbWatchLen = Arrays.copyOf(bigPbWatchLen, newLitCap);
@@ -1136,19 +1157,25 @@ public final class CdclEngine {
         cardWatchLen[p] = len + 1;
     }
 
-    private void addPbWatch(int p, int pid, int termIdx) {
-        int[] arr = pbWatches[p];
+    private void addPbWatch(int p, int pid, long coeff) {
+        int[] pids = pbWatchPid[p];
+        long[] cs = pbWatchCoeff[p];
         int len = pbWatchLen[p];
-        if (arr == null) {
-            arr = new int[8];
-            pbWatches[p] = arr;
-        } else if (len + 2 > arr.length) {
-            arr = Arrays.copyOf(arr, arr.length * 2);
-            pbWatches[p] = arr;
+        if (pids == null) {
+            pids = new int[4];
+            cs = new long[4];
+            pbWatchPid[p] = pids;
+            pbWatchCoeff[p] = cs;
+        } else if (len == pids.length) {
+            int ncap = len * 2;
+            pids = Arrays.copyOf(pids, ncap);
+            cs = Arrays.copyOf(cs, ncap);
+            pbWatchPid[p] = pids;
+            pbWatchCoeff[p] = cs;
         }
-        arr[len] = pid;
-        arr[len + 1] = termIdx;
-        pbWatchLen[p] = len + 2;
+        pids[len] = pid;
+        cs[len] = coeff;
+        pbWatchLen[p] = len + 1;
     }
 
     private void addBigPbWatch(int p, int bpid, int termIdx) {
@@ -1230,27 +1257,42 @@ public final class CdclEngine {
     void backtrack(int targetLevel, boolean savePhases) {
         if (depth <= targetLevel) return;
         int keep = levelStart[targetLevel + 1];
+        final byte[] val = this.val;
+        final int[] trail = this.trail;
+        final byte[] savedPhase = this.savedPhase;
         if (!hasPB && !hasBigPB) {
-            for (int i = trailEnd - 1; i >= keep; i--) {
-                int lit = trail[i];
-                int v = lit >>> 1;
-                val[lit] = 0;
-                val[lit ^ 1] = 0;
-                if (savePhases) savedPhase[v] = (byte) (lit & 1);
-                heapPush(v);
-                vmtfOnUnassign(v);
+            if (!useVmtfInFocused) {
+                for (int i = trailEnd - 1; i >= keep; i--) {
+                    int lit = trail[i];
+                    int v = lit >>> 1;
+                    val[lit] = 0;
+                    val[lit ^ 1] = 0;
+                    if (savePhases) savedPhase[v] = (byte) (lit & 1);
+                    heapPush(v);
+                }
+            } else {
+                for (int i = trailEnd - 1; i >= keep; i--) {
+                    int lit = trail[i];
+                    int v = lit >>> 1;
+                    val[lit] = 0;
+                    val[lit ^ 1] = 0;
+                    if (savePhases) savedPhase[v] = (byte) (lit & 1);
+                    heapPush(v);
+                    vmtfOnUnassign(v);
+                }
             }
         } else {
+            final long[] pbSlack = this.pbSlack;
             for (int i = trailEnd - 1; i >= keep; i--) {
                 int lit = trail[i];
                 if (i < qhead) {
                     if (hasPB) {
                         int plen = pbWatchLen[lit];
                         if (plen > 0) {
-                            int[] pw = pbWatches[lit];
-                            for (int j = 0; j < plen; j += 2) {
-                                PBConstr pb = pbs.get(pw[j]);
-                                pb.slack += pb.coeffs[pw[j + 1]];
+                            int[] pids = pbWatchPid[lit];
+                            long[] cs = pbWatchCoeff[lit];
+                            for (int j = 0; j < plen; j++) {
+                                pbSlack[pids[j]] += cs[j];
                             }
                         }
                     }
@@ -1270,7 +1312,7 @@ public final class CdclEngine {
                 val[lit ^ 1] = 0;
                 if (savePhases) savedPhase[v] = (byte) (lit & 1);
                 heapPush(v);
-                vmtfOnUnassign(v);
+                if (useVmtfInFocused) vmtfOnUnassign(v);
             }
         }
         trailEnd = keep;
@@ -1700,10 +1742,13 @@ public final class CdclEngine {
         int pid = pbs.size();
         PBConstr pb = new PBConstr(sl, sc, rhs, wsum, false, 0);
         pbs.add(pb);
+        ensurePbCap(pid);
+        pbSlack[pid] = wsum - rhs;
+        pbMaxCoeff[pid] = sc[0];
         hasPB = true;
         hasOriginalPB = true;
         for (int i = 0; i < m; i++) {
-            addPbWatch(sl[i] ^ 1, pid, i);
+            addPbWatch(sl[i] ^ 1, pid, sc[i]);
         }
         return true;
     }
@@ -1880,36 +1925,16 @@ public final class CdclEngine {
                     } else if (vq < 0) {
                         binConfA = p ^ 1;
                         binConfB = q;
-                        // Still must update PB slacks for p before returning!
-                        updatePbSlacksOnly(p);
+                        if (hasPB || hasBigPB) updatePbSlacksOnly(p);
                         return CONFLICT_BIN;
                     }
                 }
             }
 
-            // 2. Native AMO Watches (virtual binary implications, ZERO undo!)
+            // 2. Native AMO Watches (outlined to keep pure-SAT propagate() tiny for C2!)
             if (hasAMO) {
-                final int alen = amoWatchLen[p];
-                if (alen > 0) {
-                    final int[] aw = amoWatches[p];
-                    for (int i = 0; i < alen; i++) {
-                        final int[] lits = amos.get(aw[i]);
-                        for (int j = 0, m = lits.length; j < m; j++) {
-                            final int other = lits[j];
-                            if (other == p) continue;
-                            final int q = other ^ 1;
-                            final byte vq = val[q];
-                            if (vq == 0) {
-                                assign(q, REASON_BIN_FLAG | p);
-                            } else if (vq < 0) {
-                                binConfA = p ^ 1;
-                                binConfB = q;
-                                updatePbSlacksOnly(p);
-                                return CONFLICT_BIN;
-                            }
-                        }
-                    }
-                }
+                final int amoConf = propagateAmo(p);
+                if (amoConf != 0) return amoConf;
             }
 
             // 3. Clause Watches with Blocking Literals
@@ -1984,13 +2009,12 @@ public final class CdclEngine {
                         wl[out + 1] = cref;
                         out += 2;
                         if (v0 < 0) {
-                            // Copy remaining watches before returning conflict!
                             while (i < wlen) {
                                 wl[out++] = wl[i++];
                                 wl[out++] = wl[i++];
                             }
                             watchLen[p] = out;
-                            updatePbSlacksOnly(p);
+                            if (hasPB || hasBigPB) updatePbSlacksOnly(p);
                             return cref;
                         }
                         assign(lit0, cref);
@@ -1999,122 +2023,165 @@ public final class CdclEngine {
                 watchLen[p] = out;
             }
 
-            // 4. Native (d+1)-Watched General Cardinality Constraints
+            // 4-7. Outlined non-clausal propagators (keeps core BCP register-optimal!)
             if (hasCard) {
-                final int clen = cardWatchLen[p];
-                if (clen > 0) {
-                    final int falseLit = p ^ 1;
-                    final int[] cw = cardWatches[p];
-                    int out = 0;
-                    int i = 0;
-                    while (i < clen) {
-                        final int cid = cw[i++];
-                        final CardConstr card = cards.get(cid);
-                        final int[] lits = card.lits;
-                        final int d = card.d;
-                        final int m = lits.length;
-
-                        int slot = -1;
-                        for (int k = 0; k <= d; k++) {
-                            if (lits[k] == falseLit) { slot = k; break; }
-                        }
-                        if (slot < 0) continue;
-
-                        int replIdx = -1;
-                        for (int k = d + 1; k < m; k++) {
-                            if (val[lits[k]] >= 0) { replIdx = k; break; }
-                        }
-                        if (replIdx >= 0) {
-                            final int repl = lits[replIdx];
-                            lits[slot] = repl;
-                            lits[replIdx] = falseLit;
-                            addCardWatch(repl ^ 1, cid);
-                        } else {
-                            cw[out++] = cid;
-                            for (int k = 0; k <= d; k++) {
-                                if (k == slot) continue;
-                                final int q = lits[k];
-                                final byte vq = val[q];
-                                if (vq == 0) {
-                                    assign(q, REASON_CARD_FLAG | cid);
-                                } else if (vq < 0) {
-                                    while (i < clen) cw[out++] = cw[i++];
-                                    cardWatchLen[p] = out;
-                                    updatePbSlacksOnly(p);
-                                    return REASON_CARD_FLAG | cid;
-                                }
-                            }
-                        }
-                    }
-                    cardWatchLen[p] = out;
-                }
+                final int cConf = propagateCard(p);
+                if (cConf != 0) return cConf;
             }
-
-            // 5. Native Primitive-Long PB Constraints (slack-tracked, early exit!)
             if (hasPB) {
-                final int plen = pbWatchLen[p];
-                if (plen > 0) {
-                    final int[] pw = pbWatches[p];
-                    // First pass: update ALL slacks for p (guarantees clean backtrack undo!)
-                    for (int i = 0; i < plen; i += 2) {
-                        final PBConstr pb = pbs.get(pw[i]);
-                        pb.slack -= pb.coeffs[pw[i + 1]];
-                    }
-                    // Second pass: check conflicts & propagations
-                    for (int i = 0; i < plen; i += 2) {
-                        final int pid = pw[i];
-                        final PBConstr pb = pbs.get(pid);
-                        final long slk = pb.slack;
-                        if (slk < 0) {
-                            updateBigPbSlacksOnly(p);
-                            return REASON_PB_FLAG | pid;
-                        }
-                        final long[] coeffs = pb.coeffs;
-                        if (slk < coeffs[0]) {
-                            final int[] lits = pb.lits;
-                            final int m = lits.length;
-                            for (int j = 0; j < m && coeffs[j] > slk; j++) {
-                                final int q = lits[j];
-                                if (val[q] == 0) {
-                                    assign(q, REASON_PB_FLAG | pid);
-                                }
-                            }
-                        }
-                    }
-                }
+                final int pbConf = propagatePB(p);
+                if (pbConf != 0) return pbConf;
             }
-
-            // 6. BigInteger PB fallback
             if (hasBigPB) {
-                final int bplen = bigPbWatchLen[p];
-                if (bplen > 0) {
-                    final int[] bpw = bigPbWatches[p];
-                    for (int i = 0; i < bplen; i += 2) {
-                        final BigPBConstr bp = bigPbs.get(bpw[i]);
-                        bp.slack = bp.slack.subtract(bp.coeffs[bpw[i + 1]]);
-                    }
-                    for (int i = 0; i < bplen; i += 2) {
-                        final int bpid = bpw[i];
-                        final BigPBConstr bp = bigPbs.get(bpid);
-                        final BigInteger slk = bp.slack;
-                        if (slk.signum() < 0) return REASON_BIGPB_FLAG | bpid;
-                        final BigInteger[] coeffs = bp.coeffs;
-                        if (slk.compareTo(coeffs[0]) < 0) {
-                            final int[] lits = bp.lits;
-                            for (int j = 0; j < lits.length && coeffs[j].compareTo(slk) > 0; j++) {
-                                final int q = lits[j];
-                                if (val[q] == 0) assign(q, REASON_BIGPB_FLAG | bpid);
-                            }
-                        }
-                    }
-                }
+                final int bpConf = propagateBigPB(p);
+                if (bpConf != 0) return bpConf;
             }
-
-            // 7. Incremental GF(2) Watched-Column Echelon Propagation (only if XORs active!)
             if (xorEngine.active) {
                 final int xorConf = xorEngine.propagateLit(p);
                 if (xorConf >= 0) {
                     return REASON_XOR_FLAG | xorConf;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private int propagateAmo(int p) {
+        final int alen = amoWatchLen[p];
+        if (alen == 0) return 0;
+        final byte[] val = this.val;
+        final int[] aw = amoWatches[p];
+        for (int i = 0; i < alen; i++) {
+            final int[] lits = amos.get(aw[i]);
+            for (int j = 0, m = lits.length; j < m; j++) {
+                final int other = lits[j];
+                if (other == p) continue;
+                final int q = other ^ 1;
+                final byte vq = val[q];
+                if (vq == 0) {
+                    assign(q, REASON_BIN_FLAG | p);
+                } else if (vq < 0) {
+                    binConfA = p ^ 1;
+                    binConfB = q;
+                    if (hasPB || hasBigPB) updatePbSlacksOnly(p);
+                    return CONFLICT_BIN;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private int propagateCard(int p) {
+        final int clen = cardWatchLen[p];
+        if (clen == 0) return 0;
+        final byte[] val = this.val;
+        final int falseLit = p ^ 1;
+        final int[] cw = cardWatches[p];
+        int out = 0;
+        int i = 0;
+        while (i < clen) {
+            final int cid = cw[i++];
+            final CardConstr card = cards.get(cid);
+            final int[] lits = card.lits;
+            final int d = card.d;
+            final int m = lits.length;
+
+            int slot = -1;
+            for (int k = 0; k <= d; k++) {
+                if (lits[k] == falseLit) { slot = k; break; }
+            }
+            if (slot < 0) continue;
+
+            int replIdx = -1;
+            for (int k = d + 1; k < m; k++) {
+                if (val[lits[k]] >= 0) { replIdx = k; break; }
+            }
+            if (replIdx >= 0) {
+                final int repl = lits[replIdx];
+                lits[slot] = repl;
+                lits[replIdx] = falseLit;
+                addCardWatch(repl ^ 1, cid);
+            } else {
+                cw[out++] = cid;
+                for (int k = 0; k <= d; k++) {
+                    if (k == slot) continue;
+                    final int q = lits[k];
+                    final byte vq = val[q];
+                    if (vq == 0) {
+                        assign(q, REASON_CARD_FLAG | cid);
+                    } else if (vq < 0) {
+                        while (i < clen) cw[out++] = cw[i++];
+                        cardWatchLen[p] = out;
+                        if (hasPB || hasBigPB) updatePbSlacksOnly(p);
+                        return REASON_CARD_FLAG | cid;
+                    }
+                }
+            }
+        }
+        cardWatchLen[p] = out;
+        return 0;
+    }
+
+    private int propagatePB(int p) {
+        final int plen = pbWatchLen[p];
+        if (plen == 0) return 0;
+        final int[] pids = pbWatchPid[p];
+        final long[] cs = pbWatchCoeff[p];
+        final long[] slks = this.pbSlack;
+        final long[] maxCs = this.pbMaxCoeff;
+        boolean anyTrigger = false;
+        for (int i = 0; i < plen; i++) {
+            final int pid = pids[i];
+            final long slk = slks[pid] - cs[i];
+            slks[pid] = slk;
+            if (slk < maxCs[pid]) anyTrigger = true;
+        }
+        if (anyTrigger) {
+            final byte[] val = this.val;
+            for (int i = 0; i < plen; i++) {
+                final int pid = pids[i];
+                final long slk = slks[pid];
+                if (slk < 0) {
+                    if (hasBigPB) updateBigPbSlacksOnly(p);
+                    return REASON_PB_FLAG | pid;
+                }
+                if (slk < maxCs[pid]) {
+                    final PBConstr pb = pbs.get(pid);
+                    final long[] coeffs = pb.coeffs;
+                    final int[] lits = pb.lits;
+                    final int m = lits.length;
+                    for (int j = 0; j < m && coeffs[j] > slk; j++) {
+                        final int q = lits[j];
+                        if (val[q] == 0) {
+                            assign(q, REASON_PB_FLAG | pid);
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private int propagateBigPB(int p) {
+        final int bplen = bigPbWatchLen[p];
+        if (bplen == 0) return 0;
+        final byte[] val = this.val;
+        final int[] bpw = bigPbWatches[p];
+        for (int i = 0; i < bplen; i += 2) {
+            final BigPBConstr bp = bigPbs.get(bpw[i]);
+            bp.slack = bp.slack.subtract(bp.coeffs[bpw[i + 1]]);
+        }
+        for (int i = 0; i < bplen; i += 2) {
+            final int bpid = bpw[i];
+            final BigPBConstr bp = bigPbs.get(bpid);
+            final BigInteger slk = bp.slack;
+            if (slk.signum() < 0) return REASON_BIGPB_FLAG | bpid;
+            final BigInteger[] coeffs = bp.coeffs;
+            if (slk.compareTo(coeffs[0]) < 0) {
+                final int[] lits = bp.lits;
+                for (int j = 0; j < lits.length && coeffs[j].compareTo(slk) > 0; j++) {
+                    final int q = lits[j];
+                    if (val[q] == 0) assign(q, REASON_BIGPB_FLAG | bpid);
                 }
             }
         }
@@ -2126,10 +2193,11 @@ public final class CdclEngine {
         if (hasPB) {
             final int plen = pbWatchLen[p];
             if (plen > 0) {
-                final int[] pw = pbWatches[p];
-                for (int i = 0; i < plen; i += 2) {
-                    final PBConstr pb = pbs.get(pw[i]);
-                    pb.slack -= pb.coeffs[pw[i + 1]];
+                final int[] pids = pbWatchPid[p];
+                final long[] cs = pbWatchCoeff[p];
+                final long[] slks = this.pbSlack;
+                for (int i = 0; i < plen; i++) {
+                    slks[pids[i]] -= cs[i];
                 }
             }
         }
@@ -3615,8 +3683,11 @@ public final class CdclEngine {
         cardWatchLen = new int[34];
         hasCard = false;
         pbs.clear();
+        pbSlack = new long[16];
+        pbMaxCoeff = new long[16];
         learnedPbCount = 0;
-        pbWatches = new int[34][];
+        pbWatchPid = new int[34][];
+        pbWatchCoeff = new long[34][];
         pbWatchLen = new int[34];
         hasPB = false;
         hasOriginalPB = false;
