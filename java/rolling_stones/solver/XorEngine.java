@@ -189,14 +189,15 @@ final class XorEngine {
             if (!add3XorClauses(cur, nextV, aux, false)) return false;
             cur = aux;
         }
-        // cur ^ vars[n-1] = rhs
+        // cur ^ vars[n-1] = rhs (use addClause so level-0 assigned literals fold & propagate safely!)
         int l0 = cur << 1, l1 = vars[n - 1] << 1;
+        int[] bin = new int[2];
         if (rhs) {
-            e.addBinaryDirect(l0, l1);
-            e.addBinaryDirect(l0 ^ 1, l1 ^ 1);
+            bin[0] = l0;     bin[1] = l1;     if (!e.addClause(bin, 2)) return false;
+            bin[0] = l0 ^ 1; bin[1] = l1 ^ 1; if (!e.addClause(bin, 2)) return false;
         } else {
-            e.addBinaryDirect(l0 ^ 1, l1);
-            e.addBinaryDirect(l0, l1 ^ 1);
+            bin[0] = l0 ^ 1; bin[1] = l1;     if (!e.addClause(bin, 2)) return false;
+            bin[0] = l0;     bin[1] = l1 ^ 1; if (!e.addClause(bin, 2)) return false;
         }
         return e.propagate() == 0;
     }
@@ -469,7 +470,7 @@ final class XorEngine {
         }
         if (numCols > 4096 || xors.size() > 4096) {
             clearMatrixState();
-            if (hasExplicit) {
+            if (hasExplicit && !explicitFallbackToCnf) {
                 explicitFallbackToCnf = true;
                 for (RawXor rx : explicitXors) {
                     if (!encodeXorToCnf(rx.vars, rx.rhs)) {

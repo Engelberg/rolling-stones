@@ -43,11 +43,17 @@ import org.sat4j.specs.UnitClauseConsumer;
 import org.sat4j.specs.UnitClauseProvider;
 
 /**
- * High-performance SAT / Cardinality / Pseudo-Boolean solver implementing Sat4j's
- * IPBSolver and ICDCL interfaces so it serves as a full drop-in replacement for Sat4j in rolling-stones.
+ * High-performance SAT / Cardinality / Pseudo-Boolean / GF(2) XOR solver implementing the
+ * Sat4j IPBSolver and ICDCL surface used by rolling-stones.
  *
  * Supports sparse external variable IDs (up to Integer.MAX_VALUE), native AMO/Cardinality/PB
- * constraints, incremental assumptions, UNSAT core extraction, phase strategies, and timeouts.
+ * constraints, native GF(2) parity constraints, incremental assumptions, UNSAT core extraction,
+ * phase strategies, opt-in multicore search, and wall-clock / conflict budgets.
+ *
+ * Note: Sat4j constraint-removal handles ({@code IConstr}, {@code removeConstr},
+ * {@code removeSubsumedConstr}), {@code addConstr}, {@code SolverStats}, and listener/learner
+ * hooks are unsupported stubs; {@code expireTimeout()} clears configured limits for subsequent
+ * solves rather than interrupting an in-flight search.
  */
 public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> {
     private static final long serialVersionUID = 1L;
@@ -55,9 +61,10 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     private final CdclEngine engine = new CdclEngine();
 
-    // External <-> internal variable mapping (both 1-based)
+    // External <-> internal variable mapping (both 1-based; engine may also allocate internal aux vars!)
     private int[] extToInt = new int[64];
     private int[] intToExt = new int[64];
+    private int[] mappedIntVars = new int[64]; // dense list of mapped external internal var IDs
     private final HashMap<Integer, Integer> sparseMap = new HashMap<>();
     private int maxExtVar = 0;
     private int declaredVars = 0;
@@ -171,19 +178,17 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             }
             int iv = extToInt[extVar];
             if (iv == 0) {
-                iv = ++mappedCount;
+                iv = engine.allocVar();
                 extToInt[extVar] = iv;
                 recordIntToExt(iv, extVar);
-                engine.ensureVars(iv);
             }
             return iv;
         } else {
             Integer boxed = sparseMap.get(extVar);
             if (boxed != null) return boxed;
-            int iv = ++mappedCount;
+            int iv = engine.allocVar();
             sparseMap.put(extVar, iv);
             recordIntToExt(iv, extVar);
-            engine.ensureVars(iv);
             return iv;
         }
     }
@@ -202,6 +207,10 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             intToExt = Arrays.copyOf(intToExt, Math.max(iv + 1, intToExt.length * 2));
         }
         intToExt[iv] = extVar;
+        if (mappedCount >= mappedIntVars.length) {
+            mappedIntVars = Arrays.copyOf(mappedIntVars, Math.max(mappedCount + 1, mappedIntVars.length * 2));
+        }
+        mappedIntVars[mappedCount++] = iv;
     }
 
     public int registerAndMapLit(int extLit) {
@@ -680,22 +689,31 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     public int[] model() {
         if (!hasModel) return null;
         if (cachedModel != null) return cachedModel;
-        // Include all mapped variables sorted by external ID (matches Sat4j convention)
+        // Include all mapped external variables sorted by external ID (matches Sat4j convention)
         int[] res = new int[mappedCount];
-        for (int iv = 1; iv <= mappedCount; iv++) {
-            int ext = intToExt[iv];
-            res[iv - 1] = engine.isTrue(iv) ? ext : -ext;
-        }
-        // Sort by abs(lit) if variables were added out of order
         boolean sorted = true;
-        for (int i = 1; i < res.length; i++) {
-            if (Math.abs(res[i]) < Math.abs(res[i - 1])) { sorted = false; break; }
+        int prevExt = 0;
+        for (int i = 0; i < mappedCount; i++) {
+            int iv = mappedIntVars[i];
+            int ext = intToExt[iv];
+            if (ext < prevExt) sorted = false;
+            prevExt = ext;
+            res[i] = engine.isTrue(iv) ? ext : -ext;
         }
         if (!sorted) {
-            Integer[] boxed = new Integer[res.length];
-            for (int i = 0; i < res.length; i++) boxed[i] = res[i];
-            Arrays.sort(boxed, (a, b) -> Integer.compare(Math.abs(a), Math.abs(b)));
-            for (int i = 0; i < res.length; i++) res[i] = boxed[i];
+            // Zero-boxing sort by abs(lit): pack (extVar << 1) | negBit into long[]
+            long[] keys = new long[mappedCount];
+            for (int i = 0; i < mappedCount; i++) {
+                int lit = res[i];
+                int ext = lit > 0 ? lit : -lit;
+                keys[i] = (((long) ext) << 1) | (lit < 0 ? 1L : 0L);
+            }
+            Arrays.sort(keys);
+            for (int i = 0; i < mappedCount; i++) {
+                long k = keys[i];
+                int ext = (int) (k >>> 1);
+                res[i] = ((k & 1L) != 0L) ? -ext : ext;
+            }
         }
         cachedModel = res;
         return res;
@@ -736,13 +754,17 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public void setTimeoutOnConflicts(int count) {
-        this.timeoutConflicts = count > 0 ? count : 0;
+        // Treat Integer.MAX_VALUE (Sat4j's "unlimited" sentinel) as no conflict limit
+        // so opt-in :threads and BitsliceCircuitSolver remain enabled on unbudgeted solves.
+        this.timeoutConflicts = (count > 0 && count < Integer.MAX_VALUE) ? count : 0;
         this.timeoutMs = 0;
     }
 
     @Override
     public int getTimeout() {
-        return (int) (timeoutMs / 1000L);
+        return timeoutConflicts > 0
+                ? (int) Math.min(Integer.MAX_VALUE, timeoutConflicts)
+                : (int) (timeoutMs / 1000L);
     }
 
     @Override
@@ -750,6 +772,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         return timeoutMs;
     }
 
+    /** Clears configured wall-clock and conflict limits for subsequent solves. */
     @Override
     public void expireTimeout() {
         this.timeoutMs = 0;
@@ -761,6 +784,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         engine.reset();
         extToInt = new int[64];
         intToExt = new int[64];
+        mappedIntVars = new int[64];
         sparseMap.clear();
         maxExtVar = 0;
         declaredVars = 0;

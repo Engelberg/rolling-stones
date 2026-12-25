@@ -41,6 +41,9 @@ final class ParallelPortfolio {
     // Diverse search profiles ordered by empirical strength & complementarity (avoiding slow VMTF on early slots)
     private static final int[] WORKER_PROFILES = new int[]{0, 2, 3, 4, 0, 2, 3, 5};
 
+    // Diagnostic hook recording the last unexpected helper exception (if any)
+    static volatile Throwable lastHelperError = null;
+
     static final class Winner {
         final int status;
         final CdclEngine engine;
@@ -94,8 +97,9 @@ final class ParallelPortfolio {
                                 && winnerRef.compareAndSet(null, new Winner(st, helper))) {
                             cancelled.set(true);
                         }
-                    } catch (Throwable ignored) {
-                        // Helper failure never crashes the solve; Worker 0 continues!
+                    } catch (Throwable t) {
+                        // Helper failure never crashes the solve; record for diagnostics & let Worker 0 continue!
+                        lastHelperError = t;
                     } finally {
                         helpersDone.countDown();
                     }
@@ -103,23 +107,39 @@ final class ParallelPortfolio {
             });
         }
 
-        // Run Worker 0 directly on the calling thread
-        long remNanos0 = hasTimeLimit ? Math.max(1L, deadlineNanos - System.nanoTime()) : 0L;
-        int st0 = root.solveWorker(assumptions, remNanos0, hasTimeLimit);
-        if ((st0 == CdclEngine.STATUS_SAT || st0 == CdclEngine.STATUS_UNSAT)
-                && winnerRef.compareAndSet(null, new Winner(st0, root))) {
+        // Run Worker 0 directly on the calling thread; always cancel & await helpers and detach root!
+        Throwable worker0Error = null;
+        try {
+            long remNanos0 = hasTimeLimit ? Math.max(1L, deadlineNanos - System.nanoTime()) : 0L;
+            int st0 = root.solveWorker(assumptions, remNanos0, hasTimeLimit);
+            if ((st0 == CdclEngine.STATUS_SAT || st0 == CdclEngine.STATUS_UNSAT)
+                    && winnerRef.compareAndSet(null, new Winner(st0, root))) {
+                cancelled.set(true);
+            } else if (st0 == CdclEngine.STATUS_TIMEOUT) {
+                cancelled.set(true);
+            }
+        } catch (Throwable t) {
+            worker0Error = t;
             cancelled.set(true);
-        } else if (st0 == CdclEngine.STATUS_TIMEOUT) {
-            cancelled.set(true);
+        } finally {
+            boolean wasInterrupted = false;
+            for (;;) {
+                try {
+                    helpersDone.await();
+                    break;
+                } catch (InterruptedException ie) {
+                    cancelled.set(true);
+                    wasInterrupted = true;
+                }
+            }
+            if (wasInterrupted) Thread.currentThread().interrupt();
+            root.detachPortfolio();
         }
 
-        // Wait cleanly for helpers to observe cancelled flag (takes < 1 ms)
-        try {
-            helpersDone.await();
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-        } finally {
-            root.detachPortfolio();
+        if (worker0Error != null) {
+            if (worker0Error instanceof RuntimeException) throw (RuntimeException) worker0Error;
+            if (worker0Error instanceof Error) throw (Error) worker0Error;
+            throw new RuntimeException(worker0Error);
         }
 
         Winner w = winnerRef.get();

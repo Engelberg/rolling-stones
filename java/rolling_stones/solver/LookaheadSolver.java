@@ -311,6 +311,7 @@ final class LookaheadSolver {
         final java.util.concurrent.atomic.AtomicReference<byte[]> satValRef = new java.util.concurrent.atomic.AtomicReference<>(null);
         final java.util.concurrent.atomic.AtomicBoolean fallbackRef = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean timeoutRef = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> workerError = new java.util.concurrent.atomic.AtomicReference<>(null);
         final java.util.concurrent.atomic.AtomicLong sumNodes = new java.util.concurrent.atomic.AtomicLong(nodes);
         final java.util.concurrent.atomic.AtomicLong sumConfs = new java.util.concurrent.atomic.AtomicLong(conflicts);
         final java.util.concurrent.atomic.AtomicLong sumProps = new java.util.concurrent.atomic.AtomicLong(propagations);
@@ -361,6 +362,9 @@ final class LookaheadSolver {
                 public void run() {
                     try {
                         workerTask.run();
+                    } catch (Throwable t) {
+                        workerError.compareAndSet(null, t);
+                        stopFlag.set(true);
                     } finally {
                         helpersDone.countDown();
                     }
@@ -368,13 +372,21 @@ final class LookaheadSolver {
             });
         }
 
-        // Run worker 0 on calling thread
-        workerTask.run();
-
+        // Run worker 0 on calling thread (always cancel & await helpers on failure/interrupt!)
+        boolean interrupted = false;
         try {
-            helpersDone.await();
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
+            workerTask.run();
+        } catch (Throwable t) {
+            workerError.compareAndSet(null, t);
+            stopFlag.set(true);
+        } finally {
+            try {
+                helpersDone.await();
+            } catch (InterruptedException ie) {
+                stopFlag.set(true);
+                interrupted = true;
+                Thread.currentThread().interrupt();
+            }
         }
 
         engine.statDecisions += sumNodes.get();
@@ -386,7 +398,7 @@ final class LookaheadSolver {
             writeModelToEngine(satVal);
             return CdclEngine.STATUS_SAT;
         }
-        if (fallbackRef.get()) return STATUS_FALLBACK;
+        if (workerError.get() != null || interrupted || fallbackRef.get()) return STATUS_FALLBACK;
         if (timeoutRef.get()) return CdclEngine.STATUS_TIMEOUT;
         engine.inconsistent = true;
         return CdclEngine.STATUS_UNSAT;

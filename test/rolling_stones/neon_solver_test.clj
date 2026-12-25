@@ -8,10 +8,11 @@
             [rolling-stones.fd :as fd]
             [rolling-stones.bv :as bv])
   (:import [clojure.lang ExceptionInfo]
+           [java.math BigInteger]
            [java.util Random]
-           [org.sat4j.core VecInt]
+           [org.sat4j.core Vec VecInt]
            [org.sat4j.minisat SolverFactory]
-           [rolling_stones.solver IntClauseStore NeonSolver]))
+           [rolling_stones.solver CdclEngine IntClauseStore NeonSolver]))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic PRNG helpers
@@ -624,3 +625,227 @@
         (is (some? res))
         (let [decoded (#'bv/decode-bv-solution compiled (:model res))]
           (is (= target (hash-3r-clj (:x decoded) w))))))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Audit 2.0.2 regression tests (large-XOR fallback, unbudgeted :threads/
+;;     Bitslice engagement, worker interrupt safety, minClear, PB cascade)
+;; ---------------------------------------------------------------------------
+
+(deftest audit-202-regression-test
+  (testing "Audit #0: >4096-column explicit XOR CNF fallback never aliases later external variables"
+    (let [n 5000
+          nx 150
+          plen 200
+          rng (Random. 42)
+          s (NeonSolver.)
+          a (vec (repeatedly (inc n) #(.nextBoolean rng)))
+          ;; Deterministic Fisher-Yates subset selection using rng
+          pool (int-array (range 1 (inc n)))
+          xors (vec (for [_ (range nx)]
+                      (do
+                        (dotimes [i plen]
+                          (let [j (+ i (.nextInt rng (- n i)))
+                                tmp (aget pool i)]
+                            (aset pool i (aget pool j))
+                            (aset pool j tmp)))
+                        (vec (for [i (range plen)] (aget pool i))))))]
+      (.newVar s n)
+      (doseq [vars xors]
+        (let [even? (not (odd? (count (filter a vars))))]
+          (.addParity s (VecInt. (int-array vars)) even?)))
+      ;; First solve triggers >4096-column CNF fallback & allocates ~30k internal aux vars
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      ;; Now add unit clauses for ALL 1..5000 (including variables unseen before fallback!)
+      (doseq [v (range 1 (inc n))]
+        (.addClause s (VecInt. (int-array [(if (a v) v (- v))]))))
+      ;; Also allocate a brand-new external variable after fallback via nextFreeVarId
+      (let [extra (.nextFreeVarId s true)]
+        (.addClause s (VecInt. (int-array [extra])))
+        (is (true? (.isSatisfiable s)))
+        (is (true? (.verifyCurrentModel s)))
+        (let [m (vec (.model s))]
+          (is (= (inc n) (count m)))
+          (is (= (vec (range 1 (+ n 2))) (mapv #(Math/abs (int %)) m)))
+          (is (every? (fn [v] (= (a v) (.model s v))) (range 1 (inc n))))
+          (is (true? (.model s extra)))))))
+
+  (testing "Audit #0b: >4096-column XOR CNF fallback folds pre-assigned level-0 units in final binary pair"
+    ;; Force >4096 columns with simple 3-var parities, plus a parity whose last var is fixed at level 0
+    ;; before isSatisfiable() triggers encodeXorToCnf.
+    (let [make-solver
+          (fn [force-conflict?]
+            (let [s (NeonSolver.)]
+              (.newVar s 4200)
+              ;; 1400 disjoint 3-var parities covering 4200 columns (> 4096 threshold)
+              (dotimes [k 1400]
+                (let [b (+ 1 (* 3 k))]
+                  (.addParity s (VecInt. (int-array [b (inc b) (+ b 2)])) true)))
+              ;; Fix v1=true, v2=true, and v3=(true if conflict else false) at level 0 BEFORE solve!
+              (.addClause s (VecInt. (int-array [1])))
+              (.addClause s (VecInt. (int-array [2])))
+              (.addClause s (VecInt. (int-array [(if force-conflict? 3 -3)])))
+              s))]
+      (let [s-sat (make-solver false)]
+        (is (true? (.isSatisfiable s-sat)))
+        (is (true? (.verifyCurrentModel s-sat))))
+      (let [s-unsat (make-solver true)]
+        (is (false? (.isSatisfiable s-unsat))))))
+
+  (testing "Audit #1: BitsliceCircuitSolver and :threads engage when NO :timeout is provided"
+    ;; 1a. NeonSolver treats Integer/MAX_VALUE conflict sentinel as unlimited, AND
+    ;;     pb/solve-ir with no :timeout leaves hasConflictLimit = false with :threads > 1!
+    (let [ns (NeonSolver.)
+          f-hcl (doto (.getDeclaredField CdclEngine "hasConflictLimit") (.setAccessible true))
+          slot (volatile! nil)]
+      (.addClause ns (VecInt. (int-array [1 2])))
+      (.setTimeoutOnConflicts ns Integer/MAX_VALUE)
+      (is (true? (.isSatisfiable ns)))
+      (is (false? (.getBoolean f-hcl (.getEngine ns))))
+      (let [res (pb/solve-ir {:unsat? false :num-vars 2 :clauses [[1 2]] :cards [] :pbs []}
+                             {:solver :neon :threads 4 :rolling-stones.pb/report-solver slot})]
+        (is (some? res))
+        (is (instance? NeonSolver @slot))
+        (is (= 4 (.getThreads ^NeonSolver @slot)))
+        (is (false? (.getBoolean f-hcl (.getEngine ^NeonSolver @slot))))))
+    ;; 1b. BitsliceCircuitSolver engages at ~128 conflicts on 16-bit ARX with NO :timeout!
+    (let [arx-round-clj (fn [x w k1 k2 r1 r2]
+                          (let [mask (dec (bit-shift-left 1 w))
+                                a (bit-and (+ x (bit-and (bit-xor (bit-shift-left x 1) k1) mask)) mask)
+                                b (bit-and (bit-or (bit-shift-left a r1) (unsigned-bit-shift-right a (- w r1))) mask)]
+                            (bit-and (+ (bit-xor b (unsigned-bit-shift-right b r2)) k2) mask)))
+          hash-3r-clj (fn [x w]
+                        (let [mask (dec (bit-shift-left 1 w))
+                              r1 (arx-round-clj x w 0x5A3C1 0x1F2E3 3 5)
+                              r2 (arx-round-clj (bit-and (+ r1 x) mask) w 0x3C5A7 0x9B7D1 7 4)
+                              r3 (arx-round-clj (bit-and (bit-xor r2 x) mask) w 0x71D3B 0x4E8A5 5 6)]
+                          (bit-and (+ r3 (bit-xor r1 r2)) mask)))
+          arx-round-bv (fn [x w k1 k2 r1 r2]
+                         (let [a (bv/+ x (bv/xor (bv/shl x 1) (bv/const k1 w)))
+                               b (bv/rol a r1)]
+                           (bv/+ (bv/xor b (bv/shr b r2)) (bv/const k2 w))))
+          hash-3r-bv (fn [x w]
+                       (let [r1 (arx-round-bv x w 0x5A3C1 0x1F2E3 3 5)
+                             r2 (arx-round-bv (bv/+ r1 x) w 0x3C5A7 0x9B7D1 7 4)
+                             r3 (arx-round-bv (bv/xor r2 x) w 0x71D3B 0x4E8A5 5 6)]
+                         (bv/+ r3 (bv/xor r1 r2))))
+          w 16
+          target (hash-3r-clj 0xCAFE w)
+          model [(bv/in :x w) (bv/= (hash-3r-bv :x w) target)]
+          rep (bv/solve model {:solver :neon :return :solution-report})
+          rep-mt (bv/solve model {:solver :neon :threads 4 :return :solution-report})]
+      (is (= :sat (:status rep)))
+      (is (= target (hash-3r-clj (:x (:solution rep)) w)))
+      ;; Without fix #1, this took ~11,600 conflicts; with Bitslice engaged it stops right after 128 warmup conflicts
+      (is (< (:conflicts (:stats rep)) 500))
+      (is (= :sat (:status rep-mt)))
+      (is (= target (hash-3r-clj (:x (:solution rep-mt)) w)))
+      (is (< (:conflicts (:stats rep-mt)) 500))))
+
+  (testing "Audit #2: Interrupted thread on parallel Bitslice never produces false UNSAT"
+    (let [arx-round-clj (fn [x w k1 k2 r1 r2]
+                          (let [mask (dec (bit-shift-left 1 w))
+                                a (bit-and (+ x (bit-and (bit-xor (bit-shift-left x 1) k1) mask)) mask)
+                                b (bit-and (bit-or (bit-shift-left a r1) (unsigned-bit-shift-right a (- w r1))) mask)]
+                            (bit-and (+ (bit-xor b (unsigned-bit-shift-right b r2)) k2) mask)))
+          hash-3r-clj (fn [x w]
+                        (let [mask (dec (bit-shift-left 1 w))
+                              r1 (arx-round-clj x w 0x5A3C1 0x1F2E3 3 5)
+                              r2 (arx-round-clj (bit-and (+ r1 x) mask) w 0x3C5A7 0x9B7D1 7 4)
+                              r3 (arx-round-clj (bit-and (bit-xor r2 x) mask) w 0x71D3B 0x4E8A5 5 6)]
+                          (bit-and (+ r3 (bit-xor r1 r2)) mask)))
+          arx-round-bv (fn [x w k1 k2 r1 r2]
+                         (let [a (bv/+ x (bv/xor (bv/shl x 1) (bv/const k1 w)))
+                               b (bv/rol a r1)]
+                           (bv/+ (bv/xor b (bv/shr b r2)) (bv/const k2 w))))
+          hash-3r-bv (fn [x w]
+                       (let [r1 (arx-round-bv x w 0x5A3C1 0x1F2E3 3 5)
+                             r2 (arx-round-bv (bv/+ r1 x) w 0x3C5A7 0x9B7D1 7 4)
+                             r3 (arx-round-bv (bv/xor r2 x) w 0x71D3B 0x4E8A5 5 6)]
+                         (bv/+ r3 (bv/xor r1 r2))))
+          w 16
+          target (hash-3r-clj 0xCAFE w)
+          model [(bv/in :x w) (bv/= (hash-3r-bv :x w) target)]]
+      (try
+        (.interrupt (Thread/currentThread))
+        (let [sol (bv/solve model {:solver :neon :threads 4})]
+          (is (some? sol))
+          (is (= target (hash-3r-clj (:x sol) w))))
+        (finally
+          (Thread/interrupted)))))
+
+  (testing "Audit #12: Duplicate binary clauses (>32) never overflow minClear in analyze()"
+    ;; 12-variable pigeonhole-like UNSAT + SAT formulas flooded with 60 duplicate copies of each binary clause
+    (let [p-var (fn [p h] (+ 1 (* p 3) h)) ; 4 pigeons x 3 holes = 12 vars (minClear init len = 32)
+          al1 (vec (for [p (range 4)] (vec (for [h (range 3)] (p-var p h)))))
+          dups (vec (for [h (range 3)
+                          p1 (range 4)
+                          p2 (range (inc p1) 4)
+                          _ (range 60)]
+                      [(- (p-var p1 h)) (- (p-var p2 h))]))
+          unsat-cnf (into al1 dups)
+          sat-cnf (into (subvec al1 0 3) dups)]
+      (is (nil? (core/solve unsat-cnf {:solver :neon})))
+      (let [sol (core/solve sat-cnf {:solver :neon})]
+        (is (some? sol))
+        (is (verify-int-cnf sat-cnf sol)))))
+
+  (testing "Audit #13: Deep cascading level-0 propagation in addPBLong and addPBBig is iterative (no StackOverflowError)"
+    ;; Chain of m = 2500 pairs (x_{2i}, x_{2i+1}) with (~x_{2i} | ~x_{2i+1}).
+    ;; PB: sum_i (10 * x_{2i} + 9 * x_{2i+1}) >= 10 * m - 1  (slack = 9m + 1? Wait: wsum = 19m)
+    ;; Make slack = 9 initially by setting rhs = 19*m - 9? No: make coefficients descend slightly
+    ;; so each step forces ONLY x_{2i}, which via binary (~x_{2i} | ~x_{2i+1}) falsifies x_{2i+1}
+    ;; (dropping slack by c_{2i+1}), which then forces x_{2(i+1)} on the next iteration!
+    (let [m 1500
+          ;; At step i (0..m-1): x_{2i} has coeff (2*(m-i)+1), x_{2i+1} has coeff 2;
+          ;; slack starts at 2*m, so initially ONLY x_0 (coeff 2m+1 > 2m) is forced!
+          ;; Assigning x_0=1 forces x_1=0 via (~x_0 | ~x_1), reducing slack by 2 -> 2m-2,
+          ;; so next iteration ONLY x_2 (coeff 2m-1 > 2m-2) is forced, etc. (m = 1500 iterations!)
+          ns (NeonSolver.)
+          nvars (* 2 m)
+          lits (int-array nvars)
+          coeffs (long-array nvars)]
+      (.newVar ns nvars)
+      (dotimes [i m]
+        (let [a (+ 1 (* 2 i))
+              b (+ 2 (* 2 i))]
+          (.addClause ns (VecInt. (int-array [(- a) (- b)])))
+          (aset lits (* 2 i) a)
+          (aset coeffs (* 2 i) (long (+ 1 (* 2 (- m i)))))
+          (aset lits (inc (* 2 i)) b)
+          (aset coeffs (inc (* 2 i)) 2)))
+      (let [wsum (areduce coeffs i acc 0 (+ acc (aget coeffs i)))
+            rhs (- wsum (* 2 m))]
+        (.addPBAtLeastLong ns lits coeffs nvars rhs)
+        (is (true? (.isSatisfiable ns)))
+        (is (true? (.verifyCurrentModel ns)))
+        (dotimes [i m]
+          (is (true? (.model ns (+ 1 (* 2 i)))))
+          (is (false? (.model ns (+ 2 (* 2 i))))))))
+
+    ;; Same cascade in addPBBigInternal with >64-bit coefficients (coprime extra term prevents GCD downgrade!)
+    (let [m 400
+          scale (.shiftLeft BigInteger/ONE 70)
+          ns (NeonSolver.)
+          nvars (inc (* 2 m))
+          lits (int-array nvars)
+          coeffs (make-array BigInteger nvars)]
+      (.newVar ns nvars)
+      (dotimes [i m]
+        (let [a (+ 1 (* 2 i))
+              b (+ 2 (* 2 i))]
+          (.addClause ns (VecInt. (int-array [(- a) (- b)])))
+          (aset lits (* 2 i) a)
+          (aset coeffs (* 2 i) (.multiply scale (BigInteger/valueOf (long (+ 1 (* 2 (- m i)))))))
+          (aset lits (inc (* 2 i)) b)
+          (aset coeffs (inc (* 2 i)) (.multiply scale (BigInteger/valueOf 2)))))
+      (aset lits (* 2 m) nvars)
+      (aset coeffs (* 2 m) BigInteger/ONE)
+      (let [wsum (reduce #(.add ^BigInteger %1 ^BigInteger %2) BigInteger/ZERO coeffs)
+            rhs (.subtract wsum (.multiply scale (BigInteger/valueOf (long (* 2 m)))))]
+        (.addAtLeast ns (VecInt. lits) (Vec. coeffs) rhs)
+        (is (true? (.isSatisfiable ns)))
+        (is (true? (.verifyCurrentModel ns)))
+        (dotimes [i m]
+          (is (true? (.model ns (+ 1 (* 2 i)))))
+          (is (false? (.model ns (+ 2 (* 2 i))))))))))

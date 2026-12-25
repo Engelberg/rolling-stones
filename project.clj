@@ -1,5 +1,5 @@
 (defproject rolling-stones "2.0.2"
-  :description "rolling-stones is a Clojure interface to the Sat4j satisfaction solver"
+  :description "rolling-stones is a Clojure interface for satisfaction and constraint solving"
   :url "https://github.com/Engelberg/rolling-stones"
   :license {:name "Eclipse Public License"
             :url "http://www.eclipse.org/legal/epl-v10.html"}

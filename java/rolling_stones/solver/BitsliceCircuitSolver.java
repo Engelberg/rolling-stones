@@ -137,6 +137,7 @@ final class BitsliceCircuitSolver {
             final AtomicBoolean stopFlag = new AtomicBoolean(false);
             final AtomicBoolean timeoutFlag = new AtomicBoolean(false);
             final AtomicReference<long[]> winnerRef = new AtomicReference<>(null);
+            final AtomicReference<Throwable> workerError = new AtomicReference<>(null);
             final CountDownLatch helpersDone = new CountDownLatch(nWorkers - 1);
 
             final Runnable task = new Runnable() {
@@ -177,23 +178,38 @@ final class BitsliceCircuitSolver {
                     public void run() {
                         try {
                             task.run();
+                        } catch (Throwable t) {
+                            workerError.compareAndSet(null, t);
+                            stopFlag.set(true);
                         } finally {
                             helpersDone.countDown();
                         }
                     }
                 });
             }
-            task.run();
+            boolean interrupted = false;
             try {
-                helpersDone.await();
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
+                task.run();
+            } catch (Throwable t) {
+                workerError.compareAndSet(null, t);
+                stopFlag.set(true);
+            } finally {
+                try {
+                    helpersDone.await();
+                } catch (InterruptedException ie) {
+                    stopFlag.set(true);
+                    interrupted = true;
+                    Thread.currentThread().interrupt();
+                }
             }
 
             long[] win = winnerRef.get();
             if (win != null) {
                 winBatch = win[0];
                 winLane = (int) win[1];
+            } else if (workerError.get() != null || interrupted) {
+                // Incomplete sweep (worker failure or thread interruption): never claim UNSAT!
+                return STATUS_FALLBACK;
             } else if (timeoutFlag.get()) {
                 timedOut = true;
             }

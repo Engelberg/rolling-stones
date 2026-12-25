@@ -246,6 +246,7 @@ When using the default `:neon` backend, you can opt into multicore solving via t
 
 **How it works and caveats:**
 - **Zero overhead on fast problems:** Solving always starts single-threaded and only engages worker threads once a search gets hard — parallel cube-and-conquer Lookahead on random/combinatorial search trees (after Lookahead engages at 250 conflicts) and a cooperative CDCL portfolio sharing unit clauses and short learned clauses across diverse search configurations (after 500 conflicts; skipped when GF(2) XOR reasoning is active).
+- **Memory usage:** Parallel Lookahead and bitsliced circuit workers share the compiled formula read-only, while the cooperative CDCL portfolio snapshots the solver state per worker (capped at 6 workers), which increases heap usage proportionally on large, hard problems.
 - **`:neon` only:** `:threads` is ignored when `:solver :sat4j` or a custom `:solver-fn` is used.
 - **Deterministic conflict budgets:** Automatically falls back to single-threaded execution when `:timeout-on-conflicts` is set.
 - **Sessions & JVM shutdown:** Like `:solver`, set `:threads` on `open-session` (not `query-session` or `backbone-session`). Worker threads run in a shared daemon pool and will not prevent JVM shutdown. Because parallel workers race concurrently, a satisfiable problem with multiple solutions may return different valid solutions across runs.
@@ -267,6 +268,8 @@ Additional supported values for `:strategy` in sat4j:
 - `:rsat-learned` — Combines RSAT phase saving with `:last-learned` on conflict clauses.
 - `:auto-erase` — Phase caching that periodically erases saved phases to avoid getting stuck in a poor region of the search space.
 - Any `org.sat4j.minisat.core.IPhaseSelectionStrategy` instance for custom Java strategies.
+
+When using `:solver :neon`, these Sat4j-only strategies (and custom `IPhaseSelectionStrategy` instances) are accepted for compatibility and fall back to `:neon`'s default adaptive phase saving.
 
 In practice, you can leave `:strategy` unset for most problems — reach for `:random` when you want solution diversity, or experiment with alternative strategies when tuning a particularly tough search problem.
 

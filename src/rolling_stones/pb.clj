@@ -381,7 +381,7 @@
   nil)
 
 (defn- init-solver-timeout! [^ISolver solver budget]
-  (when-not budget
+  (when (and (not budget) (not (instance? NeonSolver solver)))
     (.setTimeoutOnConflicts solver Integer/MAX_VALUE)))
 
 (defn- apply-remaining-timeout!

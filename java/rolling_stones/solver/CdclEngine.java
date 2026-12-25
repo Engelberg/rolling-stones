@@ -1345,10 +1345,14 @@ public final class CdclEngine {
     // Returns false if immediately UNSAT at level 0.
     // -----------------------------------------------------------------------
 
-    int allocInternalAuxVar() {
+    int allocVar() {
         int v = numVars + 1;
         ensureVars(v);
         return v;
+    }
+
+    int allocInternalAuxVar() {
+        return allocVar();
     }
 
     public boolean addParity(int[] rawLits, int rawLen, boolean even) {
@@ -1586,6 +1590,7 @@ public final class CdclEngine {
     }
 
     private boolean addPBLongInternal(int[] rawLits, long[] rawCoeffs, int rawLen, long rhs) {
+      while (true) {
         // Combine terms on identical variables using BigInteger only if overflow threatens
         // First pass: check max sum of abs coeffs to ensure safe long arithmetic
         long absSum = 0;
@@ -1755,8 +1760,11 @@ public final class CdclEngine {
         }
         if (propagatedUnit) {
             if (propagate() != 0) { inconsistent = true; return false; }
-            // Re-normalize with newly assigned level-0 literals
-            return addPBLongInternal(sl, sc, m, rhs);
+            // Iteratively re-normalize with newly assigned level-0 literals (O(1) stack)
+            rawLits = sl;
+            rawCoeffs = sc;
+            rawLen = m;
+            continue;
         }
 
         int pid = pbs.size();
@@ -1771,6 +1779,7 @@ public final class CdclEngine {
             addPbWatch(sl[i] ^ 1, pid, sc[i]);
         }
         return true;
+      }
     }
 
     public boolean addPBBig(int[] rawLits, BigInteger[] rawCoeffs, int rawLen, BigInteger rhs) {
@@ -1783,6 +1792,7 @@ public final class CdclEngine {
     }
 
     private boolean addPBBigInternal(int[] rawLits, BigInteger[] rawCoeffs, int rawLen, BigInteger rhs) {
+      while (true) {
         java.util.HashMap<Integer, BigInteger> acc = new java.util.HashMap<>(rawLen * 2);
         for (int i = 0; i < rawLen; i++) {
             BigInteger c = rawCoeffs[i];
@@ -1858,7 +1868,10 @@ public final class CdclEngine {
         }
         if (propagatedUnit) {
             if (propagate() != 0) { inconsistent = true; return false; }
-            return addPBBigInternal(sl, sc, m, rhs);
+            rawLits = sl;
+            rawCoeffs = sc;
+            rawLen = m;
+            continue;
         }
 
         int bpid = bigPbs.size();
@@ -1866,6 +1879,7 @@ public final class CdclEngine {
         hasBigPB = true;
         for (int i = 0; i < m; i++) addBigPbWatch(sl[i] ^ 1, bpid, i);
         return true;
+      }
     }
 
     private static long gcdLong(long a, long b) {
@@ -2627,9 +2641,12 @@ public final class CdclEngine {
                     int target = bw[i] ^ 1; // literal to remove if present in learned[1..]
                     int tv = target >>> 1;
                     if (seen[tv]) {
-                        // Verify exact polarity match and mark
-                        minCache[tv] = (byte) ((target & 1) + 1); // 1 for pos, 2 for neg
-                        minClear[removed++] = tv;
+                        // Use 2-bit polarity mask (1=pos, 2=neg, 3=both) and push tv onto minClear at most once
+                        // so duplicate binary clauses in binWatches[p] can never overflow minClear!
+                        if (minCache[tv] == 0) {
+                            minClear[removed++] = tv;
+                        }
+                        minCache[tv] |= (byte) (1 << (target & 1));
                     }
                 }
                 if (removed > 0) {
@@ -2637,7 +2654,7 @@ public final class CdclEngine {
                     for (int i = 1; i < learnedLen; i++) {
                         int l = learnedBuf[i];
                         int v = l >>> 1;
-                        if (minCache[v] == (byte) ((l & 1) + 1)) {
+                        if ((minCache[v] & (1 << (l & 1))) != 0) {
                             continue; // eliminated by binary resolution with (uipLit | ~l)!
                         }
                         learnedBuf[w++] = l;
