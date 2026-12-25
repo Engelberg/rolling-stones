@@ -174,13 +174,13 @@ When solving with `:minimize` or `:maximize`, `:opt-strategy` controls how the s
 (fd/solve constraints {:minimize cost-expr :opt-strategy :binary})
 ```
 
-- **`:auto`** *(default)* � Picks automatically:
+- **`:auto`** *(default)* — Picks automatically:
   1. **Pure-SAT single-variable optimization** (`:sat-order` or `:sat-binary` in `fd/stats`) when optimizing a single `:order` or `:binary` FD variable on a PB-free model (using assumption-based binary search for `:order`, and on `:neon` native MSB-to-LSB lexicographic bit optimization for `:binary` and bitvector objectives).
   2. **Automatic PB optimization** for general weighted or multi-term objectives:
      - On **`:neon`**, automatically selects among lexicographic bit optimization (for power-of-2 weights), core-guided OLL (for sparse low-weight objectives when `:allow-suboptimal?` is false), binary PB search (wider spans), and linear PB search (narrow spans).
      - On **`:sat4j`**, uses **binary PB search** (`:pb-binary`) when the objective's weight span is `> 64`, and **linear PB search** (`:pb-linear`) when the span is `<= 64`.
-- **`:binary`** � Assumption-guarded binary search over the objective range ($O(\log \text{span})$ solver calls, or lexicographic bit search on `:neon` for power-of-2 objectives). Typically much faster than `:linear` when the objective spans hundreds or thousands of values.
-- **`:linear`** � Linear descending/ascending search (each step demands a strictly better objective than the previous incumbent, using `:neon`'s native PB loop or Sat4j's `PseudoOptDecorator`). Can outperform `:binary` when the objective has a narrow span or improves in large jumps, and pairs well with `:allow-suboptimal? true` when you want monotonically improving incumbents under a timeout.
+- **`:binary`** — Assumption-guarded binary search over the objective range ($O(\log \text{span})$ solver calls, or lexicographic bit search on `:neon` for power-of-2 objectives). Typically much faster than `:linear` when the objective spans hundreds or thousands of values.
+- **`:linear`** — Linear descending/ascending search (each step demands a strictly better objective than the previous incumbent, using `:neon`'s native PB loop or Sat4j's `PseudoOptDecorator`). Can outperform `:binary` when the objective has a narrow span or improves in large jumps, and pairs well with `:allow-suboptimal? true` when you want monotonically improving incumbents under a timeout.
 
 ---
 
@@ -226,6 +226,29 @@ You can also change the default backend dynamically for a block of code by bindi
 ```
 
 The active backend is reported under `:engine` (`:neon`, `:sat4j`, or `:custom`) in solution metadata, `stats`, and `:solution-report` maps (while `:solver` continues to report the problem class `:sat`, `:pb`, `:custom`, or `:unsat`). `:solver` cannot be combined with a custom `:solver-fn`.
+
+### Parallel Solving (`:threads`)
+
+When using the default `:neon` backend, you can opt into multicore solving via the `:threads` option on any `solve`, `solutions`, `backbone`, or `open-session` call:
+
+- **`1`** *(default when omitted or `nil`)* — Single-threaded solving.
+- **Positive integer `N`** (e.g., `2`, `4`, `8`) — Uses up to `N` worker threads (clamped to `1..16`).
+- **`:auto`** — Automatically selects `min(8, availableProcessors)`.
+
+```clojure
+;; Let :neon use up to min(8, CPU cores) on hard solves
+(fd/solve constraints {:threads :auto})
+
+;; Cap concurrency at 4 threads for an incremental session
+(with-open [s (sat/open-session fd/solve constraints {:threads 4})]
+  (sat/query-session s [(fd/= :x 1)]))
+```
+
+**How it works and caveats:**
+- **Zero overhead on fast problems:** Solving always starts single-threaded and only engages worker threads once a search gets hard — parallel cube-and-conquer Lookahead on random/combinatorial search trees (after Lookahead engages at 250 conflicts) and a cooperative CDCL portfolio sharing unit clauses and short learned clauses across diverse search configurations (after 500 conflicts; skipped when GF(2) XOR reasoning is active).
+- **`:neon` only:** `:threads` is ignored when `:solver :sat4j` or a custom `:solver-fn` is used.
+- **Deterministic conflict budgets:** Automatically falls back to single-threaded execution when `:timeout-on-conflicts` is set.
+- **Sessions & JVM shutdown:** Like `:solver`, set `:threads` on `open-session` (not `query-session` or `backbone-session`). Worker threads run in a shared daemon pool and will not prevent JVM shutdown. Because parallel workers race concurrently, a satisfiable problem with multiple solutions may return different valid solutions across runs.
 
 ---
 
@@ -315,7 +338,7 @@ Similarly, the `query-session` function lives in the core namespace. This works 
 
 Each query uses only its own assumptions. In the example, the second query can set `:b` to 1 because the first query's restriction on `:a` has expired. Supply a sequence or set of conditions that must all hold.
 
-Set `:solver`, `:strategy`, `:solver-fn` and, for FD, `:graph-encoding` if you wish when opening the session. Supply `:timeout` or `:timeout-on-conflicts` and an optional `:timeout-atom` on each query. In addition to saving time by retaining the compiled state of the model, the solver can also reuse learned clauses and valid graph cuts which may save time as well on repeated queries. `(sat/stats session)` returns cached compilation statistics for the session. Search counters in the report and solution metadata cover just that call, including any graph refinements and proof checks.
+Set `:solver`, `:threads`, `:strategy`, `:solver-fn` and, for FD, `:graph-encoding` if you wish when opening the session. Supply `:timeout` or `:timeout-on-conflicts` and an optional `:timeout-atom` on each query. In addition to saving time by retaining the compiled state of the model, the solver can also reuse learned clauses and valid graph cuts which may save time as well on repeated queries. `(sat/stats session)` returns cached compilation statistics for the session. Search counters in the report and solution metadata cover just that call, including any graph refinements and proof checks.
 
 It is good practice to use open-session within `with-open` to make sure the session is appropriately released. Sessions do not support optimization (:minimize/:maximize) or the ability to generate more than one solution.
 

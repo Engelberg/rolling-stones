@@ -86,7 +86,7 @@ The high bit is always set, so `:x` can range from 8 through 15. The backbone cl
 
 ### Optimization & Enumerating Solutions
 
-Both `bv/solve` and `bv/solutions` accept the same options map as `fd/solve` (`:minimize`, `:maximize`, `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:allow-suboptimal?`, [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver), `:strategy`, `:solver-fn`). When `:minimize` or `:maximize` is passed to `bv/solutions`, it lazily enumerates all distinct optimal solutions:
+Both `bv/solve` and `bv/solutions` accept the same options map as `fd/solve` (`:minimize`, `:maximize`, `:timeout`, `:timeout-on-conflicts`, `:timeout-atom`, `:allow-suboptimal?`, [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver), [`:threads`](AdvancedTopicsTuningDebugging.md#parallel-solving-threads), `:strategy`, `:solver-fn`). When `:minimize` or `:maximize` is passed to `bv/solutions`, it lazily enumerates all distinct optimal solutions:
 
 ```clojure
 ;; 4-bit x, y <= 5 with x + y = 5; find all pairs maximizing (x XOR y)
