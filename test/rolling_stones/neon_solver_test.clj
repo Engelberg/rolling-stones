@@ -502,4 +502,9 @@
           s2 (set (fd/solutions m {:solver :neon}))]
       (is (= 0 (:aux-sat-vars st)))
       (is (= s1 s2))
-      (is (= 6 (count s2))))))
+      (is (= 6 (count s2)))))
+
+  (testing ":strategy :random yields varied solutions across separate standalone :neon solve calls"
+    (let [model [(OR :v0 :v1 :v2 :v3 :v4 :v5 :v6 :v7 :v8 :v9 :v10 :v11)]
+          sols (set (repeatedly 10 #(core/solve-symbolic-formula model {:solver :neon :strategy :random})))]
+      (is (> (count sols) 1)))))

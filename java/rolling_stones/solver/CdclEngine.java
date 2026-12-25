@@ -266,7 +266,9 @@ public final class CdclEngine {
     // Solver state & configuration
     boolean inconsistent = false;
     int phaseMode = PHASE_AUTO;
-    private final Random rng = new Random(0x9E3779B97F4A7C15L);
+    private static final java.util.concurrent.atomic.AtomicLong RNG_SEED_SEQ =
+            new java.util.concurrent.atomic.AtomicLong(0x9E3779B97F4A7C15L);
+    private final Random rng = new Random(RNG_SEED_SEQ.getAndAdd(0x9E3779B97F4A7C15L));
 
     // Timeout / budget state
     private long deadlineNanos = 0;
