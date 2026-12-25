@@ -401,74 +401,79 @@ final class Preprocessor {
                 assumedLen = match;
             }
 
-            // Temporarily hide cref so it cannot propagate itself!
+            // Temporarily hide cref so it cannot propagate itself (vivifyHiddenCref keeps its watch intact!)
+            e.vivifyHiddenCref = cref;
             e.arena[cref] = hdr0 | 0x80000000;
 
             int newLen = 0;
             boolean satAlready = false;
             boolean shortened = false;
 
-            // Keep already-assumed prefix literals (levels 1..match)
-            for (int k = 0; k < match; k++) {
-                int lit = vivLits[k];
-                if (e.level[lit >>> 1] == 0 && e.val[lit] < 0) {
-                    shortened = true; // level-0 false literal dropped!
-                    continue;
-                }
-                if (e.level[lit >>> 1] == 0 && e.val[lit] > 0) {
-                    satAlready = true;
-                    break;
-                }
-                vivLits[newLen++] = lit;
-            }
-
-            if (!satAlready) {
-                for (int k = match; k < clen; k++) {
+            try {
+                // Keep already-assumed prefix literals (levels 1..match)
+                for (int k = 0; k < match; k++) {
                     int lit = vivLits[k];
-                    byte vl = e.val[lit];
-                    if (vl < 0) {
-                        // lit is ALREADY implied FALSE by previous ~vivLits -> DROP lit!
-                        shortened = true;
+                    if (e.level[lit >>> 1] == 0 && e.val[lit] < 0) {
+                        shortened = true; // level-0 false literal dropped!
                         continue;
                     }
-                    if (vl > 0) {
-                        // lit is ALREADY implied TRUE by previous ~vivLits!
-                        if (e.level[lit >>> 1] == 0) {
-                            satAlready = true;
+                    if (e.level[lit >>> 1] == 0 && e.val[lit] > 0) {
+                        satAlready = true;
+                        break;
+                    }
+                    vivLits[newLen++] = lit;
+                }
+
+                if (!satAlready) {
+                    for (int k = match; k < clen; k++) {
+                        int lit = vivLits[k];
+                        byte vl = e.val[lit];
+                        if (vl < 0) {
+                            // lit is ALREADY implied FALSE by previous ~vivLits -> DROP lit!
+                            shortened = true;
+                            continue;
+                        }
+                        if (vl > 0) {
+                            // lit is ALREADY implied TRUE by previous ~vivLits!
+                            if (e.level[lit >>> 1] == 0) {
+                                satAlready = true;
+                                break;
+                            }
+                            // Truncate clause to (vivLits[0..newLen-1] | lit) if strictly shorter!
+                            vivLits[newLen++] = lit;
+                            if (newLen < clen) {
+                                shortened = true;
+                            } else if (learned) {
+                                // Learned clause completely implied -> delete!
+                                satAlready = true;
+                            }
                             break;
                         }
-                        // Truncate clause to (vivLits[0..newLen-1] | lit) if strictly shorter!
+                        // Assume ~lit at next decision level and propagate
+                        int neg = lit ^ 1;
+                        if (assumedLen >= assumed.length) assumed = Arrays.copyOf(assumed, assumed.length * 2);
+                        assumed[assumedLen++] = neg;
+                        e.pushVivifyDecision(neg);
                         vivLits[newLen++] = lit;
-                        if (newLen < clen) {
-                            shortened = true;
-                        } else if (learned) {
-                            // Learned clause completely implied -> delete!
-                            satAlready = true;
-                        }
-                        break;
-                    }
-                    // Assume ~lit at next decision level and propagate
-                    int neg = lit ^ 1;
-                    if (assumedLen >= assumed.length) assumed = Arrays.copyOf(assumed, assumed.length * 2);
-                    assumed[assumedLen++] = neg;
-                    e.pushVivifyDecision(neg);
-                    vivLits[newLen++] = lit;
 
-                    int conflict = e.propagate();
-                    if (conflict != 0) {
-                        // Conflict! The subset (vivLits[0..newLen-1]) is entailed!
-                        if (newLen < clen) {
-                            shortened = true;
+                        int conflict = e.propagate();
+                        if (conflict != 0) {
+                            // Conflict! The subset (vivLits[0..newLen-1]) is entailed!
+                            if (newLen < clen) {
+                                shortened = true;
+                            }
+                            // Pop the conflicting assumption so any reused prefix stays conflict-free with qhead == trailEnd
+                            assumedLen--;
+                            e.backtrack(assumedLen, false);
+                            break;
                         }
-                        // Also drop any assumptions NOT needed for this conflict? Even simpler:
-                        // If conflict happened at depth == 1, the single literal vivLits[0] is a unit!
-                        break;
                     }
                 }
+            } finally {
+                // Restore cref header and clear hidden marker (watch entries remain intact!)
+                e.arena[cref] = hdr0;
+                e.vivifyHiddenCref = -1;
             }
-
-            // Restore cref temporarily (will be replaced if shortened/deleted)
-            e.arena[cref] = hdr0;
 
             if (satAlready) {
                 e.backtrack(0, false);

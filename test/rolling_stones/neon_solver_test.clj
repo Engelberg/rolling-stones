@@ -12,7 +12,7 @@
            [java.util Random]
            [org.sat4j.core Vec VecInt]
            [org.sat4j.minisat SolverFactory]
-           [rolling_stones.solver CdclEngine IntClauseStore NeonSolver]))
+           [rolling_stones.solver CdclEngine CoreGuidedOpt IntClauseStore NeonSolver]))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic PRNG helpers
@@ -848,4 +848,153 @@
         (is (true? (.verifyCurrentModel ns)))
         (dotimes [i m]
           (is (true? (.model ns (+ 1 (* 2 i)))))
-          (is (false? (.model ns (+ 2 (* 2 i))))))))))
+          (is (false? (.model ns (+ 2 (* 2 i)))))))))
+
+  (testing "Audit2 P0: Preprocessor.vivify() preserves live watches on non-shortening rounds (no false SAT!)"
+    ;; 1. Deterministic non-shortening vivify() round: 40 independent positive 3-clauses.
+    ;;    None can be shortened (anyChanged == false -> compactArena() does NOT run).
+    ;;    Before the fix, vivify() stripped watches from every visited clause, allowing
+    ;;    all-false assignments (and explicit falsifying assumptions) to return FALSE SAT!
+    (let [ns (NeonSolver.)
+          eng (.getEngine ns)
+          f-pre (doto (.getDeclaredField CdclEngine "preprocessor") (.setAccessible true))
+          pre (.get f-pre eng)
+          m-viv (doto (.getDeclaredMethod (class pre) "vivify" (into-array Class [])) (.setAccessible true))]
+      (.newVar ns 120)
+      (dotimes [k 40]
+        (let [b (+ 1 (* 3 k))]
+          (.addClause ns (VecInt. (int-array [b (inc b) (+ b 2)])))))
+      ;; Force negative phase bias so any unwatched positive 3-clause is immediately violated!
+      (.setPhaseMode ns CdclEngine/PHASE_NEGATIVE)
+      ;; Run vivify() directly -> 0 clauses shortened, compactArena() skipped
+      (is (true? (.invoke m-viv pre (into-array Object []))))
+      ;; Every clause's watches must still be intact: falsifying any clause via assumptions MUST be UNSAT!
+      (dotimes [k 40]
+        (let [b (+ 1 (* 3 k))]
+          (is (false? (.isSatisfiable ns (VecInt. (int-array [(- b) (- (inc b)) (- (+ b 2))]))))
+              (str "Clause " k " lost its watch during vivify()!"))))
+      ;; Full solve under PHASE_NEGATIVE must still satisfy EVERY original clause!
+      (is (true? (.isSatisfiable ns)))
+      (is (true? (.verifyCurrentModel ns))))
+
+    ;; 2. End-to-end solve exceeding 2,500 conflicts (triggers vivify() naturally inside solveCoreLoop)
+    ;;    on a planted-SAT 400-var 3-SAT instance where verifyCurrentModel() must hold!
+    (let [rng (Random. 103)
+          ;; 400-var planted-SAT 3-SAT above MAX_ACTIVE_VARS=380 (stays in pure CDCL, hits >20k conflicts & 6 vivify rounds!)
+          nvars 400
+          planted (vec (repeatedly (inc nvars) #(.nextBoolean rng)))
+          clauses (vec (repeatedly 1720
+                         (fn []
+                           (loop []
+                             (let [v1 (inc (.nextInt rng nvars))
+                                   v2 (inc (.nextInt rng nvars))
+                                   v3 (inc (.nextInt rng nvars))]
+                               (if (or (= v1 v2) (= v2 v3) (= v1 v3))
+                                 (recur)
+                                 (let [l1 (if (.nextBoolean rng) v1 (- v1))
+                                       l2 (if (.nextBoolean rng) v2 (- v2))
+                                       l3 (if (.nextBoolean rng) v3 (- v3))
+                                       sat? (fn [l] (if (pos? l) (planted l) (not (planted (- l)))))]
+                                   (if (or (sat? l1) (sat? l2) (sat? l3))
+                                     [l1 l2 l3]
+                                     (recur)))))))))
+          ns (NeonSolver.)
+          eng (.getEngine ns)
+          f-pre (doto (.getDeclaredField CdclEngine "preprocessor") (.setAccessible true))
+          pre (.get f-pre eng)
+          f-vr (doto (.getDeclaredField (class pre) "vivifyRounds") (.setAccessible true))]
+      (.newVar ns nvars)
+      (doseq [cl clauses]
+        (.addClause ns (VecInt. (int-array cl))))
+      (is (true? (.isSatisfiable ns)))
+      (is (true? (.verifyCurrentModel ns)))
+      (is (verify-int-cnf clauses (vec (.model ns))))
+      (is (>= (.-statConflicts eng) 2500))
+      (is (pos? (.getInt f-vr pre)))))
+
+  (testing "Audit2 P1: XorEngine.pivotIntoBasis() re-seats watchCol[r] when XOR cancels watchCol[r] != newCol"
+    ;; 1. Deterministic 2-pivot repro where XORing Row 2 into Row 1 cancels watchCol[1] != newCol:
+    ;;    Register order so col(x6) < col(x4): vars [x1=1, x2=2, x3=3, x6=4, x5=5, x4=6]
+    ;;      Row 0: x1 ^ x5 ^ x6 = 0  (cols {0, 3, 4}, basic=x1, watch=x6)
+    ;;      Row 1: x2 ^ x4 ^ x5 = 0  (cols {1, 4, 5}, basic=x2, watch=x5) -> after pivot 1, x5 replaced by {x1,x6}; watch moves to x4!
+    ;;      Row 2: x3 ^ x6 ^ x4 = 1  (cols {2, 3, 5}, basic=x3, watch=x6)
+    ;;    Assign x1=0 (pivots x6 into Row 0 -> XORs Row 0 into Row 2) or assign x1=0, x3=0, x2=0 -> UNSAT!
+    ;;    Verify exact watch invariant (both basicCol & watchCol bits are 1 in mat[r]) and exact propagation!
+    (let [ns (NeonSolver.)
+          eng (.getEngine ns)
+          f-xor (doto (.getDeclaredField CdclEngine "xorEngine") (.setAccessible true))
+          xe (.get f-xor eng)
+          f-mat (doto (.getDeclaredField (class xe) "mat") (.setAccessible true))
+          f-bc  (doto (.getDeclaredField (class xe) "basicCol") (.setAccessible true))
+          f-wc  (doto (.getDeclaredField (class xe) "watchCol") (.setAccessible true))
+          f-nr  (doto (.getDeclaredField (class xe) "numRows") (.setAccessible true))]
+      ;; Vars: 1=x1, 2=x2, 3=x3, 4=x6, 5=x5, 6=x4
+      (.newVar ns 6)
+      (.addParity ns (VecInt. (int-array [1 5 4])) true)  ; x1 ^ x5 ^ x6 = 0
+      (.addParity ns (VecInt. (int-array [2 6 5])) true)  ; x2 ^ x4 ^ x5 = 0
+      (.addParity ns (VecInt. (int-array [3 4 6])) false) ; x3 ^ x6 ^ x4 = 1
+      ;; Note: summing all 3 equations gives x1 ^ x2 ^ x3 = 1!
+      ;; Test all 8 combinations of assumptions on (x1, x2, x3) in any order (triggers 2-step pivoting!)
+      (doseq [s1 [-1 1] s2 [-2 2] s3 [-3 3]]
+        (let [odd-sum? (odd? (count (filter pos? [s1 s2 s3])))
+              sat? (.isSatisfiable ns (VecInt. (int-array [s1 s3 s2])))]
+          (is (= odd-sum? sat?) (str "Parity mismatch on assumptions " [s1 s3 s2]))
+          (when sat?
+            (is (true? (.verifyCurrentModel ns))))
+          ;; Verify every active row maintains basicCol[r] != watchCol[r] and both bits set in mat[r]!
+          (let [nr (.getInt f-nr xe)
+                ^"[[J" mat (.get f-mat xe)
+                ^ints bc (.get f-bc xe)
+                ^ints wc (.get f-wc xe)]
+            (dotimes [r nr]
+              (let [b (aget bc r)]
+                (when (>= b 0)
+                  (let [w (aget wc r)
+                        ^longs row (aget mat r)]
+                    (is (not= b w))
+                    (is (not= 0 (bit-and (aget row (unsigned-bit-shift-right b 6))
+                                         (bit-shift-left 1 (bit-and b 63)))))
+                    (is (not= 0 (bit-and (aget row (unsigned-bit-shift-right w 6))
+                                         (bit-shift-left 1 (bit-and w 63)))))))))))))
+
+    ;; 2. 30-trial differential fuzz of coupled multi-row XOR + 3-CNF formulas vs Sat4j
+    (let [rng (Random. 777)]
+      (dotimes [trial 30]
+        (let [nvars 14
+              xors (vec (for [_ (range 6)]
+                          (let [k (+ 3 (.nextInt rng 4))
+                                vs (vec (take k (distinct (repeatedly 20 #(keyword (str "v" (inc (.nextInt rng nvars))))))))]
+                            [(.nextBoolean rng) vs])))
+              sym-clauses (mapv (fn [cl]
+                                  (apply OR (map (fn [l]
+                                                   (let [k (keyword (str "v" (Math/abs (int l))))]
+                                                     (if (pos? l) k (! k))))
+                                                 cl)))
+                                (gen-random-cnf rng nvars 18 3))
+              model (into sym-clauses
+                          (map (fn [[even? vs]]
+                                 (let [chain (reduce XOR vs)]
+                                   (if even? (! chain) chain)))
+                               xors))
+              r-s4j (core/solve-symbolic-formula model {:solver :sat4j})
+              r-neo (core/solve-symbolic-formula model {:solver :neon})]
+          (is (= (some? r-s4j) (some? r-neo))
+              (str "Coupled XOR+CNF SAT/UNSAT mismatch on trial " trial))
+          (when r-neo
+            (let [tv (core/true-symbolic-variables r-neo)]
+              (is (every? (fn [[want-even? vs]]
+                            (= want-even? (even? (count (filter tv vs)))))
+                          xors)
+                  (str "XOR parity violated on trial " trial))))))))
+
+  (testing "Audit2 P1: CoreGuidedOpt rejects long weightSum overflow and negative coefficients"
+    (let [ns (NeonSolver.)]
+      (.addClause ns (VecInt. (int-array [1 2])))
+      (is (thrown? ArithmeticException
+                   (CoreGuidedOpt/optimize ns (int-array [1 2])
+                                           (long-array [Long/MAX_VALUE 1])
+                                           2 0 0 0 false nil)))
+      (is (thrown? IllegalArgumentException
+                   (CoreGuidedOpt/optimize ns (int-array [1 2])
+                                           (long-array [-5 1])
+                                           2 0 0 0 false nil))))))

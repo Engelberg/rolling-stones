@@ -33,7 +33,8 @@ final class SharedClausePool {
     SharedClausePool(int numVars) {
         int maxLit = 2 * numVars + 2;
         this.unitSeen = new byte[maxLit];
-        this.units = new int[Math.max(16, numVars + 4)];
+        // Full literal capacity so contradictory UNSAT races publishing both v and ~v never drop units
+        this.units = new int[Math.max(16, maxLit)];
     }
 
     /** Order-independent 64-bit hash of a clause's literals for cheap duplicate filtering. */
@@ -86,20 +87,28 @@ final class SharedClausePool {
     /** Publish a short learned binary or glue clause (len 2..10), filtered by dedup table. */
     void publishClause(int[] lits, int len, int workerId) {
         if (len < 2 || len > 10) return;
-        if (!markIfNew(clauseHash(lits, len))) return;
-        // Pack workerId in slot 0 so a worker never re-imports its own clause!
-        int[] packed = new int[len + 1];
-        packed[0] = workerId;
-        System.arraycopy(lits, 0, packed, 1, len);
-        int seq = clauseSeq.getAndIncrement();
-        clauseRing.set(seq & CLAUSE_RING_MASK, packed);
+        long h = clauseHash(lits, len);
+        synchronized (clauseRing) {
+            if (!markIfNew(h)) return;
+            // Pack workerId in slot 0 so a worker never re-imports its own clause!
+            int[] packed = new int[len + 1];
+            packed[0] = workerId;
+            System.arraycopy(lits, 0, packed, 1, len);
+            int seq = clauseSeq.get();
+            clauseRing.set(seq & CLAUSE_RING_MASK, packed);
+            clauseSeq.lazySet(seq + 1);
+        }
     }
 
     void publishBinary(int a, int b, int workerId) {
-        if (!markIfNew(binaryHash(a, b))) return;
-        int[] packed = new int[]{workerId, a, b};
-        int seq = clauseSeq.getAndIncrement();
-        clauseRing.set(seq & CLAUSE_RING_MASK, packed);
+        long h = binaryHash(a, b);
+        synchronized (clauseRing) {
+            if (!markIfNew(h)) return;
+            int[] packed = new int[]{workerId, a, b};
+            int seq = clauseSeq.get();
+            clauseRing.set(seq & CLAUSE_RING_MASK, packed);
+            clauseSeq.lazySet(seq + 1);
+        }
     }
 
     int getUnitCount() {

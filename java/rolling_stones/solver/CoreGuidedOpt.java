@@ -142,8 +142,12 @@ public final class CoreGuidedOpt {
         int[] intLits = new int[len];
         long weightSum = 0;
         for (int i = 0; i < len; i++) {
+            long c = coeffs[i];
+            if (c < 0) {
+                throw new IllegalArgumentException("CoreGuidedOpt requires non-negative coefficients, got: " + c);
+            }
             intLits[i] = solver.registerAndMapLit(extLits[i]);
-            weightSum += coeffs[i];
+            weightSum = Math.addExact(weightSum, c);
         }
 
         if (len == 0) {

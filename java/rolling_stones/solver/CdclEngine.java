@@ -148,7 +148,6 @@ public final class CdclEngine {
         final boolean learned;
         int lbd;
         int used;
-        long slack; // weightSum - rhs - sum(c_i for falsified l_i processed by qhead)
         PBConstr(int[] lits, long[] coeffs, long rhs, long weightSum, boolean learned, int lbd) {
             this.lits = lits;
             this.coeffs = coeffs;
@@ -157,7 +156,6 @@ public final class CdclEngine {
             this.learned = learned;
             this.lbd = lbd;
             this.used = 0;
-            this.slack = weightSum - rhs;
         }
     }
     final ArrayList<PBConstr> pbs = new ArrayList<>();
@@ -323,6 +321,7 @@ public final class CdclEngine {
     final Preprocessor preprocessor = new Preprocessor(this);
     final XorEngine xorEngine = new XorEngine(this);
     final CuttingPlanes cuttingPlanes = new CuttingPlanes(this);
+    int vivifyHiddenCref = -1; // Clause temporarily hidden during vivify() — keep its watch intact!
     boolean lookaheadAttempted = false;
     boolean bitsliceAttempted = false;
     boolean rawTseitinNoCircuit = false;
@@ -1609,11 +1608,9 @@ public final class CdclEngine {
         }
 
         // Accumulate net coefficient per variable (positive = coeff on pos lit)
-        // Use scratch map only over touched vars
+        // Use a clean HashMap only when duplicates exist, or direct scan via seen[]!
         int[] touchedVars = new int[rawLen];
         int touchedLen = 0;
-        long[] varCoeff = new long[rawLen]; // indexed by compact slot? No, use small linear/direct if small
-        // Actually use a clean HashMap only when duplicates exist, or direct scan via seen[]!
         boolean hasDup = false;
         for (int i = 0; i < rawLen; i++) {
             if (rawCoeffs[i] == 0) continue;
@@ -1990,7 +1987,14 @@ public final class CdclEngine {
                         continue;
                     }
                     final int hdr0 = arena[cref];
-                    if (hdr0 < 0) continue; // deleted clause
+                    if (hdr0 < 0) {
+                        if (cref == vivifyHiddenCref) {
+                            wl[out] = blocker;
+                            wl[out + 1] = cref;
+                            out += 2;
+                        }
+                        continue; // deleted or temporarily hidden during vivification
+                    }
 
                     int lit0 = arena[cref + 2];
                     int lit1 = arena[cref + 3];
@@ -3820,6 +3824,7 @@ public final class CdclEngine {
         preprocessor.reset();
         xorEngine.reset();
         cuttingPlanes.reset();
+        vivifyHiddenCref = -1;
         lookaheadAttempted = false;
         bitsliceAttempted = false;
         rawTseitinNoCircuit = false;

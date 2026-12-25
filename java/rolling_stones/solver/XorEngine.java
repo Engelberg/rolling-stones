@@ -325,22 +325,23 @@ final class XorEngine {
                 }
             }
 
-            // Even 3-XOR mask = 0x69 in low byte; Odd 3-XOR mask = 0x96 in high byte
+            // 0x69 in low byte forbids all 4 even-parity assignments => v0 ^ v1 ^ v2 = 1 (rhs = true);
+            // 0x96 in high byte forbids all 4 odd-parity assignments  => v0 ^ v1 ^ v2 = 0 (rhs = false).
             for (int slot = 0; slot < cap; slot++) {
                 int m = masks[slot];
                 if (m == 0) continue;
-                boolean hasEven = (m & 0xFF) == 0x69;
-                boolean hasOdd  = ((m >>> 8) & 0xFF) == 0x96;
-                if (hasEven && hasOdd) {
+                boolean forbidsEven = (m & 0xFF) == 0x69;
+                boolean forbidsOdd  = ((m >>> 8) & 0xFF) == 0x96;
+                if (forbidsEven && forbidsOdd) {
                     e.inconsistent = true;
                     return false;
                 }
-                if (hasEven || hasOdd) {
+                if (forbidsEven || forbidsOdd) {
                     long key = keys[slot] - 1L;
                     int v0 = (int) (key >>> 42);
                     int v1 = (int) ((key >>> 21) & 0x1FFFFFL);
                     int v2 = (int) (key & 0x1FFFFFL);
-                    xors.add(new RawXor(new int[]{v0, v1, v2}, hasEven));
+                    xors.add(new RawXor(new int[]{v0, v1, v2}, forbidsEven));
                 }
             }
         }
@@ -389,16 +390,18 @@ final class XorEngine {
             for (int slot = 0; slot < cap; slot++) {
                 int m = masks[slot];
                 if (m == 0) continue;
-                boolean hasEven = (m & 0xFFFF) == 0x6996;
-                boolean hasOdd  = ((m >>> 16) & 0xFFFF) == 0x9669;
-                if (hasEven && hasOdd) { e.inconsistent = true; return false; }
-                if (hasEven || hasOdd) {
+                // 0x6996 forbids all 8 even-parity 4-tuples => rhs = true (odd);
+                // 0x9669 forbids all 8 odd-parity 4-tuples  => rhs = false (even).
+                boolean forbidsEven = (m & 0xFFFF) == 0x6996;
+                boolean forbidsOdd  = ((m >>> 16) & 0xFFFF) == 0x9669;
+                if (forbidsEven && forbidsOdd) { e.inconsistent = true; return false; }
+                if (forbidsEven || forbidsOdd) {
                     long key = keys[slot];
                     int v0 = (int) ((key >>> 48) & 0xFFFFL);
                     int v1 = (int) ((key >>> 32) & 0xFFFFL);
                     int v2 = (int) ((key >>> 16) & 0xFFFFL);
                     int v3 = (int) (key & 0xFFFFL);
-                    xors.add(new RawXor(new int[]{v0, v1, v2, v3}, hasEven));
+                    xors.add(new RawXor(new int[]{v0, v1, v2, v3}, forbidsEven));
                 }
             }
         }
@@ -979,7 +982,9 @@ final class XorEngine {
                 for (int k = 0; k < numWords; k++) rowR[k] ^= pRow[k];
                 rhs[r] ^= pRhs;
 
-                if (watchCol[r] == newCol) {
+                // Re-seat watchCol[r] whenever rowR ^= pRow cleared its bit (even if watchCol[r] != newCol!)
+                int wcR = watchCol[r];
+                if (wcR == newCol || (rowR[wcR >>> 6] & (1L << (wcR & 63))) == 0L) {
                     int bcR = basicCol[r];
                     int nw = findUnassignedNonBasic(r, bcR);
                     if (nw >= 0) {
