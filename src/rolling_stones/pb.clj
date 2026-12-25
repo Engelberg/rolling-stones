@@ -18,8 +18,8 @@
            [org.sat4j.pb IPBSolver ObjectiveFunction PseudoOptDecorator SolverFactory]
            [org.sat4j.specs ContradictionException ISolver IVec IVecInt TimeoutException]
            [org.sat4j.tools ManyCore]
-           [rolling_stones.sat Not PBConstraint]
-           [rolling_stones.solver CdclEngine CoreGuidedOpt CoreGuidedOpt$LazyCutCallback CoreGuidedOpt$OptResult NeonSolver]))
+           [rolling_stones.sat AuxVar Not PBConstraint]
+           [rolling_stones.solver CdclEngine CoreGuidedOpt CoreGuidedOpt$LazyCutCallback CoreGuidedOpt$OptResult IntClauseStore NeonSolver]))
 
 ;; ---------------------------------------------------------------------------
 ;; Data types
@@ -547,6 +547,8 @@
     :neg :pos
     :both :both))
 
+(def ^:private aux-sentinel (sat/->AuxVar 0))
+
 (defn make-compile-ctx
   "Experimental. Create a fresh compilation context for polarity-aware lowering."
   ([] (make-compile-ctx nil))
@@ -554,6 +556,25 @@
    {:clauses    (volatile! (transient []))
     :cards      (volatile! (transient []))
     :pbs        (volatile! (transient []))
+    :xors       (volatile! (transient []))
+    :unsat?     (volatile! false)
+    :aux-ctr    (volatile! 0)
+    :user-bools (volatile! (transient #{}))
+    :ext        ext}))
+
+(defn make-int-compile-ctx
+  "Experimental. Create an integer-first compilation context writing clauses directly
+   into an IntClauseStore with single-pass variable ID assignment."
+  ([] (make-int-compile-ctx nil))
+  ([ext]
+   {:store      (IntClauseStore. 512)
+    :sym->id    (volatile! (transient {}))
+    :id->sym    (volatile! (transient []))
+    :num-vars   (int-array 1)
+    :scratch    (volatile! (int-array 64))
+    :cards      (volatile! (transient []))
+    :pbs        (volatile! (transient []))
+    :xors       (volatile! (transient []))
     :unsat?     (volatile! false)
     :aux-ctr    (volatile! 0)
     :user-bools (volatile! (transient #{}))
@@ -563,17 +584,60 @@
   "Experimental. Mark the current compilation context as unsatisfiable."
   [ctx]
   (vreset! (:unsat? ctx) true)
+  (when-let [^IntClauseStore st (:store ctx)]
+    (.markUnsat st))
   nil)
 
 (defn ctx-unsat?
   "Experimental. Return whether the compiler has detected a contradiction in this context."
   [ctx]
-  @(:unsat? ctx))
+  (or @(:unsat? ctx)
+      (when-let [^IntClauseStore st (:store ctx)]
+        (.isUnsat st))))
+
+(defn intern-var!
+  "Experimental. Intern a symbolic variable in an integer-first ctx and return its positive int ID."
+  ^long [ctx v]
+  (if (and (instance? AuxVar v) (instance? Integer (.-id ^AuxVar v)))
+    (.longValue ^Integer (.-id ^AuxVar v))
+    (let [ids-vol (:sym->id ctx)
+          ^ITransientMap m @ids-vol
+          existing (.valAt m v)]
+      (if (some? existing)
+        (.longValue ^Number existing)
+        (let [^ints nv (:num-vars ctx)
+              id (unchecked-inc-int (aget nv 0))]
+          (aset nv 0 id)
+          (vreset! ids-vol (assoc! m v id))
+          (vswap! (:id->sym ctx) conj! v)
+          (long id))))))
+
+(defn intern-lit!
+  "Experimental. Intern a symbolic literal (var or Not) in an integer-first ctx and return its signed int ID."
+  ^long [ctx l]
+  (if (instance? Not l)
+    (clojure.core/- (intern-var! ctx (.-literal ^Not l)))
+    (intern-var! ctx l)))
 
 (defn fresh-aux!
   "Experimental. Allocate a fresh auxiliary Boolean variable in this context."
   [ctx]
-  (->AuxVar (vswap! (:aux-ctr ctx) inc)))
+  (if-let [^ints nv (:num-vars ctx)]
+    (let [id (unchecked-inc-int (aget nv 0))
+          aux (->AuxVar (Integer/valueOf id))]
+      (aset nv 0 id)
+      (vswap! (:id->sym ctx) conj! aux)
+      aux)
+    (->AuxVar (vswap! (:aux-ctr ctx) inc))))
+
+(defn fresh-aux-int!
+  "Experimental. Allocate a fresh anonymous auxiliary SAT variable directly as a positive int ID."
+  ^long [ctx]
+  (let [^ints nv (:num-vars ctx)
+        id (unchecked-inc-int (aget nv 0))]
+    (aset nv 0 id)
+    (vswap! (:id->sym ctx) conj! aux-sentinel)
+    (long id)))
 
 (defn record-user-bool!
   "Experimental. Register a user Boolean variable for solution decoding."
@@ -589,6 +653,31 @@
     (and (not= na nb)
          (clojure.core/= (if na (:literal a) a)
                          (if nb (:literal b) b)))))
+
+(defn- emit-clause-int-general! [ctx ^IntClauseStore store lits]
+  (let [s-vol (:scratch ctx)]
+    (loop [ls (seq lits)
+           ^ints buf @s-vol
+           n (int 0)]
+      (if ls
+        (let [l (first ls)]
+          (cond
+            (true? l) nil
+            (false? l) (recur (next ls) buf n)
+            :else
+            (let [il (int (intern-lit! ctx l))
+                  ^ints buf (if (clojure.core/== n (alength buf))
+                              (let [nb (java.util.Arrays/copyOf buf (clojure.core/* 2 (alength buf)))]
+                                (vreset! s-vol nb)
+                                nb)
+                              buf)]
+              (aset buf n il)
+              (recur (next ls) buf (unchecked-inc-int n)))))
+        (if (zero? n)
+          (ctx-unsat! ctx)
+          (do (.addClause store buf n)
+              (when (.isUnsat store)
+                (ctx-unsat! ctx))))))))
 
 (defn- emit-clause-general! [ctx lits]
   (loop [ls (seq lits)
@@ -611,42 +700,97 @@
   "Experimental. Emit a symbolic CNF clause, performing boolean constant folding."
   [ctx lits]
   (when-not @(:unsat? ctx)
-    (if (vector? lits)
-      (case (count lits)
-        0 (ctx-unsat! ctx)
-        1 (let [a (nth lits 0)]
-            (cond
-              (true? a) nil
-              (false? a) (ctx-unsat! ctx)
-              :else (vswap! (:clauses ctx) conj! lits)))
-        2 (let [a (nth lits 0)
-                b (nth lits 1)]
-            (if (or (boolean? a) (boolean? b))
-              (emit-clause-general! ctx lits)
+    (if-let [^IntClauseStore store (:store ctx)]
+      (if (vector? lits)
+        (let [^IPersistentVector v lits]
+          (case (.count v)
+            0 (ctx-unsat! ctx)
+            1 (let [a (.nth v 0)]
+                (cond
+                  (true? a) nil
+                  (false? a) (ctx-unsat! ctx)
+                  :else (.addUnit store (int (intern-lit! ctx a)))))
+            2 (let [a (.nth v 0)
+                    b (.nth v 1)]
+                (if (or (boolean? a) (boolean? b))
+                  (emit-clause-int-general! ctx store lits)
+                  (.addBinary store (int (intern-lit! ctx a)) (int (intern-lit! ctx b)))))
+            3 (let [a (.nth v 0)
+                    b (.nth v 1)
+                    c (.nth v 2)]
+                (if (or (boolean? a) (boolean? b) (boolean? c))
+                  (emit-clause-int-general! ctx store lits)
+                  (.addTernary store
+                               (int (intern-lit! ctx a))
+                               (int (intern-lit! ctx b))
+                               (int (intern-lit! ctx c)))))
+            4 (let [a (.nth v 0)
+                    b (.nth v 1)
+                    c (.nth v 2)
+                    d (.nth v 3)]
+                (if (or (boolean? a) (boolean? b) (boolean? c) (boolean? d))
+                  (emit-clause-int-general! ctx store lits)
+                  (.addQuad store
+                            (int (intern-lit! ctx a))
+                            (int (intern-lit! ctx b))
+                            (int (intern-lit! ctx c))
+                            (int (intern-lit! ctx d)))))
+            (emit-clause-int-general! ctx store lits)))
+        (emit-clause-int-general! ctx store lits))
+      (if (vector? lits)
+        (case (count lits)
+          0 (ctx-unsat! ctx)
+          1 (let [a (nth lits 0)]
               (cond
-                (clojure.core/= a b) (vswap! (:clauses ctx) conj! [a])
-                (complementary-lits? a b) nil
-                :else (vswap! (:clauses ctx) conj! lits))))
-        3 (let [a (nth lits 0)
-                b (nth lits 1)
-                c (nth lits 2)]
-            (if (or (boolean? a) (boolean? b) (boolean? c))
-              (emit-clause-general! ctx lits)
-              (cond
-                (or (complementary-lits? a b)
-                    (complementary-lits? a c)
-                    (complementary-lits? b c)) nil
-                (and (not= a b) (not= a c) (not= b c))
-                (vswap! (:clauses ctx) conj! lits)
-                :else (emit-clause-general! ctx lits))))
-        (emit-clause-general! ctx lits))
-      (emit-clause-general! ctx lits))))
+                (true? a) nil
+                (false? a) (ctx-unsat! ctx)
+                :else (vswap! (:clauses ctx) conj! lits)))
+          2 (let [a (nth lits 0)
+                  b (nth lits 1)]
+              (if (or (boolean? a) (boolean? b))
+                (emit-clause-general! ctx lits)
+                (cond
+                  (clojure.core/= a b) (vswap! (:clauses ctx) conj! [a])
+                  (complementary-lits? a b) nil
+                  :else (vswap! (:clauses ctx) conj! lits))))
+          3 (let [a (nth lits 0)
+                  b (nth lits 1)
+                  c (nth lits 2)]
+              (if (or (boolean? a) (boolean? b) (boolean? c))
+                (emit-clause-general! ctx lits)
+                (cond
+                  (or (complementary-lits? a b)
+                      (complementary-lits? a c)
+                      (complementary-lits? b c)) nil
+                  (and (not= a b) (not= a c) (not= b c))
+                  (vswap! (:clauses ctx) conj! lits)
+                  :else (emit-clause-general! ctx lits))))
+          (emit-clause-general! ctx lits))
+        (emit-clause-general! ctx lits)))))
 
 (defn emit-card!
   "Experimental. Emit a native rolling-stones.core/Constraint over plain symbolic literals."
   [ctx constraint]
   (when-not @(:unsat? ctx)
+    (if (:store ctx)
+      (let [int-lits (mapv #(int (intern-lit! ctx %)) (:literals constraint))]
+        (vswap! (:cards ctx) conj! (assoc constraint :literals int-lits)))
+      (vswap! (:cards ctx) conj! constraint))))
+
+(defn emit-int-card!
+  "Experimental. Emit a native cardinality constraint whose literals are already signed ints."
+  [ctx constraint]
+  (when-not @(:unsat? ctx)
     (vswap! (:cards ctx) conj! constraint)))
+
+(defn emit-xor!
+  "Experimental. Emit a native GF(2) parity constraint: even? true => sum(lits) == 0 mod 2."
+  [ctx even? lits]
+  (when-not @(:unsat? ctx)
+    (if (:store ctx)
+      (let [int-lits (mapv #(int (intern-lit! ctx %)) lits)]
+        (vswap! (:xors ctx) conj! [(boolean even?) int-lits]))
+      (vswap! (:xors ctx) conj! [(boolean even?) (vec lits)]))))
 
 (defn emit-pb-ge!
   "Experimental. Emit a normalized positive-coeff PB inequality {:terms [[coeff lit] ...] :rhs k}."
@@ -665,16 +809,67 @@
         (clojure.core/= k 1) (emit-clause! ctx lits)
         (clojure.core/= k (count lits)) (doseq [l lits] (emit-clause! ctx [l]))
         :else (emit-card! ctx (sat/at-least k lits))))
+    (:store ctx)
+    (let [int-terms (mapv (fn [[c l]] [c (int (intern-lit! ctx l))]) terms)]
+      (vswap! (:pbs ctx) conj! (assoc norm :terms int-terms)))
     (vswap! (:pbs ctx) conj! norm)))
 
 (defn finalize-ctx
   "Experimental. Consume the transient collections in ctx and return the compiled symbolic model."
   [ctx]
-  {:unsat?     @(:unsat? ctx)
-   :clauses    (persistent! @(:clauses ctx))
-   :cards      (persistent! @(:cards ctx))
-   :pbs        (persistent! @(:pbs ctx))
-   :user-bools (persistent! @(:user-bools ctx))})
+  (let [xors (persistent! @(:xors ctx))]
+    (cond-> {:unsat?     @(:unsat? ctx)
+             :clauses    (persistent! @(:clauses ctx))
+             :cards      (persistent! @(:cards ctx))
+             :pbs        (persistent! @(:pbs ctx))
+             :user-bools (persistent! @(:user-bools ctx))}
+      (seq xors) (assoc :xors xors))))
+
+(defn finalize-int-ir
+  "Experimental. Finalize an integer-first compile context directly into an integer IR map."
+  ([ctx] (finalize-int-ir ctx nil nil))
+  ([ctx obj-spec] (finalize-int-ir ctx obj-spec nil))
+  ([ctx obj-spec extra-vars]
+   (let [^IntClauseStore store (:store ctx)
+         unsat? (or @(:unsat? ctx) (.isUnsat store))
+         user-bools (persistent! @(:user-bools ctx))]
+     (if unsat?
+       {:ir {:unsat? true}
+        :user-bools user-bools}
+       (let [encode-terms! (fn [terms]
+                             (mapv (fn [[c l]] [c (int (intern-lit! ctx l))]) terms))
+             int-obj (when obj-spec (update obj-spec :terms encode-terms!))
+             _ (doseq [v extra-vars] (intern-var! ctx v))
+             _ (doseq [v user-bools] (intern-var! ctx v))
+             vars (persistent! @(:id->sym ctx))
+             sym->int-map (persistent! @(:sym->id ctx))
+             nvars (count vars)
+             cards (persistent! @(:cards ctx))
+             pbs (persistent! @(:pbs ctx))
+             xors (persistent! @(:xors ctx))
+             lit->int (fn [l]
+                        (if (sat/not? l)
+                          (clojure.core/- (int (sym->int-map (:literal l))))
+                          (int (sym->int-map l))))
+             int->lit (fn [i]
+                        (let [i (int i)]
+                          (if (neg? i)
+                            (sat/! (vars (dec (clojure.core/- i))))
+                            (vars (dec i)))))]
+         {:ir (cond-> {:unsat? false
+                       :num-vars nvars
+                       :model-vars (vec (range 1 (inc nvars)))
+                       :clause-store store
+                       :clauses []
+                       :cards cards
+                       :pbs pbs}
+                (seq xors) (assoc :xors xors))
+          :vars vars
+          :sym->int sym->int-map
+          :lit->int lit->int
+          :int->lit int->lit
+          :int-obj int-obj
+          :user-bools user-bools})))))
 
 (defprotocol IBooleanFormula
   (post-formula [this ctx polarity]
@@ -903,39 +1098,124 @@
     (doseq [[_ e] (:terms this)]
       (record-formula-user-bools! e ctx))))
 
+(defn- plain-non-record-lit? [l]
+  (let [v (if (instance? Not l) (.-literal ^Not l) l)]
+    (and (some? v)
+         (not (boolean? v))
+         (not (instance? clojure.lang.IRecord v)))))
+
+(defn- intern-plain-user-lit! ^long [ctx l]
+  (let [neg? (instance? Not l)
+        v (if neg? (.-literal ^Not l) l)
+        ids-vol (:sym->id ctx)
+        ^ITransientMap m @ids-vol
+        existing (.valAt m v)
+        id (if (some? existing)
+             (.longValue ^Number existing)
+             (let [^ints nv (:num-vars ctx)
+                   nid (unchecked-inc-int (aget nv 0))]
+               (aset nv 0 nid)
+               (vreset! ids-vol (assoc! m v nid))
+               (vswap! (:id->sym ctx) conj! v)
+               (vswap! (:user-bools ctx) conj! v)
+               (long nid)))]
+    (if neg? (clojure.core/- id) id)))
+
+(defn- try-post-plain-or-int! [ctx ^IntClauseStore store exprs]
+  (when-not @(:unsat? ctx)
+    (if (vector? exprs)
+      (let [^IPersistentVector ev exprs
+            n (.count ev)]
+        (when (loop [i 0]
+                (if (clojure.core/< i n)
+                  (if (plain-non-record-lit? (.nth ev i))
+                    (recur (unchecked-inc i))
+                    false)
+                  true))
+          (case n
+            0 (ctx-unsat! ctx)
+            1 (.addUnit store (int (intern-plain-user-lit! ctx (.nth ev 0))))
+            2 (.addBinary store
+                          (int (intern-plain-user-lit! ctx (.nth ev 0)))
+                          (int (intern-plain-user-lit! ctx (.nth ev 1))))
+            3 (.addTernary store
+                           (int (intern-plain-user-lit! ctx (.nth ev 0)))
+                           (int (intern-plain-user-lit! ctx (.nth ev 1)))
+                           (int (intern-plain-user-lit! ctx (.nth ev 2))))
+            4 (.addQuad store
+                        (int (intern-plain-user-lit! ctx (.nth ev 0)))
+                        (int (intern-plain-user-lit! ctx (.nth ev 1)))
+                        (int (intern-plain-user-lit! ctx (.nth ev 2)))
+                        (int (intern-plain-user-lit! ctx (.nth ev 3))))
+            (let [s-vol (:scratch ctx)
+                  ^ints buf (let [^ints b @s-vol]
+                              (if (clojure.core/> n (alength b))
+                                (vreset! s-vol (int-array (max n (clojure.core/* 2 (alength b)))))
+                                b))]
+              (loop [i 0]
+                (when (clojure.core/< i n)
+                  (aset buf i (int (intern-plain-user-lit! ctx (.nth ev i))))
+                  (recur (unchecked-inc i))))
+              (.addClause store buf n)))
+          true))
+      (when (loop [ls (seq exprs)]
+              (if ls
+                (if (plain-non-record-lit? (first ls))
+                  (recur (next ls))
+                  false)
+                true))
+        (let [s-vol (:scratch ctx)]
+          (loop [ls (seq exprs)
+                 ^ints buf @s-vol
+                 n (int 0)]
+            (if ls
+              (let [^ints buf (if (clojure.core/== n (alength buf))
+                                (let [nb (java.util.Arrays/copyOf buf (clojure.core/* 2 (alength buf)))]
+                                  (vreset! s-vol nb)
+                                  nb)
+                                buf)]
+                (aset buf n (int (intern-plain-user-lit! ctx (first ls))))
+                (recur (next ls) buf (unchecked-inc-int n)))
+              (if (zero? n)
+                (ctx-unsat! ctx)
+                (.addClause store buf n)))))
+        true))))
+
 (defn- post-or-pos! [ctx exprs]
-  (let [flat (persistent! (flatten-or-disjuncts-into! (transient []) exprs))
-        n    (count flat)]
-    ;; Single-pass scan for single-pb-ineq? without allocating intermediate lazy seqs
-    (loop [i 0, ineq-idx -1, ineq-cnt 0]
-      (if (< i n)
-        (if (single-pb-ineq? (nth flat i))
-          (if (zero? ineq-cnt)
-            (recur (inc i) i 1)
-            ;; > 1 PB inequalities: standard disjunction
-            (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat)))
-          (recur (inc i) ineq-idx ineq-cnt))
-        (if (not= ineq-cnt 1)
-          (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat))
-          ;; Zero-Tseitin guarded direct or PB constraint!
-          (let [node (nth flat ineq-idx)
-                guard-lits (loop [j 0, acc (transient [])]
-                             (if (< j n)
-                               (if (clojure.core/= j ineq-idx)
-                                 (recur (inc j) acc)
-                                 (let [gl (reify-formula (nth flat j) ctx :pos)]
-                                   (if (true? gl)
-                                     ::tautology
-                                     (recur (inc j) (if (false? gl) acc (conj! acc gl))))))
-                               (persistent! acc)))]
-            (if (identical? guard-lits ::tautology)
-              (do (record-formula-user-bools! node ctx) nil)
-              (when-not (try-post-guarded! node ctx guard-lits :pos)
-                (let [norm (as-norm-ge node ctx :pos)]
-                  (cond
-                    (nil? norm) (emit-clause! ctx (conj guard-lits (reify-formula node ctx :pos)))
-                    (empty? guard-lits) (emit-pb-ge! ctx norm)
-                    :else (emit-guarded-pb-ge! ctx guard-lits norm)))))))))))
+  (when-not (when-let [^IntClauseStore store (:store ctx)]
+              (try-post-plain-or-int! ctx store exprs))
+    (let [flat (persistent! (flatten-or-disjuncts-into! (transient []) exprs))
+          n    (count flat)]
+      ;; Single-pass scan for single-pb-ineq? without allocating intermediate lazy seqs
+      (loop [i 0, ineq-idx -1, ineq-cnt 0]
+        (if (< i n)
+          (if (single-pb-ineq? (nth flat i))
+            (if (zero? ineq-cnt)
+              (recur (inc i) i 1)
+              ;; > 1 PB inequalities: standard disjunction
+              (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat)))
+            (recur (inc i) ineq-idx ineq-cnt))
+          (if (not= ineq-cnt 1)
+            (emit-clause! ctx (mapv #(reify-formula % ctx :pos) flat))
+            ;; Zero-Tseitin guarded direct or PB constraint!
+            (let [node (nth flat ineq-idx)
+                  guard-lits (loop [j 0, acc (transient [])]
+                               (if (< j n)
+                                 (if (clojure.core/= j ineq-idx)
+                                   (recur (inc j) acc)
+                                   (let [gl (reify-formula (nth flat j) ctx :pos)]
+                                     (if (true? gl)
+                                       ::tautology
+                                       (recur (inc j) (if (false? gl) acc (conj! acc gl))))))
+                                 (persistent! acc)))]
+              (if (identical? guard-lits ::tautology)
+                (do (record-formula-user-bools! node ctx) nil)
+                (when-not (try-post-guarded! node ctx guard-lits :pos)
+                  (let [norm (as-norm-ge node ctx :pos)]
+                    (cond
+                      (nil? norm) (emit-clause! ctx (conj guard-lits (reify-formula node ctx :pos)))
+                      (empty? guard-lits) (emit-pb-ge! ctx norm)
+                      :else (emit-guarded-pb-ge! ctx guard-lits norm))))))))))))
 
 (defn- post-eq-neg!
   "Assert (sum c_i l_i != rhs) via 1 aux var and 2 guarded PB constraints."
@@ -990,6 +1270,64 @@
       (let [r-ge (reify-norm-pb-ge! ctx ge-norm polarity)
             r-le (reify-norm-pb-ge! ctx le-norm polarity)]
         (reify-formula (sat/AND r-ge r-le) ctx polarity)))))
+
+(defn- post-xor-chain!
+  "Flatten nested XOR / IFF / NOT chains and emit a native GF(2) parity constraint
+   (for length >= 3) or direct unit/binary clauses (for length <= 2)."
+  [ctx root polarity]
+  (let [stack (java.util.ArrayList. 16)]
+    (.add stack root)
+    (loop [odd? (clojure.core/= polarity :pos)
+           seen (transient #{})
+           order (transient [])]
+      (if (pos? (.size stack))
+        (let [e (.remove stack (dec (.size stack)))]
+          (cond
+            (sat/xor? e)
+            (do (.add stack (:literal2 e))
+                (.add stack (:literal1 e))
+                (recur odd? seen order))
+
+            (sat/iff? e)
+            (do (.add stack (:literal2 e))
+                (.add stack (:literal1 e))
+                (recur (boolean (not odd?)) seen order))
+
+            (sat/not? e)
+            (do (.add stack (:literal e))
+                (recur (boolean (not odd?)) seen order))
+
+            (boolean? e)
+            (recur (boolean (if (true? e) (not odd?) odd?)) seen order)
+
+            :else
+            (let [l (reify-formula e ctx :both)]
+              (if (boolean? l)
+                (recur (boolean (if (true? l) (not odd?) odd?)) seen order)
+                (let [neg? (sat/not? l)
+                      v (if neg? (:literal l) l)
+                      odd1 (boolean (if neg? (not odd?) odd?))]
+                  (if (contains? seen v)
+                    (recur odd1 (disj! seen v) order)
+                    (recur odd1 (conj! seen v) (conj! order v))))))))
+        (let [kept-set (persistent! seen)
+              raw-vars (filterv #(contains? kept-set %) (persistent! order))
+              vars (if (clojure.core/= (count raw-vars) (count kept-set))
+                     raw-vars
+                     (vec (distinct raw-vars)))
+              n (count vars)]
+          (case n
+            0 (when odd? (ctx-unsat! ctx))
+            1 (let [v (nth vars 0)]
+                (emit-clause! ctx [(if odd? v (sat/negate v))]))
+            2 (let [a (nth vars 0)
+                    b (nth vars 1)]
+                (if odd?
+                  (do (emit-clause! ctx [a b])
+                      (emit-clause! ctx [(sat/negate a) (sat/negate b)]))
+                  (do (emit-clause! ctx [(sat/negate a) b])
+                      (emit-clause! ctx [a (sat/negate b)]))))
+            (emit-xor! ctx (not odd?) vars)))))))
 
 (extend-protocol IBooleanFormula
   nil
@@ -1110,17 +1448,7 @@
 
   rolling_stones.sat.Iff
   (post-formula [this ctx polarity]
-    (let [la (reify-formula (:literal1 this) ctx :both)
-          lb (reify-formula (:literal2 this) ctx :both)
-          nla (cond (true? la) false (false? la) true :else (sat/negate la))
-          nlb (cond (true? lb) false (false? lb) true :else (sat/negate lb))]
-      (if (clojure.core/= polarity :pos)
-        (do
-          (emit-clause! ctx [nla lb])
-          (emit-clause! ctx [la nlb]))
-        (do
-          (emit-clause! ctx [la lb])
-          (emit-clause! ctx [nla nlb])))))
+    (post-xor-chain! ctx this polarity))
   (reify-formula [this ctx polarity]
     (let [la (reify-formula (:literal1 this) ctx :both)
           lb (reify-formula (:literal2 this) ctx :both)]
@@ -1141,17 +1469,7 @@
 
   rolling_stones.sat.Xor
   (post-formula [this ctx polarity]
-    (let [la (reify-formula (:literal1 this) ctx :both)
-          lb (reify-formula (:literal2 this) ctx :both)
-          nla (cond (true? la) false (false? la) true :else (sat/negate la))
-          nlb (cond (true? lb) false (false? lb) true :else (sat/negate lb))]
-      (if (clojure.core/= polarity :pos)
-        (do
-          (emit-clause! ctx [la lb])
-          (emit-clause! ctx [nla nlb]))
-        (do
-          (emit-clause! ctx [nla lb])
-          (emit-clause! ctx [la nlb])))))
+    (post-xor-chain! ctx this polarity))
   (reify-formula [this ctx polarity]
     (let [la (reify-formula (:literal1 this) ctx :both)
           lb (reify-formula (:literal2 this) ctx :both)]
@@ -1355,31 +1673,88 @@
       :at-least (.addAtLeastArray solver arr n k)
       :exactly (.addExactlyArray solver arr n k))))
 
+(defn- add-3xor-to-solver! [^ISolver solver a b c even?]
+  (let [a (int a) b (int b) c (int c)
+        na (- a) nb (- b) nc (- c)]
+    (if even?
+      (do
+        (.addClause solver (vec-int [na nb nc]))
+        (.addClause solver (vec-int [na b c]))
+        (.addClause solver (vec-int [a nb c]))
+        (.addClause solver (vec-int [a b nc])))
+      (do
+        (.addClause solver (vec-int [a b c]))
+        (.addClause solver (vec-int [na nb c]))
+        (.addClause solver (vec-int [na b nc]))
+        (.addClause solver (vec-int [a nb nc]))))))
+
+(defn- add-xor-to-solver!
+  "Lower a parity constraint [even? int-lits] into Tseitin 3-XOR clauses for non-Neon solvers."
+  [^ISolver solver even? lits]
+  (let [n (count lits)]
+    (case n
+      0 (when-not even? (throw (ContradictionException. "Empty odd parity")))
+      1 (let [a (int (nth lits 0))]
+          (.addClause solver (vec-int [(if even? (- a) a)])))
+      2 (let [a (int (nth lits 0))
+              b (int (nth lits 1))]
+          (if even?
+            (do (.addClause solver (vec-int [(- a) b]))
+                (.addClause solver (vec-int [a (- b)])))
+            (do (.addClause solver (vec-int [a b]))
+                (.addClause solver (vec-int [(- a) (- b)])))))
+      (loop [i 1
+             cur (int (nth lits 0))]
+        (if (clojure.core/< i (clojure.core/- n 2))
+          (let [aux (.nextFreeVarId solver true)]
+            ;; aux <=> cur ^ lits[i]  <=>  cur ^ lits[i] ^ aux == 0 (even)
+            (add-3xor-to-solver! solver cur (int (nth lits i)) aux true)
+            (recur (inc i) aux))
+          (add-3xor-to-solver! solver cur (int (nth lits i)) (int (nth lits (inc i))) even?))))))
+
 (defn- build-solver
   "Create and populate a solver from integer-level IR:
-   {:num-vars n, :clauses [...], :cards [...], :pbs [...]}.
+   {:num-vars n, :clauses [...], :clause-store IntClauseStore, :cards [...], :pbs [...], :xors [...]}.
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses cards pbs solver solver-fn strategy needs-pb?]}]
+  [{:keys [num-vars clauses clause-store cards pbs xors solver solver-fn strategy needs-pb?]}]
   (let [backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
         ^ISolver s (cond
                      solver-fn (solver-fn)
                      (clojure.core/= backend :neon) (NeonSolver.)
                      needs-pb? (SolverFactory/newDefault)
                      :else (org.sat4j.minisat.SolverFactory/newDefault))
-        nvars (max 1 (int (or num-vars 1)))]
+        nvars (max 1 (int (or num-vars 1)))
+        n-clauses (+ (if clause-store (.clauseCount ^IntClauseStore clause-store) 0)
+                     (count clauses))]
     (configure-strategy! s strategy)
     (.newVar s nvars)
-    (.setExpectedNumberOfClauses s (+ (count clauses) (count cards) (count pbs)))
+    (.setExpectedNumberOfClauses s (+ n-clauses (count cards) (count pbs) (count xors)))
     (try
       (if (instance? NeonSolver s)
         (let [^NeonSolver ns s]
-          (add-clauses-fast! ns clauses)
+          (when clause-store
+            (.addClauseStore ns ^IntClauseStore clause-store))
+          (when (seq clauses)
+            (add-clauses-fast! ns clauses))
           (doseq [c cards]
             (add-card-fast! ns c))
           (when (seq pbs)
             (doseq [pb pbs]
-              (add-norm-pb-to-solver! ns pb))))
+              (add-norm-pb-to-solver! ns pb)))
+          (when (seq xors)
+            (let [buf-vol (volatile! (int-array 32))]
+              (doseq [[even? lits] xors]
+                (let [n (count lits)
+                      ^ints buf (let [^ints b @buf-vol]
+                                  (if (clojure.core/> n (alength b))
+                                    (vreset! buf-vol (int-array (max n (* 2 (alength b)))))
+                                    b))]
+                  (dotimes [i n]
+                    (aset buf i (int (nth lits i))))
+                  (.addParityArray ns buf n (boolean even?)))))))
         (do
+          (when clause-store
+            (.loadIntoSolver ^IntClauseStore clause-store s))
           (doseq [cl clauses]
             (.addClause s (vec-int cl)))
           (doseq [c cards]
@@ -1387,7 +1762,10 @@
           (when (seq pbs)
             (let [^IPBSolver pb-solver s]
               (doseq [pb pbs]
-                (add-norm-pb-to-solver! pb-solver pb))))))
+                (add-norm-pb-to-solver! pb-solver pb))))
+          (when (seq xors)
+            (doseq [[even? lits] xors]
+              (add-xor-to-solver! s even? lits)))))
       s
       (catch ContradictionException _
         (.reset s)
@@ -2041,20 +2419,24 @@
                                (empty? (:pbs ir))
                                (not= opt-mode :linear))
              needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
+             ^IntClauseStore cstore (:clause-store ir)
              clauses (:clauses ir)
-             n-clauses (count clauses)
+             n-clauses (+ (if cstore (.clauseCount cstore) 0) (count clauses))
              n-cards (count (:cards ir))
              n-pbs (count (:pbs ir))
-             clause-lits (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses))
-             base {:unsat? false
-                   :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
-                   :engine backend
-                   :sat-vars (int (or (:num-vars ir) 0))
-                   :clauses n-clauses
-                   :clause-literals clause-lits
-                   :card-constraints n-cards
-                   :pb-constraints n-pbs
-                   :total-constraints (+ n-clauses n-cards n-pbs)}]
+             n-xors (count (:xors ir))
+             clause-lits (+ (if cstore (.totalLiterals cstore) 0)
+                            (long (reduce (fn [^long acc cl] (+ acc (count cl))) 0 clauses)))
+             base (cond-> {:unsat? false
+                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                           :engine backend
+                           :sat-vars (int (or (:num-vars ir) 0))
+                           :clauses n-clauses
+                           :clause-literals clause-lits
+                           :card-constraints n-cards
+                           :pb-constraints n-pbs
+                           :total-constraints (+ n-clauses n-cards n-pbs n-xors)}
+                    (pos? n-xors) (assoc :xor-constraints n-xors))]
          (if (or objective sat-opt)
            (let [opt-method (cond
                               use-sat-opt?
@@ -2175,12 +2557,16 @@
            needs-pb? (boolean (or (seq (:pbs ir)) (and objective (not use-sat-opt?))))
            num-vars (int (or (:num-vars ir) 0))
            model-vars (ir-model-vars ir nil)
-           encoding-stats {:sat-vars num-vars
-                           :clauses (count (:clauses ir))
-                           :card-constraints (count (:cards ir))
-                           :pb-constraints (count (:pbs ir))
-                           :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
-                           :engine backend}]
+           ^IntClauseStore cstore (:clause-store ir)
+           n-clauses (+ (if cstore (.clauseCount cstore) 0) (count (:clauses ir)))
+           n-xors (count (:xors ir))
+           encoding-stats (cond-> {:sat-vars num-vars
+                                   :clauses n-clauses
+                                   :card-constraints (count (:cards ir))
+                                   :pb-constraints (count (:pbs ir))
+                                   :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                                   :engine backend}
+                            (pos? n-xors) (assoc :xor-constraints n-xors))]
      :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
@@ -2302,12 +2688,16 @@
           needs-pb? (boolean (seq (:pbs ir)))
           num-vars (int (or (:num-vars ir) 0))
           model-vars (:model-vars ir)
-          encoding-stats {:sat-vars num-vars
-                          :clauses (count (:clauses ir))
-                          :card-constraints (count (:cards ir))
-                          :pb-constraints (count (:pbs ir))
-                          :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
-                          :engine backend}]
+          ^IntClauseStore cstore (:clause-store ir)
+          n-clauses (+ (if cstore (.clauseCount cstore) 0) (count (:clauses ir)))
+          n-xors (count (:xors ir))
+          encoding-stats (cond-> {:sat-vars num-vars
+                                  :clauses n-clauses
+                                  :card-constraints (count (:cards ir))
+                                  :pb-constraints (count (:pbs ir))
+                                  :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
+                                  :engine backend}
+                           (pos? n-xors) (assoc :xor-constraints n-xors))]
     :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :needs-pb? needs-pb?))]
     :when (if initial-bc
             (try (.addBlockingClause solver initial-bc) true
@@ -2975,6 +3365,8 @@
            int-clauses (mapv #(encode-clause encode! %) (:clauses compiled))
            int-cards (mapv (fn [c] (update c :literals #(mapv encode! %))) (:cards compiled))
            int-pbs (mapv #(update % :terms encode-terms!) (:pbs compiled))
+           int-xors (when (seq (:xors compiled))
+                      (mapv (fn [[even? ls]] [even? (mapv encode! ls)]) (:xors compiled)))
            int-obj (when obj-spec (update obj-spec :terms encode-terms!))
            _ (doseq [v (:extra-vars compiled)] (encode! v))
            _ (doseq [v (:user-bools compiled)] (encode! v))
@@ -2989,12 +3381,13 @@
                         (if (neg? i)
                           (sat/! (vars (dec (- i))))
                           (vars (dec i)))))]
-       {:ir {:unsat? false
-             :num-vars (count vars)
-             :model-vars (vec (range 1 (inc (count vars))))
-             :clauses int-clauses
-             :cards int-cards
-             :pbs int-pbs}
+       {:ir (cond-> {:unsat? false
+                     :num-vars (count vars)
+                     :model-vars (vec (range 1 (inc (count vars))))
+                     :clauses int-clauses
+                     :cards int-cards
+                     :pbs int-pbs}
+              int-xors (assoc :xors int-xors))
         :vars vars
         :sym->int sym->int-map
         :lit->int lit->int
@@ -3039,7 +3432,8 @@
             (post-formula item ctx :pos)
 
             (and (not formula-mode?) (or (sequential? item) (set? item)))
-            (let [check-nil! (fn [l]
+            (if-not (and (:store ctx) (try-post-plain-or-int! ctx (:store ctx) item))
+              (let [check-nil! (fn [l]
                                (when (or (nil? l) (and (sat/not? l) (nil? (:literal l))))
                                  (throw (ex-info (str "Invalid nil literal in clause at index " idx)
                                                  {:index idx :clause item :literal l}))))
@@ -3081,7 +3475,7 @@
                         (when-not (and (instance? clojure.lang.IRecord v) (sat/internal-lit? v))
                           (vswap! ub-vol conj! v)))))
                   (emit-clause! ctx item))
-                (post-formula (apply sat/OR item) ctx :pos)))
+                (post-formula (apply sat/OR item) ctx :pos))))
 
             :else
             (post-formula item ctx :pos)))
@@ -3133,13 +3527,12 @@
     items))
 
 (defn- symbolic-compile [items opts]
-  (let [ctx (make-compile-ctx)
+  (let [ctx (make-int-compile-ctx)
         _ (doseq [v (::session/background-bools opts)] (record-user-bool! ctx v))
         _ (post-symbolic-items! ctx items (:formula-mode? opts))
         obj (compile-symbolic-objective ctx (parse-objective-opt opts))
-        compiled (finalize-ctx ctx)
-        mapped (compiled->int-ir compiled obj)]
-    (assoc mapped :user-bools (:user-bools compiled) :unsat? (:unsat? (:ir mapped)))))
+        mapped (finalize-int-ir ctx obj)]
+    (assoc mapped :unsat? (:unsat? (:ir mapped)))))
 
 (defn- symbolic-core-switch [compiled {:keys [formula-mode?]}]
   (fn [form]
@@ -3198,12 +3591,11 @@
          _ (session/validate-enumeration! items opts)
          formula-mode? (:formula-mode? opts)
          items (normalize-symbolic-items items formula-mode?)
-         ctx (make-compile-ctx)
+         ctx (make-int-compile-ctx)
          _ (post-symbolic-items! ctx items formula-mode?)
          obj-spec (compile-symbolic-objective ctx (parse-objective-opt opts))
-         compiled (finalize-ctx ctx)
-         block-keys (solution-keys (:distinct-by opts) (:user-bools compiled))
-         {:keys [ir vars sym->int int-obj]} (compiled->int-ir compiled obj-spec)
+         {:keys [ir vars sym->int int-obj user-bools]} (finalize-int-ir ctx obj-spec)
+         block-keys (solution-keys (:distinct-by opts) user-bools)
          user-var-ids (when-not (:unsat? ir)
                         (keep sym->int block-keys))]
      (map (fn [res]

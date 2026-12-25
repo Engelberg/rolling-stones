@@ -882,7 +882,7 @@
                        {}
                        items)
         constraints (filterv (complement decl?) items)
-        ctx (pb/make-compile-ctx {:widths widths})
+        ctx (pb/make-int-compile-ctx {:widths widths})
         _ (doseq [v (::session/background-bools opts)] (pb/record-user-bool! ctx v))
         _ (doseq [c constraints]
             (pb/post-formula c ctx :pos))
@@ -904,17 +904,15 @@
                                     bs)]
                      {:sense obj-sense :terms terms :offset offset}))
         all-bv-bits (for [[v w] widths, j (range (int w))] (->BVBitLit v j))
-        compiled (assoc (pb/finalize-ctx ctx) :extra-vars all-bv-bits)
-        _ (when-let [cols (seq (filter #(contains? widths %) (:user-bools compiled)))]
+        mapped (pb/finalize-int-ir ctx obj-spec all-bv-bits)
+        _ (when-let [cols (seq (filter #(contains? widths %) (:user-bools mapped)))]
             (let [col (first cols)]
               (throw (ex-info (str "Variable key cannot be used as both a bitvector and a Boolean variable: "
                                    (pr-str col))
-                              {:var col}))))
-        mapped (pb/compiled->int-ir compiled obj-spec)]
+                              {:var col}))))]
     (assoc mapped
            :unsat? (:unsat? (:ir mapped))
-           :widths widths
-           :user-bools (:user-bools compiled))))
+           :widths widths)))
 
 (defn- decode-bv-solution [compiled raw-model]
   (let [{:keys [widths user-bools sym->int]} compiled

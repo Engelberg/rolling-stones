@@ -4,7 +4,9 @@
             [rolling-stones.sat :as sat]
             [rolling-stones.pb :as pb]
             [rolling-stones.session :as session]
-            [rolling-stones.bv :as bv]))
+            [rolling-stones.bv :as bv])
+  (:import [java.util ArrayList Arrays HashMap HashSet IdentityHashMap]
+           [rolling_stones.solver IntClauseStore]))
 
 ;; ---------------------------------------------------------------------------
 ;; Domain representation & operations
@@ -4528,6 +4530,108 @@
                               (range n))]
               [dm2 cs5 nil])))))))
 
+(defn- expand-regular-fast
+  "Fast path for FDRegular with no :any wildcards and plain FD vars / integer constants.
+   Pre-builds outgoing [sid sym tid] transition triples once and reuses them across layers."
+  [^FDRegular c dm fresh-aux-fd]
+  (let [exprs (:exprs c)
+        start-st (:start c)
+        accept-set (:accept c)
+        transitions (:transitions c)
+        all-states (reduce (fn [acc [st sym-map]]
+                             (let [a1 (conj acc st)]
+                               (reduce (fn [a2 [_ target]]
+                                         (if (set? target) (into a2 target) (conj a2 target)))
+                                       a1
+                                       sym-map)))
+                           (into #{start-st} accept-set)
+                           transitions)
+        state->id (into {} (map-indexed (fn [i st] [st i]) all-states))
+        start-id (state->id start-st)
+        accept-ids (into #{} (map state->id) accept-set)
+        edges (reduce (fn [m [st sym-map]]
+                        (let [sid (state->id st)
+                              by-sym (reduce (fn [sm [sym target]]
+                                               (assoc sm (long sym)
+                                                      (if (set? target)
+                                                        (into #{} (map state->id) target)
+                                                        #{(state->id target)})))
+                                             {}
+                                             sym-map)
+                              triples (persistent!
+                                        (reduce (fn [out [sym tids]]
+                                                  (reduce #(conj! %1 [sid sym %2]) out tids))
+                                                (transient [])
+                                                by-sym))]
+                          (assoc m sid triples)))
+                      {}
+                      transitions)
+        n (clojure.core/count exprs)
+        ;; Forward reachability collecting valid triples per layer
+        [layers end-states]
+        (loop [t 0
+               states #{start-id}
+               acc (transient [])]
+          (if (clojure.core/< t n)
+            (let [e (clojure.core/nth exprs t)
+                  dom (when-not (integer? e) (:dom (get dm e)))
+                  e-long (if (integer? e) (long e) 0)
+                  arcs (transient [])
+                  nxt (transient #{})]
+              (doseq [sid states]
+                (doseq [tr (get edges sid)]
+                  (let [sym (long (clojure.core/nth tr 1))]
+                    (when (if (integer? e)
+                            (clojure.core/== e-long sym)
+                            (dom-contains? dom sym))
+                      (conj! arcs tr)
+                      (conj! nxt (clojure.core/nth tr 2))))))
+              (let [arcs-v (persistent! arcs)]
+                (if (empty? arcs-v)
+                  [nil #{}]
+                  (recur (unchecked-inc t) (persistent! nxt) (conj! acc arcs-v)))))
+            [(persistent! acc) states]))
+        end-valid (into #{} (filter accept-ids) end-states)]
+    (if (empty? end-valid)
+      [dm [false]]
+      ;; Backward pruning reusing the exact [sid sym tid] triple vectors
+      (let [[valid-layers layer-tuples]
+            (loop [t (dec n)
+                   live end-valid
+                   v-layers (assoc (vec (repeat (inc n) #{})) n end-valid)
+                   l-tuples (vec (repeat n []))]
+              (if (neg? t)
+                [v-layers l-tuples]
+                (let [layer (clojure.core/nth layers t)
+                      tuples (transient [])
+                      prev (transient #{})]
+                  (dotimes [i (clojure.core/count layer)]
+                    (let [tr (clojure.core/nth layer i)]
+                      (when (contains? live (clojure.core/nth tr 2))
+                        (conj! tuples tr)
+                        (conj! prev (clojure.core/nth tr 0)))))
+                  (let [tv (persistent! tuples)
+                        pv (persistent! prev)]
+                    (if (empty? tv)
+                      [nil nil]
+                      (recur (dec t) pv (assoc v-layers t pv) (assoc l-tuples t tv)))))))]
+        (if (nil? valid-layers)
+          [dm [false]]
+          (let [[st-vars dm2]
+                (reduce (fn [[vs d] t]
+                          (let [[av d'] (fresh-aux-fd (dom-from-coll (clojure.core/nth valid-layers t)) d)]
+                            [(conj vs av) d']))
+                        [[] dm]
+                        (range (inc n)))
+                cs2 (mapv (fn [t]
+                            (->FDTable [(clojure.core/nth st-vars t)
+                                        (clojure.core/nth exprs t)
+                                        (clojure.core/nth st-vars (inc t))]
+                                       (clojure.core/nth layer-tuples t)
+                                       true))
+                          (range n))]
+            [dm2 cs2]))))))
+
 (defn- expand-regular
   "Expand FDRegular (DFA/NFA) via forward + backward reachability pruning into layered GAC FDTables.
    Returns [dm' extra-constraints]."
@@ -4537,8 +4641,15 @@
         accept-set (:accept c)
         transitions (:transitions c)
         n (clojure.core/count raw-exprs)]
-    (if (zero? n)
+    (cond
+      (zero? n)
       [dm (if (contains? accept-set start-st) [] [false])]
+
+      (and (every? #(or (integer? %) (contains? dm %)) raw-exprs)
+           (every? (fn [[_ sym-map]] (not (contains? sym-map :any))) transitions))
+      (expand-regular-fast c dm fresh-aux-fd)
+
+      :else
       ;; 1. Map arbitrary state values to compact integer IDs 0..Q-1
       (let [all-states (let [s0 (into #{start-st} accept-set)]
                          (reduce (fn [acc [st sym-map]]
@@ -5223,86 +5334,369 @@
              (mapv #(->OrderLit (:var plan) %) (pop vals)))
     :binary (mapv #(->BitLit (:var plan) %) (range (:nbits plan)))))
 
+;; ---------------------------------------------------------------------------
+;; Pre-allocated contiguous primitive int IDs per FD plan (zero-allocation emit)
+;; ---------------------------------------------------------------------------
+
+(deftype PlanIds [^int direct-base
+                  ^int direct-count
+                  ^boolean direct-range?
+                  ^long direct-lo
+                  ^long direct-hi
+                  ^long direct-v1
+                  ^HashMap direct-map
+                  ^int order-base
+                  ^int order-count
+                  ^boolean order-range?
+                  ^long order-lo
+                  ^long order-hi
+                  ^longs order-vals
+                  ^int bit-base
+                  ^int nbits])
+
+(defn- int-lit-not ^long [^long l]
+  (cond
+    (clojure.core/== l 0) 2147483647
+    (clojure.core/== l 2147483647) 0
+    :else (clojure.core/- l)))
+
+(defn- emit-int-1! [^IntClauseStore st ^long a]
+  (cond
+    (clojure.core/== a 2147483647) nil
+    (clojure.core/== a 0) (.markUnsat st)
+    :else (.addUnit st (int a))))
+
+(defn- emit-int-2! [^IntClauseStore st ^long a ^long b]
+  (cond
+    (or (clojure.core/== a 2147483647) (clojure.core/== b 2147483647)) nil
+    (clojure.core/== a 0) (emit-int-1! st b)
+    (clojure.core/== b 0) (.addUnit st (int a))
+    :else (.addBinary st (int a) (int b))))
+
+(defn- emit-int-3! [^IntClauseStore st ^long g ^long a ^long b]
+  (cond
+    (or (clojure.core/== g 2147483647) (clojure.core/== a 2147483647) (clojure.core/== b 2147483647)) nil
+    (clojure.core/== g 0) (emit-int-2! st a b)
+    (clojure.core/== a 0) (emit-int-2! st g b)
+    (clojure.core/== b 0) (emit-int-2! st g a)
+    :else (.addTernary st (int g) (int a) (int b))))
+
+(defn- emit-int-4! [^IntClauseStore st g0 g1 a b]
+  (let [g0 (long g0) g1 (long g1) a (long a) b (long b)]
+    (cond
+      (or (clojure.core/== g0 2147483647) (clojure.core/== g1 2147483647)
+          (clojure.core/== a 2147483647) (clojure.core/== b 2147483647)) nil
+      (clojure.core/== g0 0) (emit-int-3! st g1 a b)
+      (clojure.core/== g1 0) (emit-int-3! st g0 a b)
+      (clojure.core/== a 0) (emit-int-3! st g0 g1 b)
+      (clojure.core/== b 0) (emit-int-3! st g0 g1 a)
+      :else (.addQuad st (int g0) (int g1) (int a) (int b)))))
+
+(defn- emit-int-guarded-2! [^IntClauseStore st ^ints g-arr glen a b]
+  (let [glen (long glen) a (long a) b (long b)]
+    (case (int glen)
+      0 (emit-int-2! st a b)
+      1 (emit-int-3! st (long (aget g-arr 0)) a b)
+      2 (emit-int-4! st (long (aget g-arr 0)) (long (aget g-arr 1)) a b)
+      (when-not (or (clojure.core/== a 2147483647) (clojure.core/== b 2147483647))
+        (let [^ints buf (int-array (clojure.core/+ (int glen) 2))]
+          (System/arraycopy g-arr 0 buf 0 (int glen))
+          (let [n (int glen)
+                n (if (clojure.core/== a 0) n (do (aset buf n (int a)) (unchecked-inc-int n)))
+                n (if (clojure.core/== b 0) n (do (aset buf n (int b)) (unchecked-inc-int n)))]
+            (.addClause st buf n)))))))
+
+(defn- guards->int-array
+  "Intern symbolic guard-lits to an int[] (returns ::tautology if any guard is true)."
+  [ctx guard-lits]
+  (let [n (clojure.core/count guard-lits)]
+    (if (zero? n)
+      (int-array 0)
+      (let [^ints arr (int-array n)]
+        (loop [i 0, out 0]
+          (if (clojure.core/< i n)
+            (let [gl (clojure.core/nth guard-lits i)]
+              (cond
+                (true? gl) ::tautology
+                (false? gl) (recur (unchecked-inc i) out)
+                :else (do (aset arr out (int (pb/intern-lit! ctx gl)))
+                          (recur (unchecked-inc i) (unchecked-inc out)))))
+            (if (clojure.core/== out n)
+              arr
+              (Arrays/copyOf arr out))))))))
+
+(defn- pid-direct-eq ^long [^PlanIds pid val]
+  (if (or (clojure.core/< val Long/MIN_VALUE)
+          (clojure.core/> val Long/MAX_VALUE))
+    0
+    (let [vl (long val)
+          k (.-direct-count pid)]
+      (cond
+        (clojure.core/== k 2)
+        (cond
+          (clojure.core/== vl (.-direct-v1 pid)) (long (.-direct-base pid))
+          (clojure.core/== vl (.-direct-lo pid)) (clojure.core/- (long (.-direct-base pid)))
+          :else 0)
+
+        (.-direct-range? pid)
+        (if (and (clojure.core/>= vl (.-direct-lo pid))
+                 (clojure.core/<= vl (.-direct-hi pid)))
+          (clojure.core/+ (long (.-direct-base pid)) (clojure.core/- vl (.-direct-lo pid)))
+          0)
+
+        :else
+        (let [id (.get ^HashMap (.-direct-map pid) vl)]
+          (if (some? id) (.longValue ^Integer id) 0))))))
+
+(defn- pid-order-le ^long [^PlanIds pid val]
+  (cond
+    (clojure.core/< val (.-order-lo pid)) 0
+    (clojure.core/>= val (.-order-hi pid)) 2147483647
+    (.-order-range? pid)
+    (clojure.core/+ (long (.-order-base pid)) (clojure.core/- (long val) (.-order-lo pid)))
+    :else
+    (let [^longs vs (.-order-vals pid)
+          idx (Arrays/binarySearch vs (long val))
+          pos (if (clojure.core/>= idx 0) idx (clojure.core/- (clojure.core/- idx) 2))]
+      (clojure.core/+ (long (.-order-base pid)) pos))))
+
+(defn- pid-order-lt ^long [^PlanIds pid val]
+  (pid-order-le pid (dec' val)))
+
+(defn- pid-order-ge ^long [^PlanIds pid val]
+  (int-lit-not (pid-order-le pid (dec' val))))
+
+(defn- pid-order-gt ^long [^PlanIds pid val]
+  (int-lit-not (pid-order-le pid val)))
+
+(defn- init-plan-ids! [ctx plans ^IdentityHashMap pids]
+  (doseq [[_ plan] plans]
+    (let [v (:var plan)
+          dom (:dom plan)
+          encs (:encodings plan)
+          has-d? (contains? encs :direct)
+          has-o? (contains? encs :order)
+          has-b? (contains? encs :binary)
+          vals (:vals plan)
+          k (if vals (clojure.core/count vals) 0)
+          is-range? (clojure.core/= (:kind dom) :range)
+          [d-base d-lo d-hi d-v1 d-map]
+          (if has-d?
+            (if (clojure.core/== k 2)
+              (let [v0 (long (clojure.core/nth vals 0))
+                    v1 (long (clojure.core/nth vals 1))
+                    id (int (pb/intern-var! ctx (->DirectLit v v1)))]
+                [id v0 v1 v1 nil])
+              (let [lo (long (clojure.core/nth vals 0))
+                    hi (long (clojure.core/nth vals (dec k)))
+                    first-id (int (pb/intern-var! ctx (->DirectLit v lo)))
+                    ^HashMap dm (when-not is-range? (HashMap. (int k)))]
+                (when dm (.put dm lo (Integer/valueOf first-id)))
+                (loop [i 1]
+                  (when (clojure.core/< i k)
+                    (let [vi (long (clojure.core/nth vals i))
+                          id (int (pb/intern-var! ctx (->DirectLit v vi)))]
+                      (when dm (.put dm vi (Integer/valueOf id))))
+                    (recur (unchecked-inc i))))
+                [first-id lo hi 0 dm]))
+            [0 0 0 0 nil])
+          [o-base o-lo o-hi o-vals]
+          (if has-o?
+            (let [lo (long (clojure.core/nth vals 0))
+                  hi (long (clojure.core/nth vals (dec k)))
+                  first-id (int (pb/intern-var! ctx (->OrderLit v lo)))
+                  ^longs va (when-not is-range? (long-array k))]
+              (when va (aset va 0 lo))
+              (loop [i 1]
+                (when (clojure.core/< i (dec k))
+                  (let [vi (long (clojure.core/nth vals i))]
+                    (pb/intern-var! ctx (->OrderLit v vi))
+                    (when va (aset va i vi)))
+                  (recur (unchecked-inc i))))
+              (when va (aset va (dec k) hi))
+              [first-id lo hi va])
+            [0 0 0 nil])
+          [b-base nb]
+          (if has-b?
+            (let [nbits (int (:nbits plan))
+                  first-id (int (pb/intern-var! ctx (->BitLit v 0)))]
+              (loop [j 1]
+                (when (clojure.core/< j nbits)
+                  (pb/intern-var! ctx (->BitLit v j))
+                  (recur (unchecked-inc j))))
+              [first-id nbits])
+            [0 0])]
+      (.put pids plan
+            (PlanIds. (int d-base) (int (if has-d? k 0)) (boolean is-range?)
+                      (long d-lo) (long d-hi) (long d-v1) d-map
+                      (int o-base) (int (if has-o? (dec k) 0)) (boolean is-range?)
+                      (long o-lo) (long o-hi) o-vals
+                      (int b-base) (int nb)))))
+  pids)
+
 (defn- emit-domain-axioms! [ctx plan]
-  (let [v (:var plan)
+  (let [^IntClauseStore store (:store ctx)
+        ^IdentityHashMap pids (:plan-ids (:ext ctx))
+        ^PlanIds pid (when (and store pids) (.get pids plan))
+        v (:var plan)
         dom (:dom plan)
         encs (:encodings plan)]
-    ;; Direct axioms (skip redundant exactly-1 when channeled with order? Keeping it is fast & aids card propagation)
-    (when (contains? encs :direct)
-      (let [vals (:vals plan)]
-        (when (clojure.core/>= (clojure.core/count vals) 3)
-          (pb/emit-card! ctx (sat/exactly 1 (mapv #(->DirectLit v %) vals))))))
-    ;; Order axioms: monotonicity [v <= v_i] => [v <= v_{i+1}]
-    (when (contains? encs :order)
-      (let [vals (:vals plan)
-            k (clojure.core/count vals)]
-        (dotimes [i (clojure.core/- k 2)]
-          (pb/emit-clause! ctx [(sat/! (->OrderLit v (clojure.core/nth vals i)))
-                                (->OrderLit v (clojure.core/nth vals (inc i)))]))))
-    ;; Direct <-> Order channeling when both exist
-    (when (and (contains? encs :direct) (contains? encs :order))
-      (let [vals (:vals plan)
-            k (clojure.core/count vals)]
-        (if (clojure.core/= k 2)
-          ;; Direct uses b = (v = v1), Order uses o = (v <= v0) = (v = v0) => b <=> !o
-          (let [b (->DirectLit v (clojure.core/nth vals 1))
-                o (->OrderLit v (clojure.core/nth vals 0))]
-            (pb/emit-clause! ctx [b o])
-            (pb/emit-clause! ctx [(sat/! b) (sat/! o)]))
-          (dotimes [i k]
-            (let [eq-i (direct-eq-lit plan (long (clojure.core/nth vals i)))]
-              (cond
-                (zero? i)
-                (let [le-0 (->OrderLit v (clojure.core/nth vals 0))]
-                  (pb/emit-clause! ctx [(sat/! eq-i) le-0])
-                  (pb/emit-clause! ctx [eq-i (sat/! le-0)]))
+    (if pid
+      (do
+        ;; Fast primitive-int domain axioms straight into IntClauseStore!
+        (when (contains? encs :direct)
+          (let [k (.-direct-count pid)
+                db (.-direct-base pid)]
+            (when (clojure.core/>= k 3)
+              (let [lits (loop [i 0 acc (transient [])]
+                           (if (clojure.core/< i k)
+                             (recur (unchecked-inc i) (conj! acc (int (clojure.core/+ db i))))
+                             (persistent! acc)))]
+                (pb/emit-int-card! ctx (sat/exactly 1 lits))))))
+        (when (contains? encs :order)
+          (let [ob (.-order-base pid)
+                oc (.-order-count pid)]
+            (loop [i 0]
+              (when (clojure.core/< i (dec oc))
+                (.addBinary store (int (clojure.core/- (clojure.core/+ ob i))) (int (clojure.core/+ ob i 1)))
+                (recur (unchecked-inc i))))))
+        (when (and (contains? encs :direct) (contains? encs :order))
+          (let [k (.-direct-count pid)
+                db (.-direct-base pid)
+                ob (.-order-base pid)]
+            (if (clojure.core/== k 2)
+              (do
+                (.addBinary store db ob)
+                (.addBinary store (int (clojure.core/- db)) (int (clojure.core/- ob))))
+              (dotimes [i k]
+                (let [eq-i (int (clojure.core/+ db i))]
+                  (cond
+                    (zero? i)
+                    (do (.addBinary store (int (clojure.core/- eq-i)) ob)
+                        (.addBinary store eq-i (int (clojure.core/- ob))))
+                    (clojure.core/== i (dec k))
+                    (let [lp (int (clojure.core/+ ob (dec i)))]
+                      (.addBinary store (int (clojure.core/- eq-i)) (int (clojure.core/- lp)))
+                      (.addBinary store eq-i lp))
+                    :else
+                    (let [li (int (clojure.core/+ ob i))
+                          lp (int (clojure.core/+ ob (dec i)))]
+                      (.addBinary store (int (clojure.core/- eq-i)) li)
+                      (.addBinary store (int (clojure.core/- eq-i)) (int (clojure.core/- lp)))
+                      (.addTernary store eq-i (int (clojure.core/- li)) lp))))))))
+        (when (contains? encs :binary)
+          (let [span (:span plan)
+                nb (.-nbits pid)
+                bb (.-bit-base pid)
+                max-repr (dec' (pb/pow2 nb))]
+            (when (clojure.core/< span max-repr)
+              (let [span-bits (bv/int->bits span nb)
+                    ^ints buf (int-array nb)]
+                (loop [j (dec nb)
+                       hlen 0]
+                  (when (clojure.core/>= j 0)
+                    (let [neg-bj (int (clojure.core/- (clojure.core/+ bb j)))]
+                      (if (clojure.core/nth span-bits j)
+                        (do (aset buf hlen neg-bj)
+                            (recur (dec j) (unchecked-inc hlen)))
+                        (do (aset buf hlen neg-bj)
+                            (.addClause store buf (unchecked-inc hlen))
+                            (recur (dec j) hlen))))))))
+            (when (and (clojure.core/= (:kind dom) :set)
+                       (not (contains? encs :direct)))
+              (let [vs (vec (seq (:vals dom)))
+                    k (clojure.core/count vs)
+                    lo (long (:lo plan))
+                    ^ints buf (int-array nb)]
+                (dotimes [i (dec k)]
+                  (loop [h (inc' (long (clojure.core/nth vs i)))
+                         end (long (clojure.core/nth vs (inc i)))]
+                    (when (clojure.core/< h end)
+                      (let [^java.math.BigInteger bi (pb/->bigint (-' h lo))]
+                        (dotimes [j nb]
+                          (let [bj (int (clojure.core/+ bb j))]
+                            (aset buf j (if (.testBit bi j) (int (clojure.core/- bj)) bj))))
+                        (.addClause store buf nb))
+                      (recur (inc' h) end))))))))
+        (when (and (contains? encs :direct) (contains? encs :binary))
+          (let [nb (.-nbits pid)
+                bb (.-bit-base pid)
+                lo (long (:lo plan))]
+            (doseq [val (:vals plan)]
+              (let [ndl (int (clojure.core/- (pid-direct-eq pid (long val))))
+                    ^java.math.BigInteger bi (pb/->bigint (-' (long val) lo))]
+                (dotimes [j nb]
+                  (let [bj (int (clojure.core/+ bb j))]
+                    (.addBinary store ndl (if (.testBit bi j) bj (int (clojure.core/- bj)))))))))))
+      ;; Fallback symbolic path
+      (do
+        (when (contains? encs :direct)
+          (let [vals (:vals plan)]
+            (when (clojure.core/>= (clojure.core/count vals) 3)
+              (pb/emit-card! ctx (sat/exactly 1 (mapv #(->DirectLit v %) vals))))))
+        (when (contains? encs :order)
+          (let [vals (:vals plan)
+                k (clojure.core/count vals)]
+            (dotimes [i (clojure.core/- k 2)]
+              (pb/emit-clause! ctx [(sat/! (->OrderLit v (clojure.core/nth vals i)))
+                                    (->OrderLit v (clojure.core/nth vals (inc i)))]))))
+        (when (and (contains? encs :direct) (contains? encs :order))
+          (let [vals (:vals plan)
+                k (clojure.core/count vals)]
+            (if (clojure.core/= k 2)
+              (let [b (->DirectLit v (clojure.core/nth vals 1))
+                    o (->OrderLit v (clojure.core/nth vals 0))]
+                (pb/emit-clause! ctx [b o])
+                (pb/emit-clause! ctx [(sat/! b) (sat/! o)]))
+              (dotimes [i k]
+                (let [eq-i (direct-eq-lit plan (long (clojure.core/nth vals i)))]
+                  (cond
+                    (zero? i)
+                    (let [le-0 (->OrderLit v (clojure.core/nth vals 0))]
+                      (pb/emit-clause! ctx [(sat/! eq-i) le-0])
+                      (pb/emit-clause! ctx [eq-i (sat/! le-0)]))
 
-                (clojure.core/= i (dec k))
-                (let [le-prev (->OrderLit v (clojure.core/nth vals (dec i)))]
-                  (pb/emit-clause! ctx [(sat/! eq-i) (sat/! le-prev)])
-                  (pb/emit-clause! ctx [eq-i le-prev]))
+                    (clojure.core/= i (dec k))
+                    (let [le-prev (->OrderLit v (clojure.core/nth vals (dec i)))]
+                      (pb/emit-clause! ctx [(sat/! eq-i) (sat/! le-prev)])
+                      (pb/emit-clause! ctx [eq-i le-prev]))
 
-                :else
-                (let [le-i (->OrderLit v (clojure.core/nth vals i))
-                      le-prev (->OrderLit v (clojure.core/nth vals (dec i)))]
-                  (pb/emit-clause! ctx [(sat/! eq-i) le-i])
-                  (pb/emit-clause! ctx [(sat/! eq-i) (sat/! le-prev)])
-                  (pb/emit-clause! ctx [eq-i (sat/! le-i) le-prev]))))))))
-    ;; Binary axioms
-    (when (contains? encs :binary)
-      (let [span (:span plan)
-            nbits (long (:nbits plan))
-            max-repr (dec' (pb/pow2 nbits))]
-        ;; Range clamp if span < 2^nbits - 1 using <= nbits pure SAT clauses (0 aux vars, 0 PB!)
-        ;; For each bit j where span_j = 0: (AND_{k>j, span_k=1} b_k) => !b_j
-        (when (clojure.core/< span max-repr)
-          (let [span-bits (bv/int->bits span nbits)]
-            (loop [j (dec nbits)
-                   high-ones []]
-              (when (clojure.core/>= j 0)
-                (if (clojure.core/nth span-bits j)
-                  (recur (dec j) (conj high-ones (sat/! (->BitLit v j))))
-                  (do
-                    (pb/emit-clause! ctx (conj high-ones (sat/! (->BitLit v j))))
-                    (recur (dec j) high-ones)))))))
-        ;; Forbid holes on dense :set domains when not channeled with :direct
-        (when (and (clojure.core/= (:kind dom) :set)
-                   (not (contains? encs :direct)))
-          (let [vs (vec (seq (:vals dom)))
-                k (clojure.core/count vs)]
-            (dotimes [i (dec k)]
-              (loop [h (inc' (long (clojure.core/nth vs i)))
-                     end (long (clojure.core/nth vs (inc i)))]
-                (when (clojure.core/< h end)
-                  (pb/emit-clause! ctx (mapv sat/negate (binary-bit-lits plan h)))
-                  (recur (inc' h) end))))))))
-    ;; Direct <-> Binary channeling if both exist
-    (when (and (contains? encs :direct) (contains? encs :binary))
-      (doseq [val (:vals plan)]
-        (let [dl (direct-eq-lit plan val)
-              blits (binary-bit-lits plan val)]
-          (doseq [bl blits]
-            (pb/emit-clause! ctx [(sat/negate dl) bl])))))))
+                    :else
+                    (let [le-i (->OrderLit v (clojure.core/nth vals i))
+                          le-prev (->OrderLit v (clojure.core/nth vals (dec i)))]
+                      (pb/emit-clause! ctx [(sat/! eq-i) le-i])
+                      (pb/emit-clause! ctx [(sat/! eq-i) (sat/! le-prev)])
+                      (pb/emit-clause! ctx [eq-i (sat/! le-i) le-prev]))))))))
+        (when (contains? encs :binary)
+          (let [span (:span plan)
+                nbits (long (:nbits plan))
+                max-repr (dec' (pb/pow2 nbits))]
+            (when (clojure.core/< span max-repr)
+              (let [span-bits (bv/int->bits span nbits)]
+                (loop [j (dec nbits)
+                       high-ones []]
+                  (when (clojure.core/>= j 0)
+                    (if (clojure.core/nth span-bits j)
+                      (recur (dec j) (conj high-ones (sat/! (->BitLit v j))))
+                      (do
+                        (pb/emit-clause! ctx (conj high-ones (sat/! (->BitLit v j))))
+                        (recur (dec j) high-ones)))))))
+            (when (and (clojure.core/= (:kind dom) :set)
+                       (not (contains? encs :direct)))
+              (let [vs (vec (seq (:vals dom)))
+                    k (clojure.core/count vs)]
+                (dotimes [i (dec k)]
+                  (loop [h (inc' (long (clojure.core/nth vs i)))
+                         end (long (clojure.core/nth vs (inc i)))]
+                    (when (clojure.core/< h end)
+                      (pb/emit-clause! ctx (mapv sat/negate (binary-bit-lits plan h)))
+                      (recur (inc' h) end))))))))
+        (when (and (contains? encs :direct) (contains? encs :binary))
+          (doseq [val (:vals plan)]
+            (let [dl (direct-eq-lit plan val)
+                  blits (binary-bit-lits plan val)]
+              (doseq [bl blits]
+                (pb/emit-clause! ctx [(sat/negate dl) bl])))))))))
 
 (defn- var->linear-terms
   "Return {:terms [[coeff sym-lit] ...] :offset n} for FD var plan."
@@ -5492,27 +5886,53 @@
     ;; Normalize to: x - y + off <op> 0  <=>  y <op> x + off
     ;; Swapping p1/p2 when c1 = -1 already yields (+v2 - v1 + off), so offset stays unchanged.
     :let [[px py] (if (clojure.core/= c1 1) [p1 p2] [p2 p1])
-          shift (:offset lin)]
-    :do (if (clojure.core/= op :=)
-          (do
+          shift (:offset lin)
+          ^IntClauseStore store (:store ctx)
+          ^IdentityHashMap pids (:plan-ids (:ext ctx))
+          ^PlanIds pidx (when (and store pids) (.get pids px))
+          ^PlanIds pidy (when (and store pids) (.get pids py))]
+    :do (if (and pidx pidy)
+          (if (clojure.core/= op :=)
+            (do
+              (doseq [vx (:vals px)]
+                (let [vy (pb/->num (+' (long vx) shift))
+                      lx (pid-direct-eq pidx (long vx))
+                      ly (pid-direct-eq pidy vy)]
+                  (if (clojure.core/== ly 0)
+                    (.addUnit store (int (clojure.core/- lx)))
+                    (do (.addBinary store (int (clojure.core/- lx)) (int ly))
+                        (.addBinary store (int (clojure.core/- ly)) (int lx))))))
+              (doseq [vy (:vals py)]
+                (let [vx (pb/->num (-' (long vy) shift))]
+                  (when (clojure.core/== (pid-direct-eq pidx vx) 0)
+                    (.addUnit store (int (clojure.core/- (pid-direct-eq pidy (long vy)))))))))
             (doseq [vx (:vals px)]
               (let [vy (pb/->num (+' (long vx) shift))
-                    lx (direct-eq-lit px (long vx))]
-                (if (dom-contains? (:dom py) vy)
-                  (let [ly (direct-eq-lit py vy)]
-                    (pb/emit-clause! ctx [(sat/negate lx) ly])
-                    (pb/emit-clause! ctx [(sat/negate ly) lx]))
-                  (pb/emit-clause! ctx [(sat/negate lx)]))))
-            (doseq [vy (:vals py)]
-              (let [vx (pb/->num (-' (long vy) shift))]
-                (when-not (dom-contains? (:dom px) vx)
-                  (pb/emit-clause! ctx [(sat/negate (direct-eq-lit py (long vy)))])))))
-          ;; op is :!=
-          (doseq [vx (:vals px)]
-            (let [vy (pb/->num (+' (long vx) shift))]
-              (when (dom-contains? (:dom py) vy)
-                (pb/emit-clause! ctx [(sat/negate (direct-eq-lit px (long vx)))
-                                      (sat/negate (direct-eq-lit py vy))])))))
+                    ly (pid-direct-eq pidy vy)]
+                (when-not (clojure.core/== ly 0)
+                  (.addBinary store
+                              (int (clojure.core/- (pid-direct-eq pidx (long vx))))
+                              (int (clojure.core/- ly)))))))
+          (if (clojure.core/= op :=)
+            (do
+              (doseq [vx (:vals px)]
+                (let [vy (pb/->num (+' (long vx) shift))
+                      lx (direct-eq-lit px (long vx))]
+                  (if (dom-contains? (:dom py) vy)
+                    (let [ly (direct-eq-lit py vy)]
+                      (pb/emit-clause! ctx [(sat/negate lx) ly])
+                      (pb/emit-clause! ctx [(sat/negate ly) lx]))
+                    (pb/emit-clause! ctx [(sat/negate lx)]))))
+              (doseq [vy (:vals py)]
+                (let [vx (pb/->num (-' (long vy) shift))]
+                  (when-not (dom-contains? (:dom px) vx)
+                    (pb/emit-clause! ctx [(sat/negate (direct-eq-lit py (long vy)))])))))
+            ;; op is :!=
+            (doseq [vx (:vals px)]
+              (let [vy (pb/->num (+' (long vx) shift))]
+                (when (dom-contains? (:dom py) vy)
+                  (pb/emit-clause! ctx [(sat/negate (direct-eq-lit px (long vx)))
+                                        (sat/negate (direct-eq-lit py vy))]))))))
     true))
 
 (defn- try-two-direct-vars-reify!
@@ -5583,17 +6003,48 @@
   "Assert (OR guard-lits (x + shift <= y)) using bounds-consistent order clauses.
    Iterates over the smaller of dom(x) and dom(y)."
   [ctx guard-lits px py shift]
-  (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
-    (doseq [vy (:vals py)]
-      (let [vy (long vy)
-            le-y (order-le-lit py vy)
-            le-x (order-le-lit px (-' vy shift))]
-        (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x]))))
-    (doseq [vx (:vals px)]
-      (let [vx (long vx)
-            lt-x (order-lt-lit px vx)
-            ge-y (order-ge-lit py (+' vx shift))]
-        (pb/emit-clause! ctx (into guard-lits [lt-x ge-y]))))))
+  (let [^IntClauseStore store (:store ctx)
+        ^IdentityHashMap pids (:plan-ids (:ext ctx))
+        ^PlanIds pidx (when (and store pids) (.get pids px))
+        ^PlanIds pidy (when (and store pids) (.get pids py))]
+    (if (and pidx pidy)
+      (let [g-arr (guards->int-array ctx guard-lits)]
+        (when-not (identical? g-arr ::tautology)
+          (let [^ints g-arr g-arr
+                glen (long (alength g-arr))
+                nx (clojure.core/inc (.-order-count pidx))
+                ny (clojure.core/inc (.-order-count pidy))]
+            (if (clojure.core/<= ny nx)
+              (let [y-range? (.-order-range? pidy)
+                    y-lo (.-order-lo pidy)
+                    y-base (long (.-order-base pidy))
+                    ^longs y-vals (.-order-vals pidy)
+                    last-i (dec ny)]
+                (dotimes [i ny]
+                  (let [vy (if y-range? (clojure.core/+ y-lo i) (aget y-vals i))
+                        not-le-y (if (clojure.core/== i last-i) 0 (clojure.core/- (clojure.core/+ y-base i)))
+                        le-x (pid-order-le pidx (-' vy shift))]
+                    (emit-int-guarded-2! store g-arr glen not-le-y le-x))))
+              (let [x-range? (.-order-range? pidx)
+                    x-lo (.-order-lo pidx)
+                    x-base (long (.-order-base pidx))
+                    ^longs x-vals (.-order-vals pidx)]
+                (dotimes [i nx]
+                  (let [vx (if x-range? (clojure.core/+ x-lo i) (aget x-vals i))
+                        lt-x (if (zero? i) 0 (clojure.core/+ x-base (dec i)))
+                        ge-y (pid-order-ge pidy (+' vx shift))]
+                    (emit-int-guarded-2! store g-arr glen lt-x ge-y))))))))
+      (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
+        (doseq [vy (:vals py)]
+          (let [vy (long vy)
+                le-y (order-le-lit py vy)
+                le-x (order-le-lit px (-' vy shift))]
+            (pb/emit-clause! ctx (into guard-lits [(lit-not le-y) le-x]))))
+        (doseq [vx (:vals px)]
+          (let [vx (long vx)
+                lt-x (order-lt-lit px vx)
+                ge-y (order-ge-lit py (+' vx shift))]
+            (pb/emit-clause! ctx (into guard-lits [lt-x ge-y]))))))))
 
 (defn- emit-guarded-order-sum-le!
   "Assert (OR guard-lits (x + y <= bound)) using bounds-consistent order clauses:
@@ -5601,12 +6052,31 @@
   [ctx guard-lits px py bound]
   (let [[pa pb] (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
                   [px py]
-                  [py px])]
-    (doseq [vb (:vals pb)]
-      (let [vb (long vb)
-            lt-b (order-lt-lit pb vb)
-            le-a (order-le-lit pa (-' bound vb))]
-        (pb/emit-clause! ctx (into guard-lits [lt-b le-a]))))))
+                  [py px])
+        ^IntClauseStore store (:store ctx)
+        ^IdentityHashMap pids (:plan-ids (:ext ctx))
+        ^PlanIds pida (when (and store pids) (.get pids pa))
+        ^PlanIds pidb (when (and store pids) (.get pids pb))]
+    (if (and pida pidb)
+      (let [g-arr (guards->int-array ctx guard-lits)]
+        (when-not (identical? g-arr ::tautology)
+          (let [^ints g-arr g-arr
+                glen (long (alength g-arr))
+                nb (clojure.core/inc (.-order-count pidb))
+                b-range? (.-order-range? pidb)
+                b-lo (.-order-lo pidb)
+                b-base (long (.-order-base pidb))
+                ^longs b-vals (.-order-vals pidb)]
+            (dotimes [i nb]
+              (let [vb (if b-range? (clojure.core/+ b-lo i) (aget b-vals i))
+                    lt-b (if (zero? i) 0 (clojure.core/+ b-base (dec i)))
+                    le-a (pid-order-le pida (-' bound vb))]
+                (emit-int-guarded-2! store g-arr glen lt-b le-a))))))
+      (doseq [vb (:vals pb)]
+        (let [vb (long vb)
+              lt-b (order-lt-lit pb vb)
+              le-a (order-le-lit pa (-' bound vb))]
+          (pb/emit-clause! ctx (into guard-lits [lt-b le-a])))))))
 
 (defn- emit-guarded-order-sum-ge!
   "Assert (OR guard-lits (x + y >= bound)) using bounds-consistent order clauses:
@@ -5614,12 +6084,32 @@
   [ctx guard-lits px py bound]
   (let [[pa pb] (if (clojure.core/<= (clojure.core/count (:vals py)) (clojure.core/count (:vals px)))
                   [px py]
-                  [py px])]
-    (doseq [vb (:vals pb)]
-      (let [vb (long vb)
-            gt-b (order-gt-lit pb vb)
-            ge-a (order-ge-lit pa (-' bound vb))]
-        (pb/emit-clause! ctx (into guard-lits [gt-b ge-a]))))))
+                  [py px])
+        ^IntClauseStore store (:store ctx)
+        ^IdentityHashMap pids (:plan-ids (:ext ctx))
+        ^PlanIds pida (when (and store pids) (.get pids pa))
+        ^PlanIds pidb (when (and store pids) (.get pids pb))]
+    (if (and pida pidb)
+      (let [g-arr (guards->int-array ctx guard-lits)]
+        (when-not (identical? g-arr ::tautology)
+          (let [^ints g-arr g-arr
+                glen (long (alength g-arr))
+                nb (clojure.core/inc (.-order-count pidb))
+                b-range? (.-order-range? pidb)
+                b-lo (.-order-lo pidb)
+                b-base (long (.-order-base pidb))
+                ^longs b-vals (.-order-vals pidb)
+                last-i (dec nb)]
+            (dotimes [i nb]
+              (let [vb (if b-range? (clojure.core/+ b-lo i) (aget b-vals i))
+                    gt-b (if (clojure.core/== i last-i) 0 (clojure.core/- (clojure.core/+ b-base i)))
+                    ge-a (pid-order-ge pida (-' bound vb))]
+                (emit-int-guarded-2! store g-arr glen gt-b ge-a))))))
+      (doseq [vb (:vals pb)]
+        (let [vb (long vb)
+              gt-b (order-gt-lit pb vb)
+              ge-a (order-ge-lit pa (-' bound vb))]
+          (pb/emit-clause! ctx (into guard-lits [gt-b ge-a])))))))
 
 (defn- emit-guarded-order-2var-le!
   "Assert (OR guard-lits (c1*v1 + c2*v2 + k <= 0)) where c1, c2 in {+1, -1}."
@@ -6415,28 +6905,60 @@
     ;; Direct value-based at-most-1 / exactly-1 encoding (ideal for Sudoku, N-Queens, etc.)
     (and all-direct-affine? (clojure.core/<= union-size (max 128 (clojure.core/* n n))))
     (let [const-set (set const-vals)
-          permutation? (and (not except-zero?) (clojure.core/= n union-size))]
-      (doseq [it items
-              :when (clojure.core/= (:kind it) :affine)
-              cv const-set]
-        (let [raw (pb/->num (-' cv (:shift it)))]
-          (when (dom-contains? (:dom (:plan it)) raw)
-            (pb/emit-clause! ctx [(sat/negate (direct-eq-lit (:plan it) raw))]))))
-      (doseq [val union-vals
-              :when (and (not (and except-zero? (zero? val)))
-                         (not (contains? const-set val)))]
-        (let [lits (into []
-                         (keep (fn [it]
-                                 (when (clojure.core/= (:kind it) :affine)
-                                   (let [raw (pb/->num (-' val (:shift it)))]
-                                     (when (dom-contains? (:dom (:plan it)) raw)
-                                       (direct-eq-lit (:plan it) raw))))))
-                         items)]
-          (cond
-            (and permutation? (empty? lits)) (pb/ctx-unsat! ctx)
-            (and permutation? (clojure.core/= (clojure.core/count lits) 1)) (pb/emit-clause! ctx lits)
-            (and permutation? (clojure.core/>= (clojure.core/count lits) 2)) (pb/emit-card! ctx (sat/exactly 1 lits))
-            (clojure.core/>= (clojure.core/count lits) 2) (pb/emit-card! ctx (sat/at-most 1 lits))))))
+          permutation? (and (not except-zero?) (clojure.core/= n union-size))
+          ^IntClauseStore store (:store ctx)
+          ^IdentityHashMap pids (:plan-ids (:ext ctx))]
+      (if (and store pids)
+        (do
+          (doseq [it items
+                  :when (clojure.core/= (:kind it) :affine)
+                  :let [^PlanIds pid (.get pids (:plan it))]
+                  cv const-set]
+            (let [raw (pb/->num (-' cv (:shift it)))
+                  dl (pid-direct-eq pid raw)]
+              (when-not (clojure.core/== dl 0)
+                (.addUnit store (int (clojure.core/- dl))))))
+          (doseq [val union-vals
+                  :when (and (not (and except-zero? (zero? val)))
+                             (not (contains? const-set val)))]
+            (let [lits (into []
+                             (keep (fn [it]
+                                     (when (clojure.core/= (:kind it) :affine)
+                                       (let [raw (pb/->num (-' val (:shift it)))
+                                             dl (pid-direct-eq (.get pids (:plan it)) raw)]
+                                         (when-not (clojure.core/== dl 0)
+                                           (int dl))))))
+                             items)
+                  cnt (clojure.core/count lits)]
+              (cond
+                (and permutation? (zero? cnt)) (pb/ctx-unsat! ctx)
+                (and permutation? (clojure.core/== cnt 1)) (.addUnit store (int (clojure.core/nth lits 0)))
+                (and permutation? (clojure.core/>= cnt 2)) (pb/emit-int-card! ctx (sat/exactly 1 lits))
+                (clojure.core/== cnt 2) (.addBinary store (int (clojure.core/- (int (clojure.core/nth lits 0))))
+                                                          (int (clojure.core/- (int (clojure.core/nth lits 1)))))
+                (clojure.core/>= cnt 3) (pb/emit-int-card! ctx (sat/at-most 1 lits))))))
+        (do
+          (doseq [it items
+                  :when (clojure.core/= (:kind it) :affine)
+                  cv const-set]
+            (let [raw (pb/->num (-' cv (:shift it)))]
+              (when (dom-contains? (:dom (:plan it)) raw)
+                (pb/emit-clause! ctx [(sat/negate (direct-eq-lit (:plan it) raw))]))))
+          (doseq [val union-vals
+                  :when (and (not (and except-zero? (zero? val)))
+                             (not (contains? const-set val)))]
+            (let [lits (into []
+                             (keep (fn [it]
+                                     (when (clojure.core/= (:kind it) :affine)
+                                       (let [raw (pb/->num (-' val (:shift it)))]
+                                         (when (dom-contains? (:dom (:plan it)) raw)
+                                           (direct-eq-lit (:plan it) raw))))))
+                             items)]
+              (cond
+                (and permutation? (empty? lits)) (pb/ctx-unsat! ctx)
+                (and permutation? (clojure.core/= (clojure.core/count lits) 1)) (pb/emit-clause! ctx lits)
+                (and permutation? (clojure.core/>= (clojure.core/count lits) 2)) (pb/emit-card! ctx (sat/exactly 1 lits))
+                (clojure.core/>= (clojure.core/count lits) 2) (pb/emit-card! ctx (sat/at-most 1 lits))))))))
 
     ;; Large domains / binary / general expressions -> pairwise !=
     (dotimes [i n]
@@ -6492,54 +7014,330 @@
                                      (map #(direct-eq-lit idx-plan (long (+' base %)))
                                           support-idxs))))))))
 
+(defn- emit-direct-support!
+  "Emit GAC support clause (src = src-val) => OR_{v in allowed-set} (dst = v) directly into store.
+   Uses unit clause for 0 supports, tautology-skip for full domain, binary clause for 1 support
+   or 1 forbidden value (exact under exactly-1 direct encoding)."
+  [^IntClauseStore store ^PlanIds pid-src src-val ^PlanIds pid-dst dst-vals ^HashSet allowed]
+  (let [src-val (long src-val)
+        lit-src (pid-direct-eq pid-src src-val)
+        n-dst (clojure.core/count dst-vals)
+        n-ok (if allowed (.size allowed) 0)]
+    (cond
+      (clojure.core/== n-ok 0)
+      (.addUnit store (int (clojure.core/- lit-src)))
+
+      (clojure.core/== n-ok n-dst)
+      nil
+
+      (clojure.core/== n-ok 1)
+      (let [v (.longValue ^Long (.next (.iterator allowed)))]
+        (.addBinary store (int (clojure.core/- lit-src)) (int (pid-direct-eq pid-dst v))))
+
+      (clojure.core/== (clojure.core/- n-dst n-ok) 1)
+      (loop [i 0]
+        (when (clojure.core/< i n-dst)
+          (let [v (long (clojure.core/nth dst-vals i))]
+            (if (.contains allowed v)
+              (recur (unchecked-inc i))
+              (.addBinary store (int (clojure.core/- lit-src)) (int (clojure.core/- (pid-direct-eq pid-dst v))))))))
+
+      :else
+      (let [^ints buf (int-array (unchecked-inc n-ok))
+            it (.iterator allowed)]
+        (aset buf 0 (int (clojure.core/- lit-src)))
+        (loop [idx 1]
+          (when (.hasNext it)
+            (let [v (.longValue ^Long (.next it))]
+              (aset buf idx (int (pid-direct-eq pid-dst v)))
+              (recur (unchecked-inc idx)))))
+        (.addClause store buf (unchecked-inc n-ok))))))
+
+(defn- add-to-set-map! [^HashMap m ^long k ^long v]
+  (let [^HashSet s (.get m k)]
+    (if s
+      (.add s v)
+      (let [ns (HashSet. 4)]
+        (.add ns v)
+        (.put m k ns)))))
+
+(defn- post-table-in-2col-direct!
+  "Zero-aux-var bidirectional GAC encoding for 2-column direct-encoded FDTable."
+  [^IntClauseStore store ^PlanIds pid0 p0 ^PlanIds pid1 p1 tuples j0 j1]
+  (let [j0 (long j0)
+        j1 (long j1)
+        ^HashMap s0 (HashMap.)
+        ^HashMap s1 (HashMap.)
+        nt (clojure.core/count tuples)
+        vals0 (:vals p0)
+        vals1 (:vals p1)]
+    (dotimes [i nt]
+      (let [t (clojure.core/nth tuples i)
+            v0 (long (clojure.core/nth t j0))
+            v1 (long (clojure.core/nth t j1))]
+        (add-to-set-map! s0 v0 v1)
+        (add-to-set-map! s1 v1 v0)))
+    (doseq [v0 vals0]
+      (let [v0l (long v0)]
+        (emit-direct-support! store pid0 v0l pid1 vals1 (.get s0 v0l))))
+    (doseq [v1 vals1]
+      (let [v1l (long v1)]
+        (emit-direct-support! store pid1 v1l pid0 vals0 (.get s1 v1l))))))
+
+(defn- try-post-table-in-3col-dfa!
+  "Zero-aux-var direct GAC encoding for 3-column functional direct-encoded FDTable
+   (e.g. every DFA layer from fd/regular). Returns true if functional and handled, false otherwise."
+  [^IntClauseStore store ^PlanIds pid0 p0 ^PlanIds pid1 p1 ^PlanIds pid2 p2 tuples j0 j1 j2]
+  (let [j0 (long j0)
+        j1 (long j1)
+        j2 (long j2)
+        nt (clojure.core/count tuples)
+        ^HashMap seen-pairs (HashMap.)
+        ^ArrayList unique (ArrayList. nt)]
+    ;; Single pass: check (v0, v1) -> v2 functionality and deduplicate projected triples
+    (let [functional?
+          (loop [i 0]
+            (if (clojure.core/< i nt)
+              (let [t (clojure.core/nth tuples i)
+                    v0 (long (clojure.core/nth t j0))
+                    v1 (long (clojure.core/nth t j1))
+                    v2 (long (clojure.core/nth t j2))
+                    ^HashMap inner (.get seen-pairs v0)]
+                (if inner
+                  (let [^Long prev (.get inner v1)]
+                    (if prev
+                      (if (clojure.core/== (.longValue prev) v2)
+                        (recur (unchecked-inc i))
+                        false)
+                      (do (.put inner v1 (Long/valueOf v2))
+                          (.add unique (long-array [v0 v1 v2]))
+                          (recur (unchecked-inc i)))))
+                  (let [ni (HashMap. 4)]
+                    (.put ni v1 (Long/valueOf v2))
+                    (.put seen-pairs v0 ni)
+                    (.add unique (long-array [v0 v1 v2]))
+                    (recur (unchecked-inc i)))))
+              true))]
+      (if-not functional?
+        false
+        (let [^HashMap s0-to-1 (HashMap.)
+              ^HashMap s0-to-2 (HashMap.)
+              ^HashMap s2-to-0 (HashMap.)
+              ^HashMap s2-to-1 (HashMap.)
+              ^HashMap s1-to-0 (HashMap.)
+              ^HashMap s1-to-2 (HashMap.)
+              nu (.size unique)
+              vals0 (:vals p0)
+              vals1 (:vals p1)
+              vals2 (:vals p2)]
+          ;; Emit (A) forward deterministic transition clauses + accumulate (B)-(F) GAC support sets
+          (dotimes [i nu]
+            (let [^longs tr (.get unique i)
+                  v0 (aget tr 0)
+                  v1 (aget tr 1)
+                  v2 (aget tr 2)
+                  l0 (pid-direct-eq pid0 v0)
+                  l1 (pid-direct-eq pid1 v1)
+                  l2 (pid-direct-eq pid2 v2)]
+              (.addTernary store (int (clojure.core/- l0)) (int (clojure.core/- l1)) (int l2))
+              (add-to-set-map! s0-to-1 v0 v1)
+              (add-to-set-map! s0-to-2 v0 v2)
+              (add-to-set-map! s2-to-0 v2 v0)
+              (add-to-set-map! s2-to-1 v2 v1)
+              (add-to-set-map! s1-to-0 v1 v0)
+              (add-to-set-map! s1-to-2 v1 v2)))
+          ;; (B) & (E): state_t -> sym_t (soundness + GAC) and state_t -> state_{t+1} (forward GAC)
+          (doseq [v0 vals0]
+            (let [v0l (long v0)]
+              (emit-direct-support! store pid0 v0l pid1 vals1 (.get s0-to-1 v0l))
+              (emit-direct-support! store pid0 v0l pid2 vals2 (.get s0-to-2 v0l))))
+          ;; (C) & (D): state_{t+1} -> state_t and state_{t+1} -> sym_t (backward GAC)
+          (doseq [v2 vals2]
+            (let [v2l (long v2)]
+              (emit-direct-support! store pid2 v2l pid0 vals0 (.get s2-to-0 v2l))
+              (emit-direct-support! store pid2 v2l pid1 vals1 (.get s2-to-1 v2l))))
+          ;; (F): sym_t -> state_t and sym_t -> state_{t+1} (symbol GAC)
+          (doseq [v1 vals1]
+            (let [v1l (long v1)]
+              (emit-direct-support! store pid1 v1l pid0 vals0 (.get s1-to-0 v1l))
+              (emit-direct-support! store pid1 v1l pid2 vals2 (.get s1-to-2 v1l))))
+          true)))))
+
 (defn- post-table-in! [^FDTable c ctx]
   (b/cond
     :let [{:keys [plans]} (fd-ctx ctx)
           exprs (:exprs c)
           k (clojure.core/count exprs)
-          tuples (vec (distinct (:tuples c)))
-          valid-tuples (filterv (fn [t]
-                                  (every? (fn [j]
-                                            (let [e (clojure.core/nth exprs j)
-                                                  tv (long (clojure.core/nth t j))]
-                                              (if (integer? e)
-                                                (clojure.core/= (long e) tv)
-                                                (dom-contains? (:dom (get plans e)) tv))))
-                                          (range k)))
-                                tuples)]
+          columns (mapv #(when-not (integer? %) (get plans %)) exprs)
+          valid? (fn [t]
+                   (loop [j 0]
+                     (if (clojure.core/== j k)
+                       true
+                       (let [e (clojure.core/nth exprs j)
+                             tv (long (clojure.core/nth t j))]
+                         (and (if (integer? e)
+                                (clojure.core/== (long e) tv)
+                                (dom-contains? (:dom (clojure.core/nth columns j)) tv))
+                              (recur (unchecked-inc j)))))))
+          valid-tuples (into [] (comp (distinct) (filter valid?)) (:tuples c))]
     (empty? valid-tuples) (pb/ctx-unsat! ctx)
 
-    (clojure.core/= (clojure.core/count valid-tuples) 1)
-    (let [t (first valid-tuples)]
+    (clojure.core/== (clojure.core/count valid-tuples) 1)
+    (let [t (clojure.core/nth valid-tuples 0)]
       (dotimes [j k]
         (pb/post-formula (->FDRel := (clojure.core/nth exprs j) (clojure.core/nth t j)) ctx :pos)))
 
-    :let [s-vars (mapv (fn [_] (pb/fresh-aux! ctx)) valid-tuples)]
-    ;; At least one tuple must be active + forward: s_t => (exprs[j] = t[j])
+    ;; Strip constant columns (integer constants or :const-planned FD vars)
+    :let [active-cols (loop [j 0 acc (transient [])]
+                        (if (clojure.core/< j k)
+                          (let [p (clojure.core/nth columns j)]
+                            (if (and p (not= (:primary p) :const))
+                              (recur (unchecked-inc j) (conj! acc j))
+                              (recur (unchecked-inc j) acc)))
+                          (persistent! acc)))
+          ak (clojure.core/count active-cols)
+          ^IntClauseStore store (:store ctx)
+          ^IdentityHashMap pids (:plan-ids (:ext ctx))]
+    ;; 0 non-constant columns -> already checked non-empty valid-tuples => tautology
+    (zero? ak) nil
+
+    ;; 1 non-constant column -> single unary domain clause (0 aux vars!)
+    (clojure.core/== ak 1)
+    (let [j0 (long (clojure.core/nth active-cols 0))
+          e0 (clojure.core/nth exprs j0)
+          p0 (clojure.core/nth columns j0)
+          vals-ok (into #{} (map #(long (clojure.core/nth % j0))) valid-tuples)]
+      (if (and store pids (contains? (:encodings p0) :direct))
+        (let [^PlanIds pid0 (.get pids p0)
+              all-vals (:vals p0)]
+          (when (clojure.core/< (clojure.core/count vals-ok) (clojure.core/count all-vals))
+            (let [^ints buf (int-array (clojure.core/count vals-ok))]
+              (loop [xs (seq vals-ok) idx 0]
+                (when xs
+                  (aset buf idx (int (pid-direct-eq pid0 (long (first xs)))))
+                  (recur (next xs) (unchecked-inc idx))))
+              (.addClause store buf (alength buf)))))
+        (pb/post-formula (apply sat/OR (map #(->FDRel := e0 %) vals-ok)) ctx :pos)))
+
+    ;; 2 distinct direct-encoded columns -> zero-aux-var bidirectional GAC!
+    (and (clojure.core/== ak 2)
+         store pids
+         (let [j0 (long (clojure.core/nth active-cols 0))
+               j1 (long (clojure.core/nth active-cols 1))
+               p0 (clojure.core/nth columns j0)
+               p1 (clojure.core/nth columns j1)]
+           (and (not= (clojure.core/nth exprs j0) (clojure.core/nth exprs j1))
+                (contains? (:encodings p0) :direct)
+                (contains? (:encodings p1) :direct))))
+    (let [j0 (long (clojure.core/nth active-cols 0))
+          j1 (long (clojure.core/nth active-cols 1))
+          p0 (clojure.core/nth columns j0)
+          p1 (clojure.core/nth columns j1)]
+      (post-table-in-2col-direct! store (.get pids p0) p0 (.get pids p1) p1 valid-tuples j0 j1))
+
+    ;; 3 distinct direct-encoded columns with functional (c0, c1) -> c2 (DFA!) -> zero-aux-var GAC!
+    (and (clojure.core/== ak 3)
+         store pids
+         (let [j0 (long (clojure.core/nth active-cols 0))
+               j1 (long (clojure.core/nth active-cols 1))
+               j2 (long (clojure.core/nth active-cols 2))
+               e0 (clojure.core/nth exprs j0)
+               e1 (clojure.core/nth exprs j1)
+               e2 (clojure.core/nth exprs j2)
+               p0 (clojure.core/nth columns j0)
+               p1 (clojure.core/nth columns j1)
+               p2 (clojure.core/nth columns j2)]
+           (and (not= e0 e1) (not= e0 e2) (not= e1 e2)
+                (contains? (:encodings p0) :direct)
+                (contains? (:encodings p1) :direct)
+                (contains? (:encodings p2) :direct)
+                (try-post-table-in-3col-dfa! store
+                                             (.get pids p0) p0
+                                             (.get pids p1) p1
+                                             (.get pids p2) p2
+                                             valid-tuples j0 j1 j2))))
+    nil
+
+    ;; General k >= 3 (or NFA / repeated var / non-direct): single-pass HashMap support accumulation!
+    (and store pids)
+    (let [nt (clojure.core/count valid-tuples)
+          ^ints s-ids (int-array nt)
+          _ (dotimes [ti nt] (aset s-ids ti (int (pb/fresh-aux-int! ctx))))
+          supports (object-array ak)]
+      (dotimes [ai ak]
+        (let [p (clojure.core/nth columns (long (clojure.core/nth active-cols ai)))]
+          (when (contains? (:encodings p) :direct)
+            (aset supports ai (HashMap.)))))
+      ;; At least one tuple active
+      (.addClause store s-ids nt)
+      ;; Forward implications + single-pass direct-column support collection
+      (dotimes [ti nt]
+        (let [t (clojure.core/nth valid-tuples ti)
+              sid (aget s-ids ti)
+              neg-s (int (clojure.core/- sid))]
+          (dotimes [ai ak]
+            (let [j (long (clojure.core/nth active-cols ai))
+                  p (clojure.core/nth columns j)
+                  tv (long (clojure.core/nth t j))
+                  ^HashMap sup-map (aget supports ai)]
+              (if sup-map
+                (let [^PlanIds pid (.get pids p)
+                      lit (int (pid-direct-eq pid tv))]
+                  (.addBinary store neg-s lit)
+                  (let [^ArrayList lst (.get sup-map tv)]
+                    (if lst
+                      (.add lst (Integer/valueOf sid))
+                      (let [nl (ArrayList. 4)]
+                        (.add nl (Integer/valueOf (int (clojure.core/- lit))))
+                        (.add nl (Integer/valueOf sid))
+                        (.put sup-map tv nl)))))
+                (let [eq-lit (var-eq-lit ctx p tv :pos)]
+                  (cond
+                    (true? eq-lit) nil
+                    (false? eq-lit) (.addUnit store neg-s)
+                    :else (.addBinary store neg-s (int (pb/intern-lit! ctx eq-lit))))))))))
+      ;; Emit GAC support clauses for every direct column
+      (dotimes [ai ak]
+        (when-let [^HashMap sup-map (aget supports ai)]
+          (let [j (long (clojure.core/nth active-cols ai))
+                p (clojure.core/nth columns j)
+                ^PlanIds pid (.get pids p)]
+            (doseq [v (:vals p)]
+              (let [vl (long v)
+                    ^ArrayList lst (.get sup-map vl)]
+                (if lst
+                  (let [sz (.size lst)
+                        ^ints buf (int-array sz)]
+                    (dotimes [idx sz]
+                      (aset buf idx (.intValue ^Integer (.get lst idx))))
+                    (.addClause store buf sz))
+                  (.addUnit store (int (clojure.core/- (pid-direct-eq pid vl))))))))))
+      nil)
+
+    ;; Symbolic fallback (when ctx is non-int-mode)
+    :let [s-vars (mapv (fn [_] (pb/fresh-aux! ctx)) valid-tuples)
+          supports (mapv #(when (and % (contains? (:encodings %) :direct)) (HashMap.)) columns)]
     :do (do
           (pb/emit-clause! ctx s-vars)
           (dotimes [ti (clojure.core/count valid-tuples)]
             (let [t (clojure.core/nth valid-tuples ti)
-                  s (clojure.core/nth s-vars ti)]
+                  s (clojure.core/nth s-vars ti)
+                  neg-s (sat/negate s)]
               (dotimes [j k]
-                (let [e (clojure.core/nth exprs j)
-                      tv (long (clojure.core/nth t j))]
-                  (when-not (integer? e)
-                    (let [eq-lit (var-eq-lit ctx (get plans e) tv :pos)]
-                      (pb/emit-clause! ctx [(sat/negate s) eq-lit]))))))))
-    ;; Support clauses (GAC!) for direct-encoded columns
+                (when-let [plan (clojure.core/nth columns j)]
+                  (let [tv (long (clojure.core/nth t j))
+                        eq-lit (var-eq-lit ctx plan tv :pos)]
+                    (pb/emit-clause! ctx [neg-s eq-lit])
+                    (when-let [^HashMap sup (clojure.core/nth supports j)]
+                      (let [prior (.get sup tv)]
+                        (.put sup tv (if prior (conj prior s) [(sat/negate eq-lit) s]))))))))))
     (dotimes [j k]
-      (b/cond
-        :when-let [plan (get plans (clojure.core/nth exprs j))]
-        :when (contains? (:encodings plan) :direct)
-        :let [by-val (group-by (fn [ti] (long (clojure.core/nth (clojure.core/nth valid-tuples ti) j)))
-                               (range (clojure.core/count valid-tuples)))]
-        (doseq [v (:vals plan)]
-          (let [v (long v)
-                sups (mapv #(clojure.core/nth s-vars %) (get by-val v))]
-            (if (empty? sups)
-              (pb/emit-clause! ctx [(sat/negate (direct-eq-lit plan v))])
-              (pb/emit-clause! ctx (into [(sat/negate (direct-eq-lit plan v))] sups)))))))))
+      (when-let [^HashMap sup (clojure.core/nth supports j)]
+        (let [plan (clojure.core/nth columns j)]
+          (doseq [v (:vals plan)]
+            (let [vl (long v)]
+              (pb/emit-clause! ctx (or (.get sup vl)
+                                       [(sat/negate (direct-eq-lit plan vl))])))))))))
 
 (defn- post-table-notin! [^FDTable c ctx]
   (let [{:keys [plans]} (fd-ctx ctx)
@@ -7888,9 +8686,11 @@
           plans (into {} (for [[v info] domains]
                            [v (plan-var-encoding v info (get usage v))]))
           user-fd-vars (into [] (keep (fn [[v info]] (when (:user? info) v))) domains)
-          ctx (pb/make-compile-ctx {:domains domains :plans plans})]
-    ;; Record all declared, graph, and formula-referenced bool vars so even unconstrained/guarded vars appear in solutions
+          pids (IdentityHashMap. (clojure.core/count plans))
+          ctx (pb/make-int-compile-ctx {:domains domains :plans plans :plan-ids pids})]
+    ;; Pre-allocate contiguous SAT variable IDs per FD plan, record bools, emit axioms & constraints
     :do (binding [*known-bool-vars* bool-vars]
+          (init-plan-ids! ctx plans pids)
           (doseq [dbv declared-bool-vars]
             (pb/record-user-bool! ctx dbv))
           (doseq [gbv graph-bool-vars]
@@ -7901,13 +8701,11 @@
             (emit-domain-axioms! ctx plan))
           (doseq [c constraints]
             (pb/post-formula c ctx :pos)))
-    ;; Compile optional optimization objective & map to integer IR
+    ;; Compile optional optimization objective & finalize integer IR directly (zero second pass!)
     :let [obj-spec (when obj-sense
                      (binding [*known-bool-vars* bool-vars]
                        (compile-fd-objective ctx obj-sense obj-expr')))
-          all-primary-vars (mapcat #(primary-sat-vars (val %)) plans)
-          compiled (assoc (pb/finalize-ctx ctx) :extra-vars all-primary-vars)
-          mapped (pb/compiled->int-ir compiled obj-spec)
+          mapped (pb/finalize-int-ir ctx obj-spec nil)
           sat-opt (when (and obj-sense
                              (not (:unsat? (:ir mapped)))
                              (empty? (:pbs (:ir mapped))))
@@ -7922,8 +8720,7 @@
            :lazy-graphs lazy-graphs
            :sat-opt sat-opt
            :lazy-cuts-fn lazy-cuts-fn
-           :user-fd-vars user-fd-vars
-           :user-bools (:user-bools compiled))))
+           :user-fd-vars user-fd-vars)))
 
 (defn- decode-fd-var [plan sym->int true-vars]
   (let [var-true? (fn [v] (contains? true-vars (int (get sym->int v))))]

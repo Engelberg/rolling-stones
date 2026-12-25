@@ -1,5 +1,9 @@
 package rolling_stones.solver;
 
+import org.sat4j.core.VecInt;
+import org.sat4j.specs.ContradictionException;
+import org.sat4j.specs.ISolver;
+
 import java.util.Arrays;
 
 /**
@@ -74,6 +78,22 @@ public final class IntClauseStore {
         totalLiterals += 3;
     }
 
+    public void addQuad(int a, int b, int c, int d) {
+        if (unsat) return;
+        if (a == -b || a == -c || a == -d || b == -c || b == -d || c == -d) return;
+        if (a == b) { addTernary(a, c, d); return; }
+        if (a == c || b == c) { addTernary(a, b, d); return; }
+        if (a == d || b == d || c == d) { addTernary(a, b, c); return; }
+        ensureCapacity(5);
+        data[used++] = 4;
+        data[used++] = a;
+        data[used++] = b;
+        data[used++] = c;
+        data[used++] = d;
+        clauseCount++;
+        totalLiterals += 4;
+    }
+
     public void addClause(int[] lits, int len) {
         if (unsat) return;
         if (len == 0) { unsat = true; return; }
@@ -100,6 +120,24 @@ public final class IntClauseStore {
         used += out;
         clauseCount++;
         totalLiterals += out;
+    }
+
+    /** Batch-load all stored clauses into any ISolver (e.g. Sat4j) with minimal boxing. */
+    public void loadIntoSolver(ISolver solver) throws ContradictionException {
+        if (unsat) throw new ContradictionException("Contradiction in IntClauseStore");
+        VecInt v = new VecInt(16);
+        int p = 0;
+        final int[] d = this.data;
+        final int end = this.used;
+        while (p < end) {
+            int len = d[p++];
+            v.clear();
+            v.ensure(len);
+            for (int i = 0; i < len; i++) {
+                v.unsafePush(d[p++]);
+            }
+            solver.addClause(v);
+        }
     }
 
     /** Materialize as Java array of int[] (used only if caller explicitly inspects :clauses). */

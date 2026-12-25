@@ -373,7 +373,7 @@
 (defn report-stats [stats counters]
   (merge (if (:unsat? stats)
            stats
-           (select-keys stats [:solver :engine :sat-vars :clauses :card-constraints :pb-constraints]))
+           (select-keys stats [:solver :engine :sat-vars :clauses :card-constraints :pb-constraints :xor-constraints]))
          initial-counters counters))
 
 (defn- query!

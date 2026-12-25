@@ -54,6 +54,10 @@ final class XorEngine {
     boolean explicitDirty = false;
     private boolean explicitFallbackToCnf = false;
 
+    // Globally valid units discovered during in-search pivoting (re-asserted at level 0!)
+    private int[] derivedGlobalUnits = new int[16];
+    private int derivedGlobalUnitCount = 0;
+
     XorEngine(CdclEngine engine) {
         this.e = engine;
     }
@@ -63,6 +67,35 @@ final class XorEngine {
         explicitXors.clear();
         explicitDirty = false;
         explicitFallbackToCnf = false;
+        derivedGlobalUnitCount = 0;
+    }
+
+    boolean flushDerivedGlobalUnits() {
+        if (derivedGlobalUnitCount == 0) return true;
+        if (e.depth > 0) e.backtrack(0);
+        for (int i = 0; i < derivedGlobalUnitCount; i++) {
+            int lit = derivedGlobalUnits[i];
+            if (e.val[lit] < 0) {
+                e.inconsistent = true;
+                return false;
+            }
+            if (e.val[lit] == 0) {
+                e.assignLevel0(lit);
+            }
+        }
+        derivedGlobalUnitCount = 0;
+        if (e.propagate() != 0) {
+            e.inconsistent = true;
+            return false;
+        }
+        return true;
+    }
+
+    private void recordDerivedGlobalUnit(int lit) {
+        if (derivedGlobalUnitCount == derivedGlobalUnits.length) {
+            derivedGlobalUnits = Arrays.copyOf(derivedGlobalUnits, derivedGlobalUnits.length * 2);
+        }
+        derivedGlobalUnits[derivedGlobalUnitCount++] = lit;
     }
 
     private void clearMatrixState() {
@@ -256,7 +289,7 @@ final class XorEngine {
             int[] masks = new int[cap];
 
             for (int i = 0; i < e.clauseCount; i++) {
-                if ((i & 1023) == 0 && e.isTimeExpired()) return true;
+                if ((i & 1023) == 0 && e.isTimeExpired()) { explicitDirty = hasExplicit; return true; }
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0 || (hdr0 & 0x10000000) != 0 || (hdr0 & 0x0FFFFFFF) != 3) continue;
@@ -320,7 +353,7 @@ final class XorEngine {
             int[] masks = new int[cap];
 
             for (int i = 0; i < e.clauseCount; i++) {
-                if ((i & 1023) == 0 && e.isTimeExpired()) return true;
+                if ((i & 1023) == 0 && e.isTimeExpired()) { explicitDirty = hasExplicit; return true; }
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0 || (hdr0 & 0x10000000) != 0 || (hdr0 & 0x0FFFFFFF) != 4) continue;
@@ -475,6 +508,7 @@ final class XorEngine {
         for (int col = 0; col < numCols && pivotRow < rawRows; col++) {
             if ((col & 31) == 0 && e.isTimeExpired()) {
                 clearMatrixState();
+                explicitDirty = hasExplicit;
                 return true;
             }
             int w = col >>> 6;
@@ -958,6 +992,7 @@ final class XorEngine {
                             int impLit = rhs[r] ? (bv << 1) : ((bv << 1) | 1);
                             watchCol[r] = bcR;
                             basicCol[r] = -1;
+                            recordDerivedGlobalUnit(impLit);
                             if (e.val[impLit] == 0) {
                                 int slot = snapshotRowReason(r, impLit);
                                 e.assignXor(impLit, slot);

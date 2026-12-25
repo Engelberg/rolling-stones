@@ -2,7 +2,7 @@
   "Differential fuzzing, independent RUP proof verification, :solver selection API,
    and edge-case tests for NeonSolver vs Sat4j."
   (:require [clojure.test :refer [deftest is testing]]
-            [rolling-stones.core :as core :refer [! OR AND XOR at-most at-least exactly]]
+            [rolling-stones.core :as core :refer [! OR AND XOR IFF at-most at-least exactly]]
             [rolling-stones.sat :as sat]
             [rolling-stones.pb :as pb]
             [rolling-stones.fd :as fd]
@@ -431,3 +431,75 @@
           (is (true? (.isSatisfiable ns)))
           (is (true? (.verifyCurrentModel ns)))
           (is (= (not (even? round)) (.model ns 4))))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Phase 4 compilation tests: native XOR parity emission, direct 2-col &
+;;    3-col DFA table encodings, and integer-first FD/BV/PB compilation
+;; ---------------------------------------------------------------------------
+
+(deftest phase4-compilation-optimizations-test
+  (testing "Native XOR/IFF chain flattening matches Sat4j identically across parity, duplicates, and optimization"
+    ;; Long XOR chain with duplicates, negations, and nested IFF
+    (let [f1 (reduce XOR [:a :b :c :d :e :f :g :h])
+          f2 (! (reduce XOR [:a (! :b) :c :a :d])) ;; :a cancels :a!
+          f3 (IFF :b (XOR :e (XOR :f :g)))
+          model [f1 f2 f3 (at-least 3 [:a :b :c :d :e :f :g :h])]
+          s4j-all (set (core/solutions-symbolic-formula model {:solver :sat4j}))
+          neo-all (set (core/solutions-symbolic-formula model {:solver :neon}))
+          rep (core/solve-symbolic-formula model {:solver :neon :return :solution-report})]
+      (is (= s4j-all neo-all))
+      (is (= 8 (:sat-vars (:stats rep)))) ;; Zero Tseitin aux vars for native XOR chains!
+      (is (pos? (:xor-constraints (:stats rep) 0)))
+      ;; Optimization over native XOR chains matches Sat4j
+      (let [o1 (core/solve-symbolic-formula model {:solver :sat4j :minimize [:a :b :c :d :e :f :g :h]})
+            o2 (core/solve-symbolic-formula model {:solver :neon :minimize [:a :b :c :d :e :f :g :h]})]
+        (is (= (:objective (meta o1)) (:objective (meta o2)))))))
+
+  (testing "Direct 2-column and 3-column functional (DFA) fd/table-in & fd/regular match Sat4j & NFA"
+    ;; 2-column table with 0 aux vars (including 2-val and sparse set domains)
+    (let [m2 [(fd/in :x #{10 20 30})
+              (fd/in :y #{1 2 3 4})
+              (fd/table-in [:x :y] [[10 1] [10 2] [20 2] [20 3] [30 4]])]
+          st2 (fd/stats m2)]
+      (is (= 0 (:aux-sat-vars st2)))
+      (is (= (set (fd/solutions m2 {:solver :sat4j}))
+             (set (fd/solutions m2 {:solver :neon}))))
+      (is (= #{{:x 10 :y 1} {:x 10 :y 2} {:x 20 :y 2} {:x 20 :y 3} {:x 30 :y 4}}
+             (set (fd/solutions m2 {:solver :neon})))))
+
+    ;; 3-column functional table (0 aux vars) vs non-functional table (selector fallback)
+    (let [m3-func [(fd/in-all [:a :b] 0 2)
+                   (fd/in :c 0 4)
+                   (fd/table-in [:a :b :c]
+                                (for [a (range 3) b (range 3)] [a b (+ a b)]))]
+          st3-func (fd/stats m3-func)
+          m3-nonfunc [(fd/in-all [:a :b :c] 0 2)
+                      (fd/table-in [:a :b :c]
+                                   [[0 0 0] [0 0 1] [1 1 2] [2 0 1] [2 0 2]])]]
+      (is (= 0 (:aux-sat-vars st3-func)))
+      (is (= (set (fd/solutions m3-func {:solver :sat4j}))
+             (set (fd/solutions m3-func {:solver :neon}))))
+      (is (= 9 (count (fd/solutions m3-func {:solver :neon}))))
+      (is (= (set (fd/solutions m3-nonfunc {:solver :sat4j}))
+             (set (fd/solutions m3-nonfunc {:solver :neon}))))
+      (is (= 5 (count (fd/solutions m3-nonfunc {:solver :neon})))))
+
+    ;; Table with constant columns and repeated variable columns
+    (let [m-const [(fd/in :x 1 3)
+                   (fd/in :y 1 3)
+                   (fd/table-in [:x 2 :y] [[1 2 3] [2 2 1] [3 1 2]])]
+          m-rep [(fd/in :x 1 3)
+                 (fd/in :y 1 3)
+                 (fd/table-in [:x :x :y] [[1 1 2] [1 2 3] [2 2 3]])]]
+      (is (= #{{:x 1 :y 3} {:x 2 :y 1}} (set (fd/solutions m-const {:solver :neon}))))
+      (is (= #{{:x 1 :y 2} {:x 2 :y 3}} (set (fd/solutions m-rep {:solver :neon}))))))
+
+  (testing "Direct DFA fd/regular uses zero transition selector aux vars and matches Sat4j"
+    (let [m [(fd/in-all [:c0 :c1 :c2 :c3 :c4 :c5] 0 1)
+             (fd/regular [:c0 :c1 :c2 :c3 :c4 :c5] "0*1{2}0+10*")]
+          st (fd/stats m)
+          s1 (set (fd/solutions m {:solver :sat4j}))
+          s2 (set (fd/solutions m {:solver :neon}))]
+      (is (= 0 (:aux-sat-vars st)))
+      (is (= s1 s2))
+      (is (= 6 (count s2))))))

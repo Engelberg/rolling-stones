@@ -2750,7 +2750,11 @@ public final class CdclEngine {
         lastSolveWasSat = false;
         lastAssumptions = (assumptions.length == 0) ? EMPTY_INT : Arrays.copyOf(assumptions, assumptions.length);
 
-        // Propagate any pending level-0 units
+        // Propagate any pending level-0 units (including global units derived by XOR pivots)
+        if (!xorEngine.flushDerivedGlobalUnits()) {
+            inconsistent = true;
+            return STATUS_UNSAT;
+        }
         if (depth == 0 && propagate() != 0) {
             inconsistent = true;
             if (recordProof) proofClauses.add(EMPTY_INT);
