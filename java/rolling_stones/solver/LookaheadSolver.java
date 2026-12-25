@@ -52,6 +52,24 @@ final class LookaheadSolver {
     private int[] occLongOff;
     private int[] occLongRefs;   // offsets into longLits
 
+    // Immutable flat clause lists (shared zero-copy across parallel workers) for Reversible Sparse Sets
+    private int totalBin;
+    private int[] clBin;         // flat [a0, b0, a1, b1, ...]
+    private int totalC3;
+    private int[] cl3;           // flat [a0, b0, c0, ...]
+    private int totalLong;
+    private int[] clLongOff;     // offsets into longLits
+
+    // Per-worker Reversible Sparse Sets (Knuth DLX / MiniCP O(1) swap-remove & O(1) backtrack!)
+    private int[] activeBin;
+    private int activeBinSize;
+    private int[] activeC3;
+    private int activeC3Size;
+    private int[] activeLong;
+    private int activeLongSize;
+    private int[] activeVars;
+    private int activeVarSize;
+
     // Per-node lookahead heuristic arrays
     private int[] binCnt;        // active binary occurrences per lit
     private int[] ternCnt;       // active ternary occurrences per lit
@@ -62,8 +80,12 @@ final class LookaheadSolver {
     private int[] windfalls;
 
     // Explicit iterative DFS frame stack (depth <= numVars + 2)
-    private int[] frameTrail;    // trailEnd saved before branching on frameLit
-    private int[] frameLit;      // first chosen literal; on backtrack we force frameLit^1!
+    private int[] frameTrail;      // trailEnd saved before branching on frameLit
+    private int[] frameLit;        // first chosen literal; on backtrack we force frameLit^1!
+    private int[] frameActiveBin;  // Reversible Sparse Set checkpoints (O(1) undo!)
+    private int[] frameActiveC3;
+    private int[] frameActiveLong;
+    private int[] frameActiveVars;
 
     // Budgets & counters
     private long nodes = 0;
@@ -89,6 +111,12 @@ final class LookaheadSolver {
         this.longLits = parent.longLits;
         this.occLongOff = parent.occLongOff;
         this.occLongRefs = parent.occLongRefs;
+        this.totalBin = parent.totalBin;
+        this.clBin = parent.clBin;
+        this.totalC3 = parent.totalC3;
+        this.cl3 = parent.cl3;
+        this.totalLong = parent.totalLong;
+        this.clLongOff = parent.clLongOff;
         this.externalStop = externalStop;
 
         this.val = new byte[maxLit + 2];
@@ -101,6 +129,11 @@ final class LookaheadSolver {
         this.windfalls = new int[numVars + 4];
         this.frameTrail = new int[numVars + 8];
         this.frameLit = new int[numVars + 8];
+        this.frameActiveBin = new int[numVars + 8];
+        this.frameActiveC3 = new int[numVars + 8];
+        this.frameActiveLong = new int[numVars + 8];
+        this.frameActiveVars = new int[numVars + 8];
+        initSparseSets();
     }
 
     /** Check whether the current formula qualifies as a compact high-LBD pure-CNF core. */
@@ -178,6 +211,21 @@ final class LookaheadSolver {
         }
     }
 
+    private void initSparseSets() {
+        activeBin = new int[totalBin];
+        for (int i = 0; i < totalBin; i++) activeBin[i] = i;
+        activeBinSize = totalBin;
+        activeC3 = new int[totalC3];
+        for (int i = 0; i < totalC3; i++) activeC3[i] = i;
+        activeC3Size = totalC3;
+        activeLong = new int[totalLong];
+        for (int i = 0; i < totalLong; i++) activeLong[i] = i;
+        activeLongSize = totalLong;
+        activeVars = new int[numVars];
+        for (int i = 0; i < numVars; i++) activeVars[i] = i + 1;
+        activeVarSize = numVars;
+    }
+
     private void loadTrailSnapshot(int[] snap) {
         Arrays.fill(val, (byte) 0);
         trailEnd = snap.length;
@@ -188,6 +236,10 @@ final class LookaheadSolver {
             trail[i] = l;
         }
         qhead = trailEnd;
+        activeBinSize = totalBin;
+        activeC3Size = totalC3;
+        activeLongSize = totalLong;
+        activeVarSize = numVars;
     }
 
     /** Parallel Cube-and-Conquer Lookahead: expands disjoint cubes at top levels and work-steals across N threads. */
@@ -537,6 +589,24 @@ final class LookaheadSolver {
             }
         }
 
+        // Save compact immutable clause lists for Reversible Sparse Set node evaluation
+        totalBin = binCount;
+        clBin = new int[binCount * 2];
+        for (int i = 0; i < binCount; i++) {
+            clBin[i << 1] = tmpBinA[i];
+            clBin[(i << 1) | 1] = tmpBinB[i];
+        }
+        totalC3 = c3Count;
+        cl3 = new int[c3Count * 3];
+        for (int i = 0; i < c3Count; i++) {
+            int b = i * 3;
+            cl3[b] = c3A[i];
+            cl3[b + 1] = c3B[i];
+            cl3[b + 2] = c3C[i];
+        }
+        totalLong = longCount;
+        clLongOff = hasLong ? Arrays.copyOf(longStarts, longCount) : new int[0];
+
         // Allocate reusable lookahead & DFS buffers
         binCnt = new int[maxLit + 2];
         ternCnt = new int[maxLit + 2];
@@ -546,6 +616,11 @@ final class LookaheadSolver {
         windfalls = new int[numVars + 4];
         frameTrail = new int[numVars + 8];
         frameLit = new int[numVars + 8];
+        frameActiveBin = new int[numVars + 8];
+        frameActiveC3 = new int[numVars + 8];
+        frameActiveLong = new int[numVars + 8];
+        frameActiveVars = new int[numVars + 8];
+        initSparseSets();
 
         // Propagate any newly discovered units at root
         qhead = 0;
@@ -773,6 +848,10 @@ final class LookaheadSolver {
                 while (sp > 0) {
                     sp--;
                     undoTo(frameTrail[sp]);
+                    activeBinSize = frameActiveBin[sp];
+                    activeC3Size = frameActiveC3[sp];
+                    activeLongSize = frameActiveLong[sp];
+                    activeVarSize = frameActiveVars[sp];
                     int alt = frameLit[sp] ^ 1;
                     val[alt] = 1;
                     val[alt ^ 1] = -1;
@@ -791,6 +870,10 @@ final class LookaheadSolver {
             nodes++;
             frameTrail[sp] = trailEnd;
             frameLit[sp] = chosenLit;
+            frameActiveBin[sp] = activeBinSize;
+            frameActiveC3[sp] = activeC3Size;
+            frameActiveLong[sp] = activeLongSize;
+            frameActiveVars[sp] = activeVarSize;
             sp++;
 
             val[chosenLit] = 1;
@@ -803,6 +886,10 @@ final class LookaheadSolver {
                 while (sp > 0) {
                     sp--;
                     undoTo(frameTrail[sp]);
+                    activeBinSize = frameActiveBin[sp];
+                    activeC3Size = frameActiveC3[sp];
+                    activeLongSize = frameActiveLong[sp];
+                    activeVarSize = frameActiveVars[sp];
                     int alt = frameLit[sp] ^ 1;
                     val[alt] = 1;
                     val[alt ^ 1] = -1;
@@ -831,65 +918,136 @@ final class LookaheadSolver {
      */
     private int selectDecisionAtNode() {
         final byte[] val = this.val;
-        final int[] binOff = this.binOff;
-        final int[] binAdj = this.binAdj;
-        final int[] occ3Off = this.occ3Off;
-        final int[] occ3Pairs = this.occ3Pairs;
         final int[] binCnt = this.binCnt;
         final int[] ternCnt = this.ternCnt;
         final double[] litH = this.litH;
+        final int[] clBin = this.clBin;
+        final int[] cl3 = this.cl3;
+        final int[] activeBin = this.activeBin;
+        final int[] activeC3 = this.activeC3;
+        final int[] activeVars = this.activeVars;
 
         for (int pass = 0; pass < 8; pass++) {
-            int unassigned = 0;
             boolean pureFound = false;
 
-            // 1. Compute exact active binary & ternary occurrences per unassigned literal
-            for (int l = 2; l <= maxLit; l++) {
-                if (val[l] != 0) continue;
-                int b = 0;
-                int t = 0;
+            // 1a. Shrink activeVars reversible sparse set & reset counters ONLY for unassigned vars
+            int vSize = activeVarSize;
+            for (int i = 0; i < vSize; ) {
+                int v = activeVars[i];
+                int pos = v << 1;
+                if (val[pos] != 0) {
+                    vSize--;
+                    activeVars[i] = activeVars[vSize];
+                    activeVars[vSize] = v;
+                    continue;
+                }
+                int neg = pos | 1;
+                binCnt[pos] = 0;
+                binCnt[neg] = 0;
+                ternCnt[pos] = 0;
+                ternCnt[neg] = 0;
+                i++;
+            }
+            activeVarSize = vSize;
+            if (vSize == 0) return -2; // SAT!
+            int unassigned = vSize;
 
-                // Active binary clauses containing l <=> edges from l^1 to unassigned q
-                int nl = l ^ 1;
-                for (int i = binOff[nl], end = binOff[nl + 1]; i < end; i++) {
-                    if (val[binAdj[i]] == 0) b++;
+            // 1b. Single-pass Reversible Sparse Set count over active binary clauses (swap-remove satisfied!)
+            int bSize = activeBinSize;
+            for (int i = 0; i < bSize; ) {
+                int idx = activeBin[i];
+                int b = idx << 1;
+                int l0 = clBin[b], l1 = clBin[b | 1];
+                byte v0 = val[l0], v1 = val[l1];
+                if (v0 > 0 || v1 > 0) {
+                    bSize--;
+                    activeBin[i] = activeBin[bSize];
+                    activeBin[bSize] = idx;
+                    continue;
                 }
-                // Active ternary/reduced-binary clauses containing l
-                for (int i = occ3Off[l], end = occ3Off[l + 1]; i < end; i += 2) {
-                    byte vx = val[occ3Pairs[i]];
-                    if (vx > 0) continue;
-                    byte vy = val[occ3Pairs[i + 1]];
-                    if (vy > 0) continue;
-                    if (vx < 0 || vy < 0) b++;
-                    else t++;
+                if (v0 == 0 && v1 == 0) {
+                    binCnt[l0]++;
+                    binCnt[l1]++;
                 }
-                if (hasLong) {
-                    final int[] lLits = this.longLits;
-                    for (int i = occLongOff[l], end = occLongOff[l + 1]; i < end; i++) {
-                        int off = occLongRefs[i];
-                        int len = lLits[off];
-                        int un = 0;
-                        boolean sat = false;
-                        for (int k = 1; k <= len; k++) {
-                            byte vk = val[lLits[off + k]];
-                            if (vk > 0) { sat = true; break; }
-                            if (vk == 0) un++;
-                        }
-                        if (sat) continue;
-                        if (un == 2) b++;
-                        else if (un >= 3) t++;
+                i++;
+            }
+            activeBinSize = bSize;
+
+            // 1c. Single-pass Reversible Sparse Set count over active ternary clauses (3x less work + O(1) prune!)
+            int c3Size = activeC3Size;
+            for (int i = 0; i < c3Size; ) {
+                int idx = activeC3[i];
+                int b = idx * 3;
+                int l0 = cl3[b], l1 = cl3[b + 1], l2 = cl3[b + 2];
+                byte v0 = val[l0], v1 = val[l1], v2 = val[l2];
+                if (v0 > 0 || v1 > 0 || v2 > 0) {
+                    c3Size--;
+                    activeC3[i] = activeC3[c3Size];
+                    activeC3[c3Size] = idx;
+                    continue;
+                }
+                if (v0 < 0) {
+                    binCnt[l1]++;
+                    binCnt[l2]++;
+                } else if (v1 < 0) {
+                    binCnt[l0]++;
+                    binCnt[l2]++;
+                } else if (v2 < 0) {
+                    binCnt[l0]++;
+                    binCnt[l1]++;
+                } else {
+                    ternCnt[l0]++;
+                    ternCnt[l1]++;
+                    ternCnt[l2]++;
+                }
+                i++;
+            }
+            activeC3Size = c3Size;
+
+            // 1d. Single-pass Reversible Sparse Set count over active long clauses (if any)
+            if (hasLong) {
+                final int[] lLits = this.longLits;
+                final int[] clLongOff = this.clLongOff;
+                final int[] activeLong = this.activeLong;
+                int lSize = activeLongSize;
+                for (int i = 0; i < lSize; ) {
+                    int idx = activeLong[i];
+                    int off = clLongOff[idx];
+                    int len = lLits[off];
+                    int un = 0;
+                    boolean sat = false;
+                    for (int k = 1; k <= len; k++) {
+                        byte vk = val[lLits[off + k]];
+                        if (vk > 0) { sat = true; break; }
+                        if (vk == 0) un++;
                     }
+                    if (sat) {
+                        lSize--;
+                        activeLong[i] = activeLong[lSize];
+                        activeLong[lSize] = idx;
+                        continue;
+                    }
+                    if (un == 2) {
+                        for (int k = 1; k <= len; k++) {
+                            int l = lLits[off + k];
+                            if (val[l] == 0) binCnt[l]++;
+                        }
+                    } else if (un >= 3) {
+                        for (int k = 1; k <= len; k++) {
+                            int l = lLits[off + k];
+                            if (val[l] == 0) ternCnt[l]++;
+                        }
+                    }
+                    i++;
                 }
-                binCnt[l] = b;
-                ternCnt[l] = t;
+                activeLongSize = lSize;
             }
 
-            // 2. Pure-literal check & build candidate list + Heule h[l] weights
+            // 2. Pure-literal check & build candidate list + Heule h[l] weights (activeVars only!)
             int candN = 0;
-            for (int v = 1; v <= numVars; v++) {
+            for (int i = 0; i < vSize; i++) {
+                int v = activeVars[i];
                 int pos = v << 1;
-                if (val[pos] != 0) continue;
-                unassigned++;
                 int neg = pos | 1;
                 int bp = binCnt[pos], tp = ternCnt[pos];
                 int bn = binCnt[neg], tn = ternCnt[neg];
