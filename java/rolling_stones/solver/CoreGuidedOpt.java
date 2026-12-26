@@ -460,8 +460,7 @@ public final class CoreGuidedOpt {
     }
 
     private int allocFreshInternalLit() {
-        int extId = solver.nextFreeVarId(true);
-        return solver.registerAndMapLit(extId);
+        return engine.allocVar() << 1;
     }
 
     /** Assert (~guard => sum(lits) <= k) <=> (m - k)*guard + sum(~l_i) >= m - k. */

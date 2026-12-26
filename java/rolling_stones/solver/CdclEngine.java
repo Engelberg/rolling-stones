@@ -309,13 +309,22 @@ public final class CdclEngine {
     public long statReducedLiterals = 0;
     public long statReducedDB = 0;
     public long statRootUnits = 0;
+    public long statImportedUnits = 0;
     public long statBinaryClauses = 0;
+    public long statLearnedBinaryClauses = 0;
     public int totalAddedConstraints = 0;
 
     // Optional RUP proof recording (pure-CNF verification mode; zero overhead when false!)
     boolean recordProof = false;
     final ArrayList<int[]> proofOrigClauses = new ArrayList<>();
     final ArrayList<int[]> proofClauses = new ArrayList<>();
+
+    public void setRecordProof(boolean enable) {
+        this.recordProof = enable;
+        if (enable) {
+            xorEngine.enableProofMode();
+        }
+    }
 
     // Subsystems: Preprocessor, GF(2) XOR engine, and RoundingSat CuttingPlanes
     final Preprocessor preprocessor = new Preprocessor(this);
@@ -606,6 +615,8 @@ public final class CdclEngine {
         this.statConflicts += winner.statConflicts;
         this.statDecisions += winner.statDecisions;
         this.statPropagations += winner.statPropagations;
+        this.statImportedUnits += winner.statImportedUnits;
+        this.statLearnedBinaryClauses += winner.statLearnedBinaryClauses;
         backtrack(0);
         if (status == STATUS_UNSAT) {
             if (hasAssumptions) {
@@ -639,6 +650,7 @@ public final class CdclEngine {
             if (val[u] < 0) { inconsistent = true; return false; }
             if (val[u] == 0) {
                 assign(u, 0);
+                statImportedUnits++;
                 added = true;
             }
         }
@@ -676,6 +688,7 @@ public final class CdclEngine {
                     addBinWatch(scratchLits[0] ^ 1, scratchLits[1]);
                     addBinWatch(scratchLits[1] ^ 1, scratchLits[0]);
                     statBinaryClauses++;
+                    statLearnedBinaryClauses++;
                 } else {
                     allocClause(scratchLits, k, true, Math.min(2, k));
                 }
@@ -693,7 +706,10 @@ public final class CdclEngine {
         this.deadlineNanos = useTimeLimit ? System.nanoTime() + timeoutNanos : 0L;
         this.hasConflictLimit = false;
         this.conflictLimit = Long.MAX_VALUE;
-        if (inconsistent) return STATUS_UNSAT;
+        if (inconsistent) {
+            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+            return STATUS_UNSAT;
+        }
         if (depth > 0) backtrack(0);
         return solveCoreLoop(assumptions);
     }
@@ -768,6 +784,7 @@ public final class CdclEngine {
             addBinWatch(lits[0] ^ 1, lits[1]);
             addBinWatch(lits[1] ^ 1, lits[0]);
             statBinaryClauses++;
+            statLearnedBinaryClauses++;
             assign(lits[0], REASON_BIN_FLAG | (lits[1] ^ 1));
         } else {
             int cref = allocClause(lits, len, true, lbd);
@@ -2747,6 +2764,7 @@ public final class CdclEngine {
             addBinWatch(a ^ 1, b);
             addBinWatch(b ^ 1, a);
             statBinaryClauses++;
+            statLearnedBinaryClauses++;
             assign(a, REASON_BIN_FLAG | (b ^ 1));
             if (sharedPool != null) sharedPool.publishBinary(a, b, portfolioWorkerId);
         } else {
@@ -3256,7 +3274,10 @@ public final class CdclEngine {
         this.hasConflictLimit = maxConflicts > 0 && maxConflicts < Long.MAX_VALUE;
         this.conflictLimit = maxConflicts;
 
-        if (inconsistent) return STATUS_UNSAT;
+        if (inconsistent) {
+            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+            return STATUS_UNSAT;
+        }
 
         // Fast Path A: O(k) instant SAT reuse if previous complete model already satisfies all assumptions!
         if (lastSolveWasSat && lastSatNumVars == numVars && phaseMode != PHASE_RANDOM) {
@@ -3446,7 +3467,10 @@ public final class CdclEngine {
                     if (preprocessor.lastVivifyAddedBinaries && !preprocessor.bigSimplify()) return STATUS_UNSAT;
                 }
                 if (needRephase) rephase();
-                if (inconsistent) return STATUS_UNSAT;
+                if (inconsistent) {
+            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+            return STATUS_UNSAT;
+        }
                 if (propagate() != 0) {
                     inconsistent = true;
                     if (recordProof) proofClauses.add(EMPTY_INT);
@@ -3458,7 +3482,10 @@ public final class CdclEngine {
             // Check restart
             if (depth > nAssump && shouldRestart()) {
                 restart(nAssump);
-                if (inconsistent) return STATUS_UNSAT;
+                if (inconsistent) {
+            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+            return STATUS_UNSAT;
+        }
                 if (propagate() != 0) {
                     inconsistent = true;
                     return STATUS_UNSAT;
@@ -3819,7 +3846,9 @@ public final class CdclEngine {
         statReducedLiterals = 0;
         statReducedDB = 0;
         statRootUnits = 0;
+        statImportedUnits = 0;
         statBinaryClauses = 0;
+        statLearnedBinaryClauses = 0;
         totalAddedConstraints = 0;
         preprocessor.reset();
         xorEngine.reset();

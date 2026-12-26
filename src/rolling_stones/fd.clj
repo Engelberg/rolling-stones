@@ -7430,8 +7430,9 @@
         (emit-direct-support! store pid1 v1l pid0 vals0 (.get s1 v1l))))))
 
 (defn- try-post-table-in-3col-dfa!
-  "Zero-aux-var direct GAC encoding for 3-column functional direct-encoded FDTable
-   (e.g. every DFA layer from fd/regular). Returns true if functional and handled, false otherwise."
+  "Zero-aux-var direct encoding (forward transition implications + pairwise support clauses)
+   for 3-column functional direct-encoded FDTable (e.g. DFA layers from fd/regular).
+   Returns true if functional and handled, false otherwise."
   [^IntClauseStore store ^PlanIds pid0 p0 ^PlanIds pid1 p1 ^PlanIds pid2 p2 tuples j0 j1 j2]
   (let [j0 (long j0)
         j1 (long j1)

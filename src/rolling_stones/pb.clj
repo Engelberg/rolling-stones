@@ -275,7 +275,7 @@
     (clojure.core/= threads :auto)
     (long (min 8 (max 1 (.availableProcessors (Runtime/getRuntime)))))
     (and (integer? threads) (pos? threads))
-    (long (min 16 (long threads)))
+    (if (clojure.core/>= threads 16) 16 (long threads))
     :else
     (throw (ex-info (str "Invalid :threads " (pr-str threads)
                          "; expected a positive integer or :auto")
@@ -1153,11 +1153,32 @@
     (doseq [[_ e] (:terms this)]
       (record-formula-user-bools! e ctx))))
 
+(def ^:private plain-impls-cache (volatile! nil))
+
+(defn- only-record-and-default-impls? [impls]
+  (let [cached @plain-impls-cache]
+    (if (and cached (identical? (first cached) impls))
+      (second cached)
+      (let [ok? (every? (fn [cls]
+                          (or (nil? cls)
+                              (identical? cls Object)
+                              (identical? cls Boolean)
+                              (.isAssignableFrom clojure.lang.IRecord ^Class cls)))
+                        (keys impls))]
+        (vreset! plain-impls-cache [impls ok?])
+        ok?))))
+
 (defn- plain-non-record-lit? [l]
   (let [v (if (instance? Not l) (.-literal ^Not l) l)]
     (and (some? v)
          (not (boolean? v))
-         (not (instance? clojure.lang.IRecord v)))))
+         (not (instance? clojure.lang.IRecord v))
+         (not (instance? rolling_stones.pb.IBooleanFormula v))
+         (not (sat/library-node? v))
+         (let [impls (:impls IBooleanFormula)]
+           (or (only-record-and-default-impls? impls)
+               (identical? (find-protocol-impl IBooleanFormula v)
+                           (get impls Object)))))))
 
 (defn- intern-plain-user-lit! ^long [ctx l]
   (let [neg? (instance? Not l)
@@ -1782,7 +1803,7 @@
         nvars (max 1 (int (or num-vars 1)))
         n-clauses (+ (if clause-store (.clauseCount ^IntClauseStore clause-store) 0)
                      (count clauses))]
-    (when (and (instance? NeonSolver s) (clojure.core/> n-threads 1))
+    (when (and (nil? solver-fn) (instance? NeonSolver s) (clojure.core/> n-threads 1))
       (.setThreads ^NeonSolver s (int n-threads)))
     (configure-strategy! s strategy)
     (.newVar s nvars)
@@ -2459,23 +2480,50 @@
                          :optimal? true
                          :lazy-cut-rounds @cut-rounds}))))))))))))
 
+(defn- distinct-powers-of-two? [terms]
+  (let [n (count terms)]
+    (and (pos? n)
+         (clojure.core/<= n 60)
+         (loop [xs (seq terms)
+                seen 0]
+           (if-not xs
+             true
+             (let [c (first (first xs))]
+               (if (and (integer? c) (pos? c))
+                 (let [cl (long c)]
+                   (if (zero? (bit-and cl (dec cl)))
+                     (let [bit (Long/numberOfTrailingZeros cl)
+                           mask (bit-shift-left 1 bit)]
+                       (if (zero? (bit-and seen mask))
+                         (recur (next xs) (bit-or seen mask))
+                         false))
+                     false))
+                 false)))))))
+
+(defn- norm-obj-fits-long? [norm-obj]
+  (let [terms (:terms norm-obj)
+        limit 288230376151711744] ;; 2^58: plenty of headroom for 2*weightSum in signed long
+    (and (every? (fn [[c _]] (and (integer? c) (clojure.core/<= c limit))) terms)
+         (clojure.core/<= (reduce +' 0 (map first terms)) limit))))
+
 (defn ir-stats
   "Experimental. Compute a map of compiled solver statistics for an integer-level IR without invoking Sat4j.
    Optional opts map may contain :objective, :sat-opt, :opt-strategy, :solver-fn."
   ([ir] (ir-stats ir nil))
   ([ir opts]
-   (let [opts (validate-solver-opts! opts)]
+   (let [opts (validate-solver-opts! opts)
+         backend (validate-solver-choice! opts)]
      (if (:unsat? ir)
        {:unsat? true
         :solver :unsat
+        :engine backend
         :sat-vars 0
         :clauses 0
         :clause-literals 0
         :card-constraints 0
         :pb-constraints 0
         :total-constraints 0}
-       (let [{:keys [objective sat-opt opt-strategy solver solver-fn]} opts
-             backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
+       (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
              opt-mode (or opt-strategy :auto)
              use-sat-opt? (and (some? sat-opt)
                                (empty? (:pbs ir))
@@ -2506,12 +2554,18 @@
                               objective
                               (let [norm-obj (normalize-objective objective)
                                     terms (:terms norm-obj)
-                                    obj-span (reduce +' 0 (map first terms))]
+                                    obj-span (reduce +' 0 (map first terms))
+                                    neon-native? (and (clojure.core/= backend :neon)
+                                                      (norm-obj-fits-long? norm-obj))]
                                 (cond
                                   (empty? terms) :const
+                                  (and neon-native?
+                                       (not= opt-mode :linear)
+                                       (distinct-powers-of-two? terms))
+                                  :sat-binary
                                   (or (clojure.core/= opt-mode :binary)
                                       (and (clojure.core/= opt-mode :auto)
-                                           (clojure.core/> obj-span 64)))
+                                           (clojure.core/> obj-span (if neon-native? 32 64))))
                                   :pb-binary
                                   :else :pb-linear))
                               :else nil)
@@ -2536,12 +2590,6 @@
                      (max nv (int (apply max block-var-vec)))
                      nv)]
         (vec (range 1 (inc max-id)))))))
-
-(defn- norm-obj-fits-long? [norm-obj]
-  (let [terms (:terms norm-obj)
-        limit 288230376151711744] ;; 2^58: plenty of headroom for 2*weightSum in signed long
-    (and (every? (fn [[c _]] (and (integer? c) (clojure.core/<= c limit))) terms)
-         (clojure.core/<= (reduce +' 0 (map first terms)) limit))))
 
 (defn- run-neon-optimization
   "Native Java optimization on NeonSolver (Lex-Bit, Stratified OLL, Native Long Binary/Linear PB)."
@@ -2825,6 +2873,9 @@
   ([ir opts]
    (b/cond
      :let [opts (validate-solver-opts! opts)
+           backend (validate-solver-choice! opts)
+           ;; Capture dynamic *default-solver* eagerly so lazy optimal enumeration never switches engines mid-seq
+           opts (if (:solver-fn opts) opts (assoc opts :solver backend))
            timeout-spec (resolve-timeout-spec opts)
            budget (make-budget timeout-spec)]
      (:unsat? ir) nil

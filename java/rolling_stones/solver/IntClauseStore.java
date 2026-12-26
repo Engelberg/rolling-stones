@@ -20,6 +20,11 @@ public final class IntClauseStore {
     private long totalLiterals = 0;
     private boolean unsat = false;
     private int[] scratch = new int[32];
+    // Reusable O(1) open-addressed deduplication table for wide clauses (len > 24)
+    private int[] seenVar = new int[0];
+    private int[] seenLit = new int[0];
+    private int[] seenStamp = new int[0];
+    private int seenTick = 0;
 
     public IntClauseStore() {
         this(256);
@@ -103,15 +108,56 @@ public final class IntClauseStore {
 
         if (scratch.length < len) scratch = new int[Math.max(len, scratch.length * 2)];
         int out = 0;
-        for (int i = 0; i < len; i++) {
-            int l = lits[i];
-            boolean dup = false;
-            for (int j = 0; j < out; j++) {
-                int prev = scratch[j];
-                if (prev == -l) return; // tautology
-                if (prev == l) { dup = true; break; }
+        if (len <= 24) {
+            for (int i = 0; i < len; i++) {
+                int l = lits[i];
+                boolean dup = false;
+                for (int j = 0; j < out; j++) {
+                    int prev = scratch[j];
+                    if (prev == -l) return; // tautology
+                    if (prev == l) { dup = true; break; }
+                }
+                if (!dup) scratch[out++] = l;
             }
-            if (!dup) scratch[out++] = l;
+        } else {
+            // O(len) zero-boxing hash deduplication & tautology detection for wide clauses
+            int need = len * 2;
+            if (seenVar.length < need) {
+                int cap = 64;
+                while (cap < need) cap <<= 1;
+                seenVar = new int[cap];
+                seenLit = new int[cap];
+                seenStamp = new int[cap];
+                seenTick = 0;
+            }
+            int tick = ++seenTick;
+            if (tick == 0) {
+                Arrays.fill(seenStamp, 0);
+                tick = seenTick = 1;
+            }
+            int mask = seenVar.length - 1;
+            final int[] sv = seenVar;
+            final int[] sl = seenLit;
+            final int[] st = seenStamp;
+            for (int i = 0; i < len; i++) {
+                int l = lits[i];
+                int v = (l > 0) ? l : -l;
+                int slot = (v * 0x9E3779B9) & mask;
+                while (true) {
+                    if (st[slot] != tick) {
+                        st[slot] = tick;
+                        sv[slot] = v;
+                        sl[slot] = l;
+                        scratch[out++] = l;
+                        break;
+                    }
+                    if (sv[slot] == v) {
+                        if (sl[slot] != l) return; // complementary literal -> tautology
+                        break; // duplicate literal
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
         }
         if (out == 0) { unsat = true; return; }
         ensureCapacity(out + 1);

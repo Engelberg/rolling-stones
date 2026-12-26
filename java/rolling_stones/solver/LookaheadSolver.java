@@ -138,7 +138,7 @@ final class LookaheadSolver {
 
     /** Check whether the current formula qualifies as a compact high-LBD pure-CNF core. */
     static boolean shouldEngage(CdclEngine e, int nAssump) {
-        if (e.lookaheadAttempted) return false;
+        if (e.lookaheadAttempted || e.hasConflictLimit) return false;
         if (nAssump != 0 || e.hasPB || e.hasCard || e.hasBigPB || e.hasAMO || e.xorEngine.active) {
             return false;
         }
@@ -857,6 +857,7 @@ final class LookaheadSolver {
             if (chosenLit == -1) {
                 // Node proven UNSAT! Backtrack up the explicit DFS stack to flip sibling branch
                 conflicts++;
+                if (engine.isConflictLimitReached(conflicts)) return CdclEngine.STATUS_TIMEOUT;
                 while (sp > 0) {
                     sp--;
                     undoTo(frameTrail[sp]);
@@ -873,6 +874,7 @@ final class LookaheadSolver {
                         continue outer;
                     }
                     conflicts++;
+                    if (engine.isConflictLimitReached(conflicts)) return CdclEngine.STATUS_TIMEOUT;
                 }
                 // Stack exhausted -> UNSAT proven!
                 return CdclEngine.STATUS_UNSAT;
@@ -895,6 +897,7 @@ final class LookaheadSolver {
             if (!propagate()) {
                 // Immediate conflict (shouldn't happen since chosenLit was probed, guard safely)
                 conflicts++;
+                if (engine.isConflictLimitReached(conflicts)) return CdclEngine.STATUS_TIMEOUT;
                 while (sp > 0) {
                     sp--;
                     undoTo(frameTrail[sp]);
@@ -911,6 +914,7 @@ final class LookaheadSolver {
                         continue outer;
                     }
                     conflicts++;
+                    if (engine.isConflictLimitReached(conflicts)) return CdclEngine.STATUS_TIMEOUT;
                 }
                 return CdclEngine.STATUS_UNSAT;
             }

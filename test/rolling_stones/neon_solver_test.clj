@@ -693,15 +693,15 @@
         (is (false? (.isSatisfiable s-unsat))))))
 
   (testing "Audit #1: BitsliceCircuitSolver and :threads engage when NO :timeout is provided"
-    ;; 1a. NeonSolver treats Integer/MAX_VALUE conflict sentinel as unlimited, AND
-    ;;     pb/solve-ir with no :timeout leaves hasConflictLimit = false with :threads > 1!
+    ;; 1a. pb/solve-ir with no :timeout skips Sat4j's Integer/MAX_VALUE sentinel on NeonSolver so
+    ;;     hasConflictLimit stays false with :threads > 1, while explicit Integer/MAX_VALUE keeps it true!
     (let [ns (NeonSolver.)
           f-hcl (doto (.getDeclaredField CdclEngine "hasConflictLimit") (.setAccessible true))
           slot (volatile! nil)]
       (.addClause ns (VecInt. (int-array [1 2])))
       (.setTimeoutOnConflicts ns Integer/MAX_VALUE)
       (is (true? (.isSatisfiable ns)))
-      (is (false? (.getBoolean f-hcl (.getEngine ns))))
+      (is (true? (.getBoolean f-hcl (.getEngine ns))))
       (let [res (pb/solve-ir {:unsat? false :num-vars 2 :clauses [[1 2]] :cards [] :pbs []}
                              {:solver :neon :threads 4 :rolling-stones.pb/report-solver slot})]
         (is (some? res))
@@ -998,3 +998,177 @@
                    (CoreGuidedOpt/optimize ns (int-array [1 2])
                                            (long-array [-5 1])
                                            2 0 0 0 false nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 12. Audit 3 regression tests (custom IBooleanFormula, bigSimplify resize,
+;;     proof mode + XOR, sparse Integer/MAX_VALUE guards, Lookahead budget,
+;;     lazy enumeration backend capture, clearLearntClauses, 4-XOR masks,
+;;     wide IntClauseStore, honest stats, custom factory :threads)
+;; ---------------------------------------------------------------------------
+
+(deftype AuditDirectNever []
+  pb/IBooleanFormula
+  (post-formula [_ ctx pol] (pb/post-formula false ctx pol))
+  (reify-formula [_ _ _] false))
+
+(deftype AuditExtendedNever [])
+
+(extend-type AuditExtendedNever
+  pb/IBooleanFormula
+  (post-formula [_ ctx pol] (pb/post-formula false ctx pol))
+  (reify-formula [_ _ _] false))
+
+(deftest audit3-202-regression-test
+  (testing "Audit3 #1: Direct and externally extended non-record IBooleanFormula bypasses plain-lit shortcut"
+    (doseq [mk [#(AuditDirectNever.) #(AuditExtendedNever.)]
+            backend [:neon :sat4j]]
+      (is (nil? (core/solve-symbolic-formula [(OR (mk) :x) (! :x)] {:solver backend})))
+      (is (some? (core/solve-symbolic-formula [(OR (! (mk)) :x) (! :x)] {:solver backend})))
+      (is (nil? (core/solve-symbolic-formula [(core/IMP (! (mk)) :x) (! :x)] {:solver backend})))
+      (is (nil? (core/solve-symbolic-formula [(! (AND (! (mk)) (! :x))) (! :x)] {:solver backend})))))
+
+  (testing "Audit3 #2: Preprocessor.bigSimplify() handles e.arena resize without crashing or corrupting deletes"
+    (let [cnf (into (mapv #(vector -1 %) (range 2 14))
+                    (map #(vector 1 2 14 %) (range 15 115)))
+          sol (core/solve cnf {:solver :neon})]
+      (is (some? sol))
+      (is (= 114 (count sol)))
+      (is (verify-int-cnf cnf sol))))
+
+  (testing "Audit3 #3: Proof recording enforces explicit XORs and produces valid RUP proofs in both insertion orders"
+    ;; Order A via symbolic formula + :solver-fn
+    (let [f (XOR :a (XOR :b :c))]
+      (is (= [nil nil]
+             (mapv (fn [proof?]
+                     (core/solve-symbolic-formula
+                       [f (! f)]
+                       {:solver-fn #(doto (NeonSolver.) (.setRecordProof proof?))}))
+                   [false true]))))
+    ;; Order A direct: setRecordProof(true) BEFORE addParityArray
+    (let [s (NeonSolver.)]
+      (.setRecordProof s true)
+      (.addParityArray s (int-array [1 2 3]) 3 true)
+      (.addParityArray s (int-array [1 2 3]) 3 false)
+      (is (false? (.isSatisfiable s)))
+      (is (true? (.verifyUnsatRupProof s))))
+    ;; Order B direct: addParityArray BEFORE setRecordProof(true)
+    (let [s (NeonSolver.)]
+      (.addParityArray s (int-array [1 2 3]) 3 true)
+      (.addParityArray s (int-array [1 2 3]) 3 false)
+      (.setRecordProof s true)
+      (is (false? (.isSatisfiable s)))
+      (is (true? (.verifyUnsatRupProof s)))))
+
+  (testing "Audit3 #4: Sparse Integer/MAX_VALUE optimization, backbone, and repeated nextFreeVarId never overflow"
+    (let [opt-sol (core/solve [[Integer/MAX_VALUE]] {:minimize {Integer/MAX_VALUE 33}})]
+      (is (= [Integer/MAX_VALUE] opt-sol))
+      (is (= 33 (:objective (meta opt-sol)))))
+    (is (= [1 Integer/MAX_VALUE] (core/backbone [[1] [Integer/MAX_VALUE]])))
+    ;; Repeated nextFreeVarId right below and at Integer/MAX_VALUE
+    (let [s (NeonSolver.)]
+      (.addClause s (VecInt. (int-array [1 (- Integer/MAX_VALUE 1)])))
+      (let [id1 (.nextFreeVarId s true)
+            id2 (.nextFreeVarId s true)
+            id3 (.nextFreeVarId s true)]
+        (is (= Integer/MAX_VALUE id1))
+        (is (pos? id2))
+        (is (pos? id3))
+        (is (= 5 (count (set [1 (- Integer/MAX_VALUE 1) id1 id2 id3]))))
+        (is (true? (.isSatisfiable s)))
+        (is (true? (.verifyCurrentModel s))))))
+
+  (testing "Audit3 #5: :timeout-on-conflicts stays strictly within conflict budget (no Lookahead overshoot)"
+    (doseq [seed [1 8]]
+      (let [cnf (gen-random-cnf (Random. seed) 105 448 3)
+            ta (atom false)
+            r (core/solve cnf {:timeout-on-conflicts 251
+                               :timeout-atom ta
+                               :return :solution-report})]
+        (is (= :timeout (:status r)) (str "Expected timeout on seed " seed))
+        (is (<= (get-in r [:stats :conflicts]) 251))
+        (is (true? @ta)))))
+
+  (testing "Audit3 #6: Lazy optimal enumeration preserves dynamic *default-solver* across realization"
+    (let [xs (binding [sat/*default-solver* :sat4j]
+               (core/solutions [[1 2] [3 4]] {:minimize {1 1}}))]
+      (binding [sat/*default-solver* :sat4j] (first xs))
+      (is (= [:sat4j :sat4j :sat4j] (mapv #(-> % meta :engine) xs)))))
+
+  (testing "Audit3 #7: clearLearntClauses() consistently invalidates all model accessors"
+    ;; Case 1: .model() read BEFORE clearLearntClauses()
+    (let [s (doto (NeonSolver.) (.addClauseArray (int-array [1 2]) 2))]
+      (is (true? (.isSatisfiable s)))
+      (is (some? (.model s)))
+      (.clearLearntClauses s)
+      (is (nil? (.model s)))
+      (is (thrown? IllegalStateException (.model s 1)))
+      (is (false? (.verifyCurrentModel s))))
+    ;; Case 2: .model() NOT read before clearLearntClauses()
+    (let [s (doto (NeonSolver.) (.addClauseArray (int-array [1 2]) 2))]
+      (is (true? (.isSatisfiable s)))
+      (.clearLearntClauses s)
+      (is (nil? (.model s)))
+      (is (thrown? IllegalStateException (.model s 1)))
+      (is (false? (.verifyCurrentModel s)))))
+
+  (testing "Audit3 #8: 4-variable XOR extraction matches both even- and odd-parity blocks with exact RHS"
+    (let [parity-clauses (fn [vars forbid-even?]
+                           (for [m (range 16)
+                                 :let [bits [(bit-and (bit-shift-right m 3) 1)
+                                             (bit-and (bit-shift-right m 2) 1)
+                                             (bit-and (bit-shift-right m 1) 1)
+                                             (bit-and m 1)]
+                                       ev? (even? (reduce + bits))]
+                                 :when (= ev? forbid-even?)]
+                             (mapv (fn [v b] (if (zero? b) v (- v))) vars bits)))
+          ;; Block 1 on [1 2 3 4]: forbids even -> enforces x1^x2^x3^x4 = 1 (odd)
+          ;; Block 2 on [5 6 7 8]: forbids odd  -> enforces x5^x6^x7^x8 = 0 (even)
+          cnf (vec (concat (parity-clauses [1 2 3 4] true)
+                           (parity-clauses [5 6 7 8] false)))
+          s (NeonSolver.)
+          eng (.getEngine s)
+          f-xor (doto (.getDeclaredField CdclEngine "xorEngine") (.setAccessible true))
+          xe (.get f-xor eng)
+          f-ex (doto (.getDeclaredField (class xe) "extractedXors") (.setAccessible true))]
+      (.newVar s 8)
+      (doseq [cl cnf] (.addClause s (VecInt. (int-array cl))))
+      (is (true? (.isSatisfiable s)))
+      (is (>= (.getInt f-ex xe) 2))
+      (is (true? (.verifyCurrentModel s)))
+      (is (odd? (count (filter #(.model s %) [1 2 3 4]))))
+      (is (even? (count (filter #(.model s %) [5 6 7 8]))))
+      ;; Contradictory assignment to block 1 (all false => even) must be UNSAT!
+      (is (false? (.isSatisfiable s (VecInt. (int-array [-1 -2 -3 -4])))))))
+
+  (testing "Audit3 #9: IntClauseStore handles wide clauses in O(k) with exact dedup & tautology checks"
+    (let [store (IntClauseStore.)
+          n 10000
+          wide (int-array (concat (range 1 (inc n)) [42 999 Integer/MAX_VALUE 42]))
+          t0 (System/nanoTime)]
+      (.addClause store wide (alength wide))
+      (let [elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+        (is (< elapsed-ms 500.0) (str "Wide clause took too long: " elapsed-ms " ms"))
+        (is (= 1 (.clauseCount store)))
+        (is (= (inc n) (.totalLiterals store))))
+      ;; Tautology in wide clause is dropped
+      (let [taut (int-array (concat (range 1 (inc n)) [-5000]))]
+        (.addClause store taut (alength taut))
+        (is (= 1 (.clauseCount store))))))
+
+  (testing "Audit3 #11: Honest diagnostics for single-threaded stats, compile-time UNSAT :engine, and BV :opt-mode"
+    (let [m (meta (core/solve [[1] [2 3]]))]
+      (is (= 0 (:imported-units m)))
+      (is (= 0 (:learned-binary-clauses m))))
+    (let [rep (core/solve [[]] {:solver :sat4j :return :solution-report})]
+      (is (= :unsat (:status rep)))
+      (is (= :sat4j (get-in rep [:stats :engine]))))
+    (is (= :sat-binary (:opt-mode (bv/stats [(bv/in :x 4)] {:minimize :x :solver :neon}))))
+    (is (= :pb-linear (:opt-mode (bv/stats [(bv/in :x 4)] {:minimize :x :solver :sat4j})))))
+
+  (testing "Audit3 #12: Custom :solver-fn ignores :threads, and BigInt :threads clamps cleanly"
+    (let [s (NeonSolver.)]
+      (is (= 1 (.getThreads s)))
+      (is (some? (core/solve [[1 2]] {:solver-fn (constantly s) :threads 4})))
+      (is (= 1 (.getThreads s))))
+    (is (= 16 (pb/resolve-threads 123456789012345678901234N)))
+    (is (some? (core/solve [[1 2]] {:threads 123456789012345678901234N})))))

@@ -182,10 +182,11 @@ final class Preprocessor {
         // Stamp-based O(1) clause strengthening & binary subsumption on clauses up to length 16
         if (e.clauseCount > 0 && e.clauseCount <= 25_000) {
             boolean modified = false;
-            final int[] arena = e.arena;
+            final int origClauseCount = e.clauseCount;
             final byte[] val = e.val;
-            for (int i = 0; i < e.clauseCount; i++) {
+            for (int i = 0; i < origClauseCount; i++) {
                 if ((i & 511) == 0 && e.isTimeExpired()) break;
+                int[] arena = e.arena;
                 int cref = e.clauseRefs[i];
                 int hdr0 = arena[cref];
                 if (hdr0 < 0) continue;
@@ -233,21 +234,15 @@ final class Preprocessor {
                 }
 
                 if (subsumed) {
-                    // Only safe to delete if subsumed by binary (irredundant or learned!)
-                    // Wait: binary (a|b) is in binWatches (always entailed by F!). Deleting C is sound
-                    // ONLY IF the binary path ~a =>* b doesn't depend on C itself?
-                    // Wait: binWatches only contains BINARY clauses (length 2)! A clause C of length >= 3
-                    // CANNOT be used as a binary edge unless learned from C — wait: if learned binary (a|b)
-                    // is kept permanently in binWatches, then (a|b) |= C ALWAYS! So replacing C with
-                    // the permanent binary (a|b) in binWatches preserves exact logical equivalence!
-                    arena[cref] = hdr0 | 0x80000000;
+                    // Deleting C is sound because binary (a|b) in binWatches is permanently retained and |= C.
+                    e.arena[cref] = hdr0 | 0x80000000;
                     e.arenaDead += clen + 2;
                     e.onClauseDeleted(hdr0);
                     modified = true;
                 } else if (kept < clen) {
                     if (kept == 0) { e.inconsistent = true; return false; }
                     if (kept == 1) {
-                        arena[cref] = hdr0 | 0x80000000;
+                        e.arena[cref] = hdr0 | 0x80000000;
                         e.arenaDead += clen + 2;
                         e.onClauseDeleted(hdr0);
                         if (e.val[vivLits[0]] < 0) { e.inconsistent = true; return false; }
@@ -257,18 +252,18 @@ final class Preprocessor {
                         }
                         modified = true;
                     } else if (kept == 2) {
-                        arena[cref] = hdr0 | 0x80000000;
+                        e.arena[cref] = hdr0 | 0x80000000;
                         e.arenaDead += clen + 2;
                         e.onClauseDeleted(hdr0);
                         e.addBinaryDirect(vivLits[0], vivLits[1]);
                         modified = true;
                     } else {
-                        // Mark old deleted and add strengthened replacement (or rewrite before compaction)
-                        arena[cref] = hdr0 | 0x80000000;
+                        // Mark old deleted on live e.arena before allocating replacement (which may grow e.arena!)
+                        e.arena[cref] = hdr0 | 0x80000000;
                         e.arenaDead += clen + 2;
                         e.onClauseDeleted(hdr0);
                         boolean isLearned = (hdr0 & 0x10000000) != 0;
-                        int oldLbd = arena[cref + 1] & 0x0FFF;
+                        int oldLbd = e.arena[cref + 1] & 0x0FFF;
                         e.allocClausePublic(vivLits, kept, isLearned, Math.min(oldLbd, kept));
                         modified = true;
                     }

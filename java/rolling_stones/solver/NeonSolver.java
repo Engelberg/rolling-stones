@@ -69,6 +69,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     private int maxExtVar = 0;
     private int declaredVars = 0;
     private int mappedCount = 0;
+    private int nextHoleVar = 1;
 
     // Reusable ingestion buffers
     private int[] litBuf = new int[64];
@@ -362,7 +363,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     }
 
     public void setRecordProof(boolean enable) {
-        engine.recordProof = enable;
+        engine.setRecordProof(enable);
     }
 
     public boolean verifyUnsatRupProof() {
@@ -393,10 +394,34 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public int nextFreeVarId(boolean reserve) {
-        int id = maxExtVar + 1;
+        int id;
+        if (maxExtVar < Integer.MAX_VALUE) {
+            id = maxExtVar + 1;
+        } else {
+            // Sparse high-ID fallback: find an unused positive external ID without overflowing int!
+            if (mappedCount >= Integer.MAX_VALUE) {
+                throw new IllegalStateException("No free external variable IDs remaining");
+            }
+            id = nextHoleVar;
+            while (id < Integer.MAX_VALUE && lookupExternalVar(id) != 0) {
+                id++;
+            }
+            if (lookupExternalVar(id) != 0) {
+                id = 1;
+                while (id < nextHoleVar && lookupExternalVar(id) != 0) {
+                    id++;
+                }
+                if (lookupExternalVar(id) != 0) {
+                    throw new IllegalStateException("No free external variable IDs remaining");
+                }
+            }
+        }
         if (reserve) {
-            maxExtVar = id;
+            if (id > maxExtVar) maxExtVar = id;
             if (id > declaredVars) declaredVars = id;
+            if (maxExtVar == Integer.MAX_VALUE && id >= nextHoleVar && id < Integer.MAX_VALUE) {
+                nextHoleVar = id + 1;
+            }
             mapExternalVar(id);
         }
         return id;
@@ -754,9 +779,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public void setTimeoutOnConflicts(int count) {
-        // Treat Integer.MAX_VALUE (Sat4j's "unlimited" sentinel) as no conflict limit
-        // so opt-in :threads and BitsliceCircuitSolver remain enabled on unbudgeted solves.
-        this.timeoutConflicts = (count > 0 && count < Integer.MAX_VALUE) ? count : 0;
+        this.timeoutConflicts = count > 0 ? count : 0;
         this.timeoutMs = 0;
     }
 
@@ -789,6 +812,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         maxExtVar = 0;
         declaredVars = 0;
         mappedCount = 0;
+        nextHoleVar = 1;
         hasModel = false;
         cachedModel = null;
         objectiveFunction = null;
@@ -798,6 +822,8 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public void clearLearntClauses() {
+        hasModel = false;
+        cachedModel = null;
         engine.clearLearned();
     }
 
@@ -828,8 +854,8 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         m.put("reducedliterals", engine.statReducedLiterals);
         m.put("reduceddb", engine.statReducedDB);
         m.put("rootSimplifications", engine.statRootUnits);
-        m.put("importedUnits", engine.statRootUnits);
-        m.put("learnedbinaryclauses", engine.statBinaryClauses);
+        m.put("importedUnits", engine.statImportedUnits);
+        m.put("learnedbinaryclauses", engine.statLearnedBinaryClauses);
         return m;
     }
 

@@ -113,6 +113,55 @@ final class XorEngine {
     }
 
     /**
+     * Switch explicit XOR handling into pure-CNF proof-recording mode.
+     * Any already-registered explicit parities are encoded via e.addClause so they are both
+     * enforced and recorded in e.proofOrigClauses for independent RUP verification.
+     */
+    boolean enableProofMode() {
+        if (e.depth > 0) e.backtrack(0);
+        clearMatrixState();
+        explicitDirty = false;
+        boolean alreadyCnf = explicitFallbackToCnf;
+        explicitFallbackToCnf = true;
+        if (!alreadyCnf && !explicitXors.isEmpty()) {
+            for (RawXor rx : explicitXors) {
+                int len = rx.vars.length;
+                if (len == 1) {
+                    int lit = rx.rhs ? (rx.vars[0] << 1) : ((rx.vars[0] << 1) | 1);
+                    if (!e.addClause(new int[]{lit}, 1)) {
+                        e.inconsistent = true;
+                        return false;
+                    }
+                } else if (len == 2) {
+                    if (!add2XorClauses(rx.vars[0], rx.vars[1], rx.rhs)) {
+                        e.inconsistent = true;
+                        return false;
+                    }
+                } else if (len >= 3) {
+                    if (!encodeXorToCnf(rx.vars, rx.rhs)) {
+                        e.inconsistent = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        return !e.inconsistent;
+    }
+
+    private boolean add2XorClauses(int v0, int v1, boolean rhs) {
+        int l0 = v0 << 1, l1 = v1 << 1;
+        int[] bin = new int[2];
+        if (rhs) {
+            bin[0] = l0;     bin[1] = l1;     if (!e.addClause(bin, 2)) return false;
+            bin[0] = l0 ^ 1; bin[1] = l1 ^ 1; if (!e.addClause(bin, 2)) return false;
+        } else {
+            bin[0] = l0 ^ 1; bin[1] = l1;     if (!e.addClause(bin, 2)) return false;
+            bin[0] = l0;     bin[1] = l1 ^ 1; if (!e.addClause(bin, 2)) return false;
+        }
+        return true;
+    }
+
+    /**
      * Add an explicit parity constraint: even==true => sum(lits) == 0 (mod 2),
      * even==false => sum(lits) == 1 (mod 2). Returns false on immediate level-0 contradiction.
      */
@@ -145,11 +194,19 @@ final class XorEngine {
             }
         }
         if (out == 0) {
-            if (rhs) { e.inconsistent = true; return false; }
+            if (rhs) {
+                if (e.recordProof) e.addClause(CdclEngine.EMPTY_INT, 0);
+                e.inconsistent = true;
+                return false;
+            }
             return true;
         }
         if (out == 1) {
             int lit = rhs ? (vars[0] << 1) : ((vars[0] << 1) | 1);
+            explicitXors.add(new RawXor(new int[]{vars[0]}, rhs));
+            if (e.recordProof) {
+                return e.addClause(new int[]{lit}, 1);
+            }
             if (e.val[lit] < 0) { e.inconsistent = true; return false; }
             if (e.val[lit] == 0) {
                 e.assignLevel0(lit);
@@ -161,6 +218,9 @@ final class XorEngine {
         RawXor rx = new RawXor(trimmed, rhs);
         explicitXors.add(rx);
         if (out == 2) {
+            if (e.recordProof) {
+                return add2XorClauses(trimmed[0], trimmed[1], rhs);
+            }
             int l0 = trimmed[0] << 1, l1 = trimmed[1] << 1;
             if (rhs) {
                 e.addBinaryDirect(l0, l1);
@@ -170,7 +230,7 @@ final class XorEngine {
                 e.addBinaryDirect(l0, l1 ^ 1);
             }
         }
-        if (explicitFallbackToCnf) {
+        if (explicitFallbackToCnf || e.recordProof) {
             return encodeXorToCnf(trimmed, rhs);
         }
         explicitDirty = true;
@@ -390,10 +450,10 @@ final class XorEngine {
             for (int slot = 0; slot < cap; slot++) {
                 int m = masks[slot];
                 if (m == 0) continue;
-                // 0x6996 forbids all 8 even-parity 4-tuples => rhs = true (odd);
-                // 0x9669 forbids all 8 odd-parity 4-tuples  => rhs = false (even).
-                boolean forbidsEven = (m & 0xFFFF) == 0x6996;
-                boolean forbidsOdd  = ((m >>> 16) & 0xFFFF) == 0x9669;
+                // 0x9669 forbids all 8 even-parity 4-tuples (0000,0011,0101,0110,1001,1010,1100,1111) => rhs = true (odd);
+                // 0x6996 forbids all 8 odd-parity 4-tuples  (0001,0010,0100,0111,1000,1011,1101,1110) => rhs = false (even).
+                boolean forbidsEven = (m & 0xFFFF) == 0x9669;
+                boolean forbidsOdd  = ((m >>> 16) & 0xFFFF) == 0x6996;
                 if (forbidsEven && forbidsOdd) { e.inconsistent = true; return false; }
                 if (forbidsEven || forbidsOdd) {
                     long key = keys[slot];
