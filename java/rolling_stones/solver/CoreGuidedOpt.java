@@ -51,7 +51,8 @@ public final class CoreGuidedOpt {
 
     private final NeonSolver solver;
     private final CdclEngine engine;
-    private final long deadlineNanos;    // 0 => no wall-clock limit
+    private final boolean hasTimeLimit;
+    private final long deadlineNanos;    // valid iff hasTimeLimit
     private final long maxConflicts;     // Long.MAX_VALUE => no conflict limit
     private final long startConflicts;
     private final boolean allowSuboptimal;
@@ -64,7 +65,9 @@ public final class CoreGuidedOpt {
                           boolean allowSuboptimal, LazyCutCallback lazyCb) {
         this.solver = solver;
         this.engine = solver.getEngine();
-        this.deadlineNanos = timeoutMs > 0 ? System.nanoTime() + timeoutMs * 1_000_000L : 0L;
+        long nanos = CdclEngine.msToNanos(timeoutMs);
+        this.hasTimeLimit = nanos > 0L;
+        this.deadlineNanos = this.hasTimeLimit ? System.nanoTime() + nanos : 0L;
         this.maxConflicts = maxConflicts > 0 ? maxConflicts : Long.MAX_VALUE;
         this.startConflicts = engine.statConflicts;
         this.allowSuboptimal = allowSuboptimal;
@@ -85,9 +88,9 @@ public final class CoreGuidedOpt {
     }
 
     private long remainingNanos() {
-        if (deadlineNanos == 0L) return 0L;
+        if (!hasTimeLimit) return 0L;
         long rem = deadlineNanos - System.nanoTime();
-        return rem > 0 ? rem : -1L;
+        return rem > 0L ? rem : -1L;
     }
 
     private long remainingConflicts() {

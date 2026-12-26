@@ -155,6 +155,16 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     public void setPhaseMode(int mode) {
         engine.phaseMode = mode;
+        if (orderAdapter instanceof NeonOrder) {
+            NeonOrder no = (NeonOrder) orderAdapter;
+            switch (mode) {
+                case CdclEngine.PHASE_POSITIVE: no.strat = new PositiveLiteralSelectionStrategy(); break;
+                case CdclEngine.PHASE_NEGATIVE: no.strat = new NegativeLiteralSelectionStrategy(); break;
+                case CdclEngine.PHASE_RANDOM:   no.strat = new RandomLiteralSelectionStrategy(); break;
+                case CdclEngine.PHASE_SAVED:    no.strat = new RSATPhaseSelectionStrategy(); break;
+                default:                        no.strat = defaultPhaseStrategy; break;
+            }
+        }
     }
 
     public int getThreads() {
@@ -744,9 +754,8 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     private static final int[] EMPTY_ASSUMPS = new int[0];
 
     private boolean runSolve(int[] internalAssumps) throws TimeoutException {
-        hasModel = false;
-        cachedModel = null;
-        long nanos = timeoutMs > 0 ? timeoutMs * 1_000_000L : 0L;
+        invalidateModel();
+        long nanos = CdclEngine.msToNanos(timeoutMs);
         long maxConf = timeoutConflicts > 0 ? timeoutConflicts : Long.MAX_VALUE;
         int status = engine.solve(internalAssumps, nanos, maxConf);
         if (status == CdclEngine.STATUS_TIMEOUT) {

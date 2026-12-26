@@ -387,14 +387,29 @@
                 (let [sopts (make-solver-opts solver-kind false timeout-ms)
                       t0 (System/nanoTime)]
                   (with-open [s (sat/open-session fd/solve model (select-keys sopts [:solver-fn]))]
-                    (let [results (mapv #(sat/query-session s % {:return :solution-report :timeout timeout-ms}) probes)
-                          elapsed (ms-since t0)
-                          sats (count (filter #(= :sat (:status %)) results))
-                          unsats (count (filter #(= :unsat (:status %)) results))
-                          confs (reduce + 0 (map #(long (or (get-in % [:stats :conflicts]) 0)) results))]
-                      (when (not= (+ sats unsats) (count probes))
-                        (throw (ex-info "Session query timed out" {:sats sats :unsats unsats})))
-                      {:status :sat :ms elapsed :conflicts confs :objective sats}))))))})
+                    (loop [ps (seq probes)
+                           sats 0
+                           unsats 0
+                           confs 0]
+                      (let [elapsed (ms-since t0)]
+                        (cond
+                          (not ps)
+                          {:status :sat :ms elapsed :conflicts confs :objective sats}
+
+                          (>= elapsed timeout-ms)
+                          {:status :timeout :ms elapsed :conflicts confs}
+
+                          :else
+                          (let [rem-ms (max 1 (long (- timeout-ms elapsed)))
+                                r (sat/query-session s (first ps) {:return :solution-report :timeout rem-ms})
+                                st (:status r)
+                                confs' (+ confs (long (or (get-in r [:stats :conflicts]) 0)))]
+                            (case st
+                              :sat (recur (next ps) (inc sats) unsats confs')
+                              :unsat (recur (next ps) sats (inc unsats) confs')
+                              :timeout {:status :timeout :ms (ms-since t0) :conflicts confs'}
+                              (throw (ex-info (str "Unexpected session query status: " (pr-str st))
+                                              {:status st :sats sats :unsats unsats}))))))))))))})
 
 (defn- backbone-sudoku-bench []
   {:category :incremental
@@ -416,11 +431,19 @@
                       t0 (System/nanoTime)
                       res (fd/backbone model (assoc sopts :return :solution-report))
                       elapsed (ms-since t0)]
-                  (when-not (:complete? res)
-                    (throw (ex-info "Backbone incomplete" {:status (:status res)})))
-                  {:status :sat :ms elapsed
-                   :conflicts (long (or (get-in res [:stats :conflicts]) 0))
-                   :objective (count (:fixed res))}))))})
+                  (cond
+                    (:complete? res)
+                    {:status :sat :ms elapsed
+                     :conflicts (long (or (get-in res [:stats :conflicts]) 0))
+                     :objective (count (:fixed res))}
+
+                    (= :timeout (:status res))
+                    {:status :timeout :ms elapsed
+                     :conflicts (long (or (get-in res [:stats :conflicts]) 0))}
+
+                    :else
+                    (throw (ex-info (str "Backbone incomplete with unexpected status: " (pr-str (:status res)))
+                                    {:status (:status res)})))))))})
 
 ;; ---------------------------------------------------------------------------
 ;; Suites: Dev (diverse, multi-category) and Holdout (untouched validation)

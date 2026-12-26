@@ -38,6 +38,18 @@ public final class CdclEngine {
     public static final int STATUS_UNSAT   = 0;
     public static final int STATUS_TIMEOUT = -1;
 
+    /** Maximum timeout in ms convertible to signed long nanoseconds without overflow (~292 years). */
+    public static final long MAX_TIMEOUT_MS = Long.MAX_VALUE / 1_000_000L;
+
+    /**
+     * Convert a millisecond timeout to nanoseconds safely without signed long overflow.
+     * Values <= 0 mean unlimited (0L); values >= MAX_TIMEOUT_MS saturate to Long.MAX_VALUE.
+     */
+    public static long msToNanos(long timeoutMs) {
+        if (timeoutMs <= 0L) return 0L;
+        return (timeoutMs > MAX_TIMEOUT_MS) ? Long.MAX_VALUE : timeoutMs * 1_000_000L;
+    }
+
     // Reason encoding in reason[v]:
     //   0                         => decision, assumption, or level-0 unit
     //   > 0                       => clause cref in arena (bit 31 == 0)
@@ -492,7 +504,7 @@ public final class CdclEngine {
     void setTimedOut(boolean v) { this.timedOut = v; }
     boolean isTimeExpired() {
         if (externalCancel != null && externalCancel.get()) return true;
-        return hasTimeLimit && System.nanoTime() >= deadlineNanos;
+        return hasTimeLimit && (System.nanoTime() - deadlineNanos) >= 0L;
     }
     boolean isConflictLimitReached(long extraConflicts) {
         return hasConflictLimit && (statConflicts + extraConflicts - startConflicts) >= conflictLimit;
@@ -3498,7 +3510,7 @@ public final class CdclEngine {
                     timedOut = true;
                     return STATUS_TIMEOUT;
                 }
-                if (hasTimeLimit && (statConflicts & 127) == 0 && System.nanoTime() >= deadlineNanos) {
+                if (hasTimeLimit && (statConflicts & 127) == 0 && (System.nanoTime() - deadlineNanos) >= 0L) {
                     backtrack(0);
                     timedOut = true;
                     return STATUS_TIMEOUT;

@@ -520,11 +520,11 @@ Ensures that a set of tasks (given by their start-time expressions and durations
 rolling-stones.fd/cumulative
 ([starts durations resources capacity])
   Cumulative resource scheduling constraint: at every time instant t, the sum of
-   `resources` of tasks running at time t (starts[i] <= t < starts[i] + durations[i])
-   does not exceed `capacity`.
+   non-negative `resources` of tasks running at time t (starts[i] <= t < starts[i] + durations[i],
+   with non-negative `durations`) does not exceed non-negative `capacity`.
 ```
 
-Generalizes `disjunctive` to a shared renewable resource with total capacity `capacity` (e.g., crew size, power budget, CPU cores). Tasks *may* overlap as long as the sum of `resources[i]` of all simultaneously active tasks never exceeds `capacity`.
+Generalizes `disjunctive` to a shared renewable resource with total capacity `capacity` (e.g., crew size, power budget, CPU cores). Tasks *may* overlap as long as the sum of `resources[i]` of all simultaneously active tasks never exceeds `capacity`. Durations, resource demands, and capacity must be non-negative (`>= 0`; start times may be any signed integer).
 
 **Good for:** Resource-Constrained Project Scheduling (RCPSP), parallel compute/cluster job scheduling, power/bandwidth-capped task planning, and workforce scheduling where multiple tasks share a pool of workers.
 

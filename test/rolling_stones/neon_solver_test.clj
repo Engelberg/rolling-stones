@@ -1754,3 +1754,149 @@
     ;; :any wildcard still works in fd/regular
     (is (= {:x 1} (fd/solve [(fd/in :x 1 1)
                              (fd/regular [:x] {:start :s :accept #{:e} :transitions {:s {:any :e}}})])))))
+
+(deftype ^:private Bugs2AliasADirect []
+  pb/IBooleanFormula
+  (post-formula [_ ctx p] (pb/post-formula :a ctx p))
+  (reify-formula [_ ctx p] (pb/reify-formula :a ctx p)))
+
+(deftest audit7-bugs2-regression-test
+  (testing "Bugs #16: FD compilation handles custom IBooleanFormula without phantom vars and detects FD/bool key collisions"
+    (doseq [solver [:neon :sat4j]
+            f [(Bugs2AliasADirect.) (->BugsAliasFormula :a)]]
+      ;; Direct, negated, and nested custom formulas must not add formula object as a key
+      (is (= [{:a true}] (vec (fd/solutions [f] {:solver solver}))))
+      (is (= [{:a false}] (vec (fd/solutions [(core/NOT f)] {:solver solver}))))
+      (is (= #{{:a true :b true} {:a true :b false} {:a false :b true}}
+             (set (fd/solutions [(OR f :b)] {:solver solver}))))
+      ;; Aliasing a declared FD integer variable must throw the standard key-collision error
+      (is (thrown-with-msg? ExceptionInfo #"both an FD integer variable and a Boolean variable"
+                            (fd/solutions [(fd/in :a 2 3) f] {:solver solver})))
+      (is (thrown-with-msg? ExceptionInfo #"both an FD integer variable and a Boolean variable"
+                            (fd/solve [(fd/in :a 2 3) (OR f :b)] {:solver solver})))))
+
+  (testing "Bugs #17: fd/automaton-intersect preserves explicit nil target states in both orders"
+    (let [a-single {:start :s :accept #{nil} :transitions {:s {1 nil}}}
+          a-set    {:start :s :accept #{nil} :transitions {:s {1 #{nil}}}}]
+      (doseq [a [a-single a-set]
+              inter [(fd/automaton-intersect "." a)
+                     (fd/automaton-intersect a ".")]]
+        (is (= {:x 1} (fd/solve [(fd/in :x 0 1) (fd/regular [:x] inter)]))))))
+
+  (testing "Bugs #18: fd/cumulative enforces non-negative durations, resources, and capacity"
+    ;; Negative constants rejected at construction
+    (is (thrown-with-msg? ExceptionInfo #"non-negative resources"
+                          (fd/cumulative [0 0] [1 1] [2 -1] 1)))
+    (is (thrown-with-msg? ExceptionInfo #"non-negative durations"
+                          (fd/cumulative [0] [-1] [1] 1)))
+    (is (thrown-with-msg? ExceptionInfo #"non-negative capacity"
+                          (fd/cumulative [0] [0] [1] -1)))
+    ;; Strictly negative domains rejected during lowering
+    (is (thrown-with-msg? ExceptionInfo #"non-negative resources"
+                          (fd/solve [(fd/in :r -2 -1) (fd/cumulative [0] [1] [:r] 1)])))
+    (is (thrown-with-msg? ExceptionInfo #"non-negative capacity"
+                          (fd/solve [(fd/in :c -2 -1) (fd/cumulative [0] [0] [1] :c)])))
+    ;; Domains crossing zero are constrained >= 0
+    (is (nil? (fd/solve [(fd/in :r -1 0) (fd/cumulative [0 0] [1 1] [2 :r] 1)])))
+    (is (= #{{:r 0}} (set (fd/solutions [(fd/in :r -1 0) (fd/cumulative [0 0] [1 1] [1 :r] 1)]))))
+    (is (= #{{:c 0} {:c 1}} (set (fd/solutions [(fd/in :c -2 1) (fd/cumulative [0] [0] [1] :c)]))))
+    ;; Event-point horizon (> 1000) also respects non-negative enforcement
+    (is (= #{{:r 0}} (set (fd/solutions [(fd/in :r -1 0) (fd/cumulative [0 2000] [1 1] [1 :r] 1)])))))
+
+  (testing "Bugs #19: fd/member, fd/value-precede, and fd/value-precede-chain reject fractional values"
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer" (fd/member :x [0.99])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer" (fd/member :x [-1/2])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer" (fd/value-precede 0 1.9 [:x])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer" (fd/value-precede -0.5 1 [:x])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer" (fd/value-precede-chain [1.5] [:x])))
+    ;; Signed long extrema still accepted
+    (is (= {:x Long/MAX_VALUE}
+           (fd/solve [(fd/in :x #{Long/MIN_VALUE Long/MAX_VALUE})
+                      (fd/member :x [Long/MAX_VALUE])])))
+    (is (= {:x Long/MIN_VALUE}
+           (fd/solve [(fd/in :x #{Long/MIN_VALUE Long/MAX_VALUE})
+                      (fd/value-precede Long/MIN_VALUE Long/MAX_VALUE [:x])]))))
+
+  (testing "Bugs #20: PB constructors and objectives reject fractional bounds, coefficients, and offsets"
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/= [[1 1]] 1/2)))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/>= [[1 :x]] 1/2)))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/<= [[1 :x]] 0.5)))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/>= [[1/2 1]] 1)))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/solve-pb [[1]] {:minimize [[1/2 1]]})))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/solve-pb [[1]] {:minimize {:terms [[1 1]] :offset 1/2}})))
+    (is (thrown-with-msg? ExceptionInfo #"integer" (pb/solve-symbolic-pb [[:x]] {:minimize [[0.5 :x]]})))
+    ;; Arbitrary-precision integers remain supported
+    (is (= [1] (pb/solve-pb [(pb/>= [[10000000000000000000N 1]] 10000000000000000000N)]))))
+
+  (testing "Bugs #21: emit-guarded-pb-ge! folds (! true) and (! false) guards without creating variables"
+    (doseq [solver [:neon :sat4j]]
+      ;; (! true) => false guard: constraint x + y >= 2 remains active with !x => UNSAT
+      (let [ctx (pb/make-int-compile-ctx)]
+        (pb/emit-guarded-pb-ge! ctx [(! true)]
+                                {:status :ok :terms [[1 :x] [1 :y]] :rhs 2 :weight-sum 2})
+        (pb/emit-clause! ctx [(! :x)])
+        (let [{:keys [ir vars]} (pb/finalize-int-ir ctx)]
+          (is (not-any? boolean? vars))
+          (is (nil? (pb/solve-ir ir {:solver solver})))))
+      ;; (! false) => true guard: discharges constraint cleanly without interning Boolean
+      (let [ctx (pb/make-int-compile-ctx)]
+        (pb/emit-guarded-pb-ge! ctx [(! false)]
+                                {:status :ok :terms [[1 :x] [1 :y]] :rhs 2 :weight-sum 2})
+        (pb/emit-clause! ctx [(! :x)])
+        (let [{:keys [ir vars]} (pb/finalize-int-ir ctx)]
+          (is (not-any? boolean? vars))
+          (is (= [-1] (:model (pb/solve-ir ir {:solver solver}))))))))
+
+  (testing "Bugs #23 & #25: Neon handles 2^63 PB boundary exactly while Sat4j 2.3.6 overflow is guarded explicitly"
+    (let [p1 (pb/>= [[Long/MAX_VALUE 1] [1 2]] 9223372036854775808N)
+          p2 (pb/>= [[(bit-shift-left 1 62) 1] [(dec (bit-shift-left 1 62)) 2] [(bit-shift-left 1 62) 3]]
+                    9223372036854775808N)]
+      ;; Neon solves both exactly
+      (is (nil? (pb/solve-pb [p1 [-2]] {:solver :neon})))
+      (is (= :unsat (:status (pb/solve-pb [p1 [-2]] {:solver :neon :minimize {1 1} :return :solution-report}))))
+      (is (= [1 2] (pb/solve-pb [p1] {:solver :neon})))
+      (is (nil? (pb/solve-pb [p2 [-3]] {:solver :neon})))
+      ;; Sat4j 2.3.6 guard rejects the overflow boundary instead of returning false SAT
+      (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
+                            (pb/solve-pb [p1 [-2]] {:solver :sat4j})))
+      (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
+                            (pb/solve-pb [p2 [-3]] {:solver :sat4j}))))
+    ;; #25: Linear optimization with 2 * Long/MAX_VALUE weight sum
+    (let [neon-lin (pb/solve-pb [[1]] {:solver :neon
+                                       :minimize {1 Long/MAX_VALUE 2 Long/MAX_VALUE}
+                                       :opt-strategy :linear
+                                       :return :solution-report})]
+      (is (= :optimal (:status neon-lin)))
+      (is (= [1 -2] (:solution neon-lin)))
+      (is (= Long/MAX_VALUE (:objective neon-lin))))
+    (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
+                          (pb/solve-pb [[1]] {:solver :sat4j
+                                              :minimize {1 Long/MAX_VALUE 2 Long/MAX_VALUE}
+                                              :opt-strategy :linear
+                                              :timeout 500
+                                              :return :solution-report}))))
+
+  (testing "Bugs #24: backbone-session :sample preserves NeonSolver.setPhaseMode and :strategy"
+    (let [t (doto (NeonSolver.) (.setPhaseMode CdclEngine/PHASE_POSITIVE))]
+      (with-open [ss (core/open-session core/solve [[1 2]] {:solver-fn (constantly t)})]
+        (is (= CdclEngine/PHASE_POSITIVE (.getPhaseMode t)))
+        (is (= [] (core/backbone-session ss [] {:sample 1})))
+        (is (= CdclEngine/PHASE_POSITIVE (.getPhaseMode t)))))
+    (let [t (doto (NeonSolver.) (.setPhaseMode CdclEngine/PHASE_NEGATIVE))]
+      (with-open [ss (core/open-session core/solve [[1 2]] {:solver-fn (constantly t)})]
+        (is (= [] (core/backbone-session ss [] {:sample 2})))
+        (is (= CdclEngine/PHASE_NEGATIVE (.getPhaseMode t))))))
+
+  (testing "Bugs #26: Large positive Java timeouts (including Long/MAX_VALUE) saturate without overflowing"
+    (is (= 0 (CdclEngine/msToNanos 0)))
+    (is (= (* CdclEngine/MAX_TIMEOUT_MS 1000000) (CdclEngine/msToNanos CdclEngine/MAX_TIMEOUT_MS)))
+    (is (= Long/MAX_VALUE (CdclEngine/msToNanos (inc CdclEngine/MAX_TIMEOUT_MS))))
+    (is (= Long/MAX_VALUE (CdclEngine/msToNanos Long/MAX_VALUE)))
+    (doseq [ms [0 100000 CdclEngine/MAX_TIMEOUT_MS Long/MAX_VALUE]]
+      (let [r (CoreGuidedOpt/optimize (NeonSolver.) (int-array [1]) (long-array [1])
+                                      1 0 ms 0 false nil)]
+        (is (false? (.timedOut r)))
+        (is (true? (.optimal r)))
+        (is (= 0 (.objective r))))
+      (let [ns (doto (NeonSolver.) (.addClauseArray (int-array [1]) 1) (.setTimeoutMs ms))]
+        (is (true? (.isSatisfiable ns)))))))

@@ -585,7 +585,7 @@
 (defn member
   "Membership constraint: expr takes a value in vals (reifiable)."
   [expr vals]
-  (->FDMember expr (into (sorted-set) (map long) vals)))
+  (->FDMember expr (into (sorted-set) (map #(validate-long-value! % "fd/member")) vals)))
 
 ;; Phase 1 Global Constraints
 (defrecord FDAllDifferent [exprs except-zero?])
@@ -771,14 +771,26 @@
 
 (defn cumulative
   "Cumulative resource scheduling constraint: at every time instant t, the sum of
-   `resources` of tasks running at time t (starts[i] <= t < starts[i] + durations[i])
-   does not exceed `capacity`."
+   non-negative `resources` of tasks running at time t (starts[i] <= t < starts[i] + durations[i],
+   with non-negative `durations`) does not exceed non-negative `capacity`."
   [starts durations resources capacity]
   (let [sv (vec starts) dv (vec durations) rv (vec resources)
         n (clojure.core/count sv)]
     (when-not (clojure.core/= n (clojure.core/count dv) (clojure.core/count rv))
       (throw (ex-info "cumulative requires equal-length starts, durations, resources"
                       {:counts [n (clojure.core/count dv) (clojure.core/count rv)]})))
+    (dotimes [i n]
+      (let [d (clojure.core/nth dv i)
+            r (clojure.core/nth rv i)]
+        (when (and (integer? d) (neg? d))
+          (throw (ex-info (str "fd/cumulative requires non-negative durations, got " (pr-str d))
+                          {:index i :duration d})))
+        (when (and (integer? r) (neg? r))
+          (throw (ex-info (str "fd/cumulative requires non-negative resources, got " (pr-str r))
+                          {:index i :resource r})))))
+    (when (and (integer? capacity) (neg? capacity))
+      (throw (ex-info (str "fd/cumulative requires non-negative capacity, got " (pr-str capacity))
+                      {:capacity capacity})))
     (->FDCumulative sv dv rv capacity)))
 
 ;; ---------------------------------------------------------------------------
@@ -1571,9 +1583,13 @@
          {sb :start acc-b :accept tb :transitions} (normalize-automaton b)
          step-set (fn [tmap st sym]
                     (let [sm (get tmap st)
-                          t1 (get sm sym)
-                          t2 (when (not= sym :any) (get sm :any))
-                          to-set (fn [x] (cond (nil? x) #{} (set? x) x :else #{x}))]
+                          t1 (if sm (get sm sym ::missing) ::missing)
+                          t2 (if (and sm (not= sym :any)) (get sm :any ::missing) ::missing)
+                          to-set (fn [x]
+                                   (cond
+                                     (identical? x ::missing) #{}
+                                     (set? x) x
+                                     :else #{x}))]
                       (into (to-set t1) (to-set t2))))
          start-pair [sa sb]
          [order raw-trans raw-acc]
@@ -1668,8 +1684,8 @@
   "Value symmetry-breaking constraint: if integer `t` appears in `exprs`, then integer `s`
    must appear at a strictly smaller index than the first occurrence of `t`."
   [s t exprs]
-  (let [sv (long s)
-        tv (long t)
+  (let [sv (validate-long-value! s "fd/value-precede")
+        tv (validate-long-value! t "fd/value-precede")
         ev (vec exprs)]
     (cond
       (clojure.core/= sv tv) true
@@ -1681,7 +1697,7 @@
   "Value symmetry-breaking chain: the first occurrences of values in `vals` appearing in `exprs`
    must follow the order of `vals` (eliminates k! value symmetries)."
   [vals exprs]
-  (let [vs (vec vals)
+  (let [vs (mapv #(validate-long-value! % "fd/value-precede-chain") vals)
         ev (vec exprs)]
     (if (clojure.core/< (clojure.core/count vs) 2)
       true
@@ -2079,7 +2095,9 @@
                 k (if (instance? Not el) (.-literal ^Not el) el)]
             (if-not (instance? clojure.lang.IRecord k)
               (recur (unchecked-inc i)
-                     (if (or (nil? k) (boolean? k)) a (conj! a k)))
+                     (if (or (nil? k) (boolean? k) (pb/custom-boolean-formula? k))
+                       a
+                       (conj! a k)))
               (recur (unchecked-inc i) (collect-bool-vars-in-expr k a))))
           a)))
     (reduce #(collect-bool-vars-in-expr %2 %1) acc xs)))
@@ -2088,7 +2106,7 @@
   "Walk a formula/constraint/expr and collect all keys used as Boolean variables into transient set `acc`."
   [x acc]
   (if-not (instance? clojure.lang.IRecord x)
-    (if (or (nil? x) (boolean? x))
+    (if (or (nil? x) (boolean? x) (pb/custom-boolean-formula? x))
       acc
       (conj! acc x))
     (cond
@@ -2203,6 +2221,9 @@
       (throw (ex-info (str "Unsupported or misplaced constraint, expression, or declaration in FD model: "
                            (pr-str x))
                       {:item x}))
+
+      ;; Custom defrecord implementing IBooleanFormula (user bools discovered during posting)
+      (pb/custom-boolean-formula? x) acc
 
       ;; Plain user defrecord used as a symbolic Boolean variable
       :else (conj! acc x))))
@@ -8106,17 +8127,40 @@
         resources (:resources c)
         capacity (:capacity c)
         n (clojure.core/count starts)
-        [cap-lo _cap-hi] (expr-bounds-in-ctx ctx capacity)
+        [cap-lo0 cap-hi] (expr-bounds-in-ctx ctx capacity)
+        _ (when (neg? cap-hi)
+            (throw (ex-info (str "fd/cumulative requires non-negative capacity, got bounds ["
+                                 cap-lo0 ", " cap-hi "]")
+                            {:capacity capacity :bounds [cap-lo0 cap-hi]})))
+        _ (when (neg? cap-lo0)
+            (pb/post-formula (->FDRel :>= capacity 0) ctx :pos))
+        cap-lo (max 0 cap-lo0)
         tasks (into []
                     (for [i (range n)
-                          :let [[s-lo s-hi] (expr-bounds-in-ctx ctx (clojure.core/nth starts i))
-                                [d-lo d-hi] (expr-bounds-in-ctx ctx (clojure.core/nth durations i))
-                                [r-lo r-hi] (expr-bounds-in-ctx ctx (clojure.core/nth resources i))]
+                          :let [dur (clojure.core/nth durations i)
+                                res (clojure.core/nth resources i)
+                                [s-lo s-hi] (expr-bounds-in-ctx ctx (clojure.core/nth starts i))
+                                [d-lo0 d-hi] (expr-bounds-in-ctx ctx dur)
+                                [r-lo0 r-hi] (expr-bounds-in-ctx ctx res)
+                                _ (when (neg? d-hi)
+                                    (throw (ex-info (str "fd/cumulative requires non-negative durations, got bounds ["
+                                                         d-lo0 ", " d-hi "]")
+                                                    {:index i :duration dur :bounds [d-lo0 d-hi]})))
+                                _ (when (neg? r-hi)
+                                    (throw (ex-info (str "fd/cumulative requires non-negative resources, got bounds ["
+                                                         r-lo0 ", " r-hi "]")
+                                                    {:index i :resource res :bounds [r-lo0 r-hi]})))
+                                _ (when (neg? d-lo0)
+                                    (pb/post-formula (->FDRel :>= dur 0) ctx :pos))
+                                _ (when (neg? r-lo0)
+                                    (pb/post-formula (->FDRel :>= res 0) ctx :pos))
+                                d-lo (max 0 d-lo0)
+                                r-lo (max 0 r-lo0)]
                           :when (and (pos? d-hi) (pos? r-hi))]
                       {:idx i
                        :start (clojure.core/nth starts i) :s-lo s-lo :s-hi s-hi
-                       :dur (clojure.core/nth durations i) :d-lo d-lo :d-hi d-hi
-                       :res (clojure.core/nth resources i) :r-lo r-lo :r-hi r-hi
+                       :dur dur :d-lo d-lo :d-hi d-hi
+                       :res res :r-lo r-lo :r-hi r-hi
                        :end-hi (+' s-hi d-hi)}))]
     (when (seq tasks)
       (let [t-min (apply min (map :s-lo tasks))
@@ -9089,6 +9133,10 @@
                      (binding [*known-bool-vars* bool-vars]
                        (compile-fd-objective ctx obj-sense obj-expr')))
           mapped (pb/finalize-int-ir ctx obj-spec nil)
+          _ (when-let [collision (some (fn [b] (when (contains? domains b) b)) (:user-bools mapped))]
+              (throw (ex-info (str "Variable key cannot be used as both an FD integer variable and a Boolean variable: "
+                                   (pr-str collision))
+                              {:var collision})))
           sat-opt (when (and obj-sense
                              (not (:unsat? (:ir mapped)))
                              (empty? (:pbs (:ir mapped))))

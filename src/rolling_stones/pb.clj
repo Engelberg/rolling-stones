@@ -25,6 +25,12 @@
 ;; Data types
 ;; ---------------------------------------------------------------------------
 
+(defn- validate-int-num! [x context]
+  (when-not (integer? x)
+    (throw (ex-info (str context " must be an integer, got " (pr-str x))
+                    {:value x :context context})))
+  x)
+
 (defn- ->pb-terms
   "Normalize PB terms from either a weighted map `{lit coeff, ...}` or a sequence
    of `[coeff lit]` pairs into a vector of `[coeff lit]` pairs."
@@ -36,25 +42,30 @@
                               {:literal lit :weight coeff})))
             [coeff lit])
           terms)
-    (vec terms)))
+    (mapv (fn [[coeff lit :as pair]]
+            (when-not (integer? coeff)
+              (throw (ex-info "PB term coefficients must be integers"
+                              {:term pair :coeff coeff})))
+            [coeff lit])
+          terms)))
 
 (defn <=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) <= rhs.
    `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint :<= (->pb-terms terms) rhs))
+  (sat/->PBConstraint :<= (->pb-terms terms) (validate-int-num! rhs "PB constraint RHS")))
 
 (defn >=
   "Construct a Pseudo-Boolean constraint sum(c_i * lit_i) >= rhs.
    `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint :>= (->pb-terms terms) rhs))
+  (sat/->PBConstraint :>= (->pb-terms terms) (validate-int-num! rhs "PB constraint RHS")))
 
 (defn =
   "Construct a Pseudo-Boolean equality sum(c_i * lit_i) = rhs.
    `terms` may be either a weighted map `{lit coeff, ...}` or a sequence of `[coeff lit]` pairs."
   [terms rhs]
-  (sat/->PBConstraint := (->pb-terms terms) rhs))
+  (sat/->PBConstraint := (->pb-terms terms) (validate-int-num! rhs "PB constraint RHS")))
 
 (defn pb-constraint?
   "Returns true if x is a PBConstraint."
@@ -81,7 +92,8 @@
     (instance? BigInteger n) n
     (instance? clojure.lang.BigInt n) (.toBigInteger ^clojure.lang.BigInt n)
     (integer? n) (BigInteger/valueOf (long n))
-    :else (biginteger n)))
+    :else (throw (ex-info (str "Expected an integer value, got " (pr-str n))
+                          {:value n}))))
 
 (defn ->num
   "Normalize an integer (including java.math.BigInteger) to Clojure long or BigInt."
@@ -100,7 +112,11 @@
         (.lpart bi)
         (->num (.bipart bi))))
 
-    :else n))
+    (integer? n) n
+
+    :else
+    (throw (ex-info (str "Expected an integer value, got " (pr-str n))
+                    {:value n}))))
 
 (defn bit-length
   "Number of bits needed to represent non-negative integer n."
@@ -424,6 +440,11 @@
 ;; Linear & PB normalization
 ;; ---------------------------------------------------------------------------
 
+(defn- fold-lit-const [l]
+  (if (and (instance? Not l) (boolean? (.-literal ^Not l)))
+    (not (.-literal ^Not l))
+    l))
+
 (defn normalize-linear-expr
   "Experimental. Normalize an expression `offset + sum(c_i * lit_i)` into strictly positive
    integer weights over distinct variables.
@@ -436,7 +457,8 @@
         [var->coeff const]
         (reduce
           (fn [[m cacc] [coeff lit]]
-            (let [c (->num coeff)]
+            (let [c (->num coeff)
+                  lit (fold-lit-const lit)]
               (cond
                 (zero? c) [m cacc]
                 (true? lit)  [m (+' cacc c)]
@@ -698,11 +720,6 @@
     (and (not= na nb)
          (clojure.core/= (if na (:literal a) a)
                          (if nb (:literal b) b)))))
-
-(defn- fold-lit-const [l]
-  (if (and (instance? Not l) (boolean? (.-literal ^Not l)))
-    (not (.-literal ^Not l))
-    l))
 
 (defn- emit-clause-int-general! [ctx ^IntClauseStore store lits]
   (let [s-vol (:scratch ctx)]
@@ -1026,10 +1043,21 @@
       :tautology nil
       :contradiction (emit-clause! ctx guard-lits)
       :ok
-      (let [k (:rhs norm)
-            guarded-terms (into (mapv (fn [g] [k g]) guard-lits) (:terms norm))
-            combined (normalize-ge guarded-terms k sym-var-fn sym-neg?-fn sym-negate-fn)]
-        (emit-pb-ge! ctx combined)))))
+      (loop [gs (seq guard-lits)
+             kept (transient [])]
+        (if gs
+          (let [g (fold-lit-const (first gs))]
+            (cond
+              (true? g) nil ; guard is true -> disjunction is a tautology
+              (false? g) (recur (next gs) kept)
+              :else (recur (next gs) (conj! kept g))))
+          (let [clean-guards (persistent! kept)]
+            (if (empty? clean-guards)
+              (emit-pb-ge! ctx norm)
+              (let [k (:rhs norm)
+                    guarded-terms (into (mapv (fn [g] [k g]) clean-guards) (:terms norm))
+                    combined (normalize-ge guarded-terms k sym-var-fn sym-neg?-fn sym-negate-fn)]
+                (emit-pb-ge! ctx combined)))))))))
 
 ;; Reify a normalized positive-coeff PB >= constraint under polarity (:pos, :neg, :both)
 (defn reify-norm-pb-ge!
@@ -1185,7 +1213,7 @@
         (vreset! plain-impls-cache [impls ok?])
         ok?))))
 
-(defn- custom-boolean-formula?
+(defn ^:no-doc custom-boolean-formula?
   "True if non-nil, non-Boolean v implements IBooleanFormula directly or via extend-type/extend-protocol
    (beyond the default Object fallback)."
   [v]
@@ -1808,12 +1836,32 @@
         (throw (ContradictionException. "Contradiction on exactly with out-of-range bound"))
         :else (.addExactly solver (vec-int raw-lits) (int k-num))))))
 
+(defn- check-sat4j-pb-bounds!
+  "Guard Sat4j 2.3.6 against its signed 64-bit PB overflow bug: when every individual
+   coefficient fits in signed long (<= Long/MAX_VALUE) but their sum or RHS exceeds
+   Long/MAX_VALUE, Sat4j's long PB propagator wraps negative and can return false SAT."
+  [terms rhs]
+  (when (seq terms)
+    (let [all-fit-long? (every? (fn [[c _]] (clojure.core/<= (->num c) Long/MAX_VALUE)) terms)
+          wsum (reduce +' 0 (map (comp ->num first) terms))
+          r (->num rhs)]
+      (when (and all-fit-long?
+                 (or (clojure.core/> wsum Long/MAX_VALUE)
+                     (clojure.core/> r Long/MAX_VALUE)))
+        (throw (ex-info (str "Sat4j 2.3.6 overflows 64-bit PB constraints when all individual coefficients "
+                             "fit in signed long (<= Long/MAX_VALUE) but their sum or RHS exceeds Long/MAX_VALUE; "
+                             "use :solver :neon for exact arbitrary-precision PB arithmetic")
+                        {:rhs r :weight-sum wsum :solver :sat4j}))))))
+
 (defn- add-norm-pb-to-solver! [^IPBSolver solver norm]
   (let [terms (:terms norm)
-        lits (vec-int (map second terms))
-        coeffs (vec-bigint (map first terms))
-        ^BigInteger rhs (->bigint (:rhs norm))]
-    (.addAtLeast solver lits coeffs rhs)))
+        rhs (:rhs norm)]
+    (when-not (instance? NeonSolver solver)
+      (check-sat4j-pb-bounds! terms rhs))
+    (let [lits (vec-int (map second terms))
+          coeffs (vec-bigint (map first terms))
+          ^BigInteger brhs (->bigint rhs)]
+      (.addAtLeast solver lits coeffs brhs))))
 
 (defn- configure-strategy! [^ISolver solver strategy]
   (when-let [^IPhaseSelectionStrategy strat (resolve-phase-strategy strategy)]
@@ -2055,59 +2103,69 @@
                    :optimal? true
                    :lazy-cut-rounds cut-rounds}))))))
       ;; Non-trivial objective via PseudoOptDecorator
-      (let [obj-fn (ObjectiveFunction. (vec-int (map second terms))
-                                       (vec-bigint (map first terms)))
-            _ (.setObjectiveFunction solver obj-fn)
-            opt (PseudoOptDecorator. solver)]
-        (loop [best-model nil
-               best-obj nil
-               cut-rounds 0]
-          (let [res (if-not (apply-remaining-timeout! solver budget timeout-atom)
-                      [:timeout]
-                      (try
-                        (if (.admitABetterSolution opt)
-                          [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
-                          [:done])
-                        (catch ContradictionException _ [:done])
-                        (catch TimeoutException _ [:timeout])))]
-            (case (first res)
-              :better
-              (let [[_ m obj] res
-                    cuts (when lazy-cuts-fn (lazy-cuts-fn m))]
-                (if (non-empty-cuts? cuts)
-                  (if (add-lazy-cuts! solver cuts)
-                    (recur best-model best-obj (inc cut-rounds))
-                    (when best-model
-                      {:model best-model
-                       :objective (compute-user-objective norm-obj best-obj)
-                       :optimal? true
-                       :lazy-cut-rounds (inc cut-rounds)}))
-                  (let [discarded? (try
-                                     (.discardCurrentSolution opt)
-                                     true
-                                     (catch ContradictionException _ false))]
-                    (if discarded?
-                      (recur m obj cut-rounds)
-                      {:model m
-                       :objective (compute-user-objective norm-obj obj)
-                       :optimal? true
-                       :lazy-cut-rounds cut-rounds}))))
+      (do
+        (check-sat4j-pb-bounds! terms 0)
+        (let [obj-fn (ObjectiveFunction. (vec-int (map second terms))
+                                         (vec-bigint (map first terms)))
+              _ (.setObjectiveFunction solver obj-fn)
+              opt (PseudoOptDecorator. solver)]
+          (loop [best-model nil
+                 best-obj nil
+                 cut-rounds 0]
+            (let [res (if-not (apply-remaining-timeout! solver budget timeout-atom)
+                        [:timeout]
+                        (try
+                          (if (.admitABetterSolution opt)
+                            [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
+                            [:done])
+                          (catch ContradictionException _ [:done])
+                          (catch TimeoutException _ [:timeout])))]
+              (case (first res)
+                :better
+                (let [[_ m obj] res
+                      cuts (when lazy-cuts-fn (lazy-cuts-fn m))]
+                  (if (non-empty-cuts? cuts)
+                    (if (add-lazy-cuts! solver cuts)
+                      (recur best-model best-obj (inc cut-rounds))
+                      (when best-model
+                        {:model best-model
+                         :objective (compute-user-objective norm-obj best-obj)
+                         :optimal? true
+                         :lazy-cut-rounds (inc cut-rounds)}))
+                    (do
+                      (when (and (some? best-obj) (clojure.core/>= obj best-obj))
+                        (throw (ex-info (str "Sat4j PseudoOptDecorator failed to make strict objective progress "
+                                             "(previous=" best-obj ", returned=" obj "); "
+                                             "use :solver :neon or :opt-strategy :binary")
+                                        {:previous-objective best-obj
+                                         :returned-objective obj
+                                         :solver :sat4j})))
+                      (let [discarded? (try
+                                         (.discardCurrentSolution opt)
+                                         true
+                                         (catch ContradictionException _ false))]
+                        (if discarded?
+                          (recur m obj cut-rounds)
+                          {:model m
+                           :objective (compute-user-objective norm-obj obj)
+                           :optimal? true
+                           :lazy-cut-rounds cut-rounds})))))
 
-              :done
-              (when best-model
-                {:model best-model
-                 :objective (compute-user-objective norm-obj best-obj)
-                 :optimal? true
-                 :lazy-cut-rounds cut-rounds})
-
-              :timeout
-              (do
-                (when timeout-atom (reset! timeout-atom true))
-                (when (and allow-suboptimal? best-model)
+                :done
+                (when best-model
                   {:model best-model
                    :objective (compute-user-objective norm-obj best-obj)
-                   :optimal? false
-                   :lazy-cut-rounds cut-rounds})))))))))
+                   :optimal? true
+                   :lazy-cut-rounds cut-rounds})
+
+                :timeout
+                (do
+                  (when timeout-atom (reset! timeout-atom true))
+                  (when (and allow-suboptimal? best-model)
+                    {:model best-model
+                     :objective (compute-user-objective norm-obj best-obj)
+                     :optimal? false
+                     :lazy-cut-rounds cut-rounds}))))))))))
 
 (defn- trim-model [raw-model ^long num-vars]
   (if (clojure.core/<= (count raw-model) num-vars)
@@ -3162,13 +3220,13 @@
     (-> o
         (assoc :sense sense)
         (update :terms ->pb-terms)
-        (update :offset #(or % 0)))
+        (update :offset #(validate-int-num! (or % 0) "PB objective offset")))
 
     (map? o)
     {:sense sense :terms (->pb-terms o) :offset 0}
 
     :else
-    {:sense sense :terms o :offset 0}))
+    {:sense sense :terms (->pb-terms o) :offset 0}))
 
 (defn- parse-objective-opt [opts]
   (when (and (some? (:minimize opts)) (some? (:maximize opts)))
@@ -3420,13 +3478,20 @@
     (throw (ex-info "Random sampling requires a solver with phase selection"
                     {:option :sample :solver-class (class solver)})))
   (let [order (.getOrder ^ICDCL solver)
-        previous (.getPhaseSelectionStrategy order)]
-    (if (instance? RandomLiteralSelectionStrategy previous)
+        previous (.getPhaseSelectionStrategy order)
+        neon? (instance? NeonSolver solver)
+        prev-mode (when neon? (.getPhaseMode ^NeonSolver solver))]
+    (if (if neon?
+          (clojure.core/== (int prev-mode) CdclEngine/PHASE_RANDOM)
+          (instance? RandomLiteralSelectionStrategy previous))
       (f)
       (try
         (.setPhaseSelectionStrategy order (RandomLiteralSelectionStrategy.))
         (f)
-        (finally (.setPhaseSelectionStrategy order previous))))))
+        (finally
+          (.setPhaseSelectionStrategy order previous)
+          (when neon?
+            (.setPhaseMode ^NeonSolver solver (int prev-mode))))))))
 
 (defn- run-query [s assumptions opts operations]
   (let [budget (query-budget opts)
