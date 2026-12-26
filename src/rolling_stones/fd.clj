@@ -1581,13 +1581,14 @@
   ([a b]
    (let [{sa :start acc-a :accept ta :transitions} (normalize-automaton a)
          {sb :start acc-b :accept tb :transitions} (normalize-automaton b)
+         missing (Object.)
          step-set (fn [tmap st sym]
                     (let [sm (get tmap st)
-                          t1 (if sm (get sm sym ::missing) ::missing)
-                          t2 (if (and sm (not= sym :any)) (get sm :any ::missing) ::missing)
+                          t1 (if sm (get sm sym missing) missing)
+                          t2 (if (and sm (not= sym :any)) (get sm :any missing) missing)
                           to-set (fn [x]
                                    (cond
-                                     (identical? x ::missing) #{}
+                                     (identical? x missing) #{}
                                      (set? x) x
                                      :else #{x}))]
                       (into (to-set t1) (to-set t2))))
@@ -2064,6 +2065,9 @@
     (instance? FDCount x) (or (boolean (some contains-partial-expr? (:exprs x)))
                               (contains-partial-expr? (:val x))
                               (contains-partial-expr? (:cnt x)))
+    (instance? FDTable x) (boolean (some contains-partial-expr? (:exprs x)))
+    (instance? FDLex x) (or (boolean (some contains-partial-expr? (:xs x)))
+                            (boolean (some contains-partial-expr? (:ys x))))
     :else false))
 
 (defn- normalize-top-level-neg
@@ -2074,12 +2078,22 @@
       (cond
         (and (instance? FDRel inner) (not (contains-partial-expr? inner)))
         (->FDRel (flip-rel-op (:op inner)) (:lhs inner) (:rhs inner))
-        (instance? FDTable inner)
+        (and (instance? FDTable inner) (not (contains-partial-expr? inner)))
         (assoc inner :positive? (not (:positive? inner)))
-        (instance? FDLex inner)
+        (and (instance? FDLex inner) (not (contains-partial-expr? inner)))
         (->FDLex (:ys inner) (:xs inner) (not (:strict? inner)))
         :else x))
     x))
+
+(defn- collect-custom-formula-bools!
+  "Discover real user Boolean variables inside a custom IBooleanFormula without registering
+   the formula object itself as a variable."
+  [f acc]
+  (let [dry-ctx (pb/make-compile-ctx)]
+    (try
+      (pb/record-formula-user-bools! f dry-ctx)
+      (reduce conj! acc (persistent! @(:user-bools dry-ctx)))
+      (catch Exception _ acc))))
 
 ;; When folding an expression, reuse the variable walk to check arithmetic
 ;; leaves in discarded operands without lowering any of their operations.
@@ -2095,9 +2109,10 @@
                 k (if (instance? Not el) (.-literal ^Not el) el)]
             (if-not (instance? clojure.lang.IRecord k)
               (recur (unchecked-inc i)
-                     (if (or (nil? k) (boolean? k) (pb/custom-boolean-formula? k))
-                       a
-                       (conj! a k)))
+                     (cond
+                       (or (nil? k) (boolean? k)) a
+                       (pb/custom-boolean-formula? k) (collect-custom-formula-bools! k a)
+                       :else (conj! a k)))
               (recur (unchecked-inc i) (collect-bool-vars-in-expr k a))))
           a)))
     (reduce #(collect-bool-vars-in-expr %2 %1) acc xs)))
@@ -2106,9 +2121,10 @@
   "Walk a formula/constraint/expr and collect all keys used as Boolean variables into transient set `acc`."
   [x acc]
   (if-not (instance? clojure.lang.IRecord x)
-    (if (or (nil? x) (boolean? x) (pb/custom-boolean-formula? x))
-      acc
-      (conj! acc x))
+    (cond
+      (or (nil? x) (boolean? x)) acc
+      (pb/custom-boolean-formula? x) (collect-custom-formula-bools! x acc)
+      :else (conj! acc x))
     (cond
       (instance? Not x) (collect-bool-vars-in-expr (.-literal ^Not x) acc)
       (instance? Or x)  (collect-bool-vars-seq! (.-literals ^Or x) acc)
@@ -2222,8 +2238,8 @@
                            (pr-str x))
                       {:item x}))
 
-      ;; Custom defrecord implementing IBooleanFormula (user bools discovered during posting)
-      (pb/custom-boolean-formula? x) acc
+      ;; Custom defrecord implementing IBooleanFormula (discover user bools without registering record)
+      (pb/custom-boolean-formula? x) (collect-custom-formula-bools! x acc)
 
       ;; Plain user defrecord used as a symbolic Boolean variable
       :else (conj! acc x))))
@@ -2233,9 +2249,11 @@
    unless they are wrapped in FDBoolToInt or nested inside a Boolean formula."
   [x acc]
   (if-not (instance? clojure.lang.IRecord x)
-    (if (and *validation-domains* (not (integer? x)) (not (boolean? x)))
+    (cond
+      (pb/custom-boolean-formula? x) (collect-custom-formula-bools! x acc)
+      (and *validation-domains* (not (integer? x)) (not (boolean? x)))
       (do (flatten-linear-expr x *validation-domains*) acc)
-      acc)
+      :else acc)
     (cond
       (or (fd-expr? x) (reifiable-formula? x))
       (collect-bool-vars-in-expr x acc)
@@ -2245,6 +2263,10 @@
         (throw (ex-info "Cannot use a non-reifiable constraint as an arithmetic operand"
                         {:expr x}))
         (collect-bool-vars-in-expr x acc))
+
+      (and (not (sat/library-node? x)) (pb/custom-boolean-formula? x))
+      (collect-custom-formula-bools! x acc)
+
       *validation-domains* (do (flatten-linear-expr x *validation-domains*) acc)
       :else acc)))
 
@@ -3540,13 +3562,13 @@
            [(->FDElement idx' coll' val' (:base node)) dm3 (into (into (into cs1 cs2) cs3) (into (into ds1 ds2) ds3)) []])
 
          (instance? FDTable node)
-         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms false)]
-           [(assoc node :exprs es') dm1 (into cs1 ds1) []])
+         (let [[es' dm1 cs1 ds1] (desugar-arith-seq (:exprs node) doms guarded?)]
+           (attach-defs (assoc node :exprs es') dm1 cs1 ds1 guarded?))
 
          (instance? FDLex node)
-         (let [[xs' dm1 cs1 ds1] (desugar-arith-seq (:xs node) doms false)
-               [ys' dm2 cs2 ds2] (desugar-arith-seq (:ys node) dm1 false)]
-           [(->FDLex xs' ys' (:strict? node)) dm2 (into (into cs1 cs2) (into ds1 ds2)) []])
+         (let [[xs' dm1 cs1 ds1] (desugar-arith-seq (:xs node) doms guarded?)
+               [ys' dm2 cs2 ds2] (desugar-arith-seq (:ys node) dm1 guarded?)]
+           (attach-defs (->FDLex xs' ys' (:strict? node)) dm2 (into cs1 cs2) (into ds1 ds2) guarded?))
 
          (instance? FDDisjunctive node)
          (let [[ss' dm1 cs1 ds1] (desugar-arith-seq (:starts node) doms false)
@@ -8401,8 +8423,11 @@
       (if pos?
         (post-table-in! this ctx)
         (post-table-notin! this ctx))))
-  (reify-formula [this _ctx _polarity]
-    (throw (ex-info "Reified table-in/table-notin is not yet supported" {:constraint this})))
+  (reify-formula [this ctx polarity]
+    (if (clojure.core/= 1 (clojure.core/count (:exprs this)))
+      (let [m (->FDMember (first (:exprs this)) (into (sorted-set) (map first) (:tuples this)))]
+        (pb/reify-formula (if (:positive? this) m (sat/NOT m)) ctx polarity))
+      (throw (ex-info "Reified table-in/table-notin is not yet supported" {:constraint this}))))
 
   FDMinConstr
   (post-formula [this ctx _polarity]
@@ -8431,8 +8456,29 @@
   FDLex
   (post-formula [this ctx polarity]
     (post-lex! this ctx polarity))
-  (reify-formula [this _ctx _polarity]
-    (throw (ex-info "Reified lex<=/lex< is not yet supported" {:constraint this})))
+  (reify-formula [this ctx polarity]
+    (let [xs (:xs this)
+          ys (:ys this)
+          strict? (:strict? this)
+          n (clojure.core/count xs)]
+      (cond
+        (zero? n) (not strict?)
+        (clojure.core/= n 1)
+        (pb/reify-formula (->FDRel (if strict? :< :<=) (first xs) (first ys)) ctx polarity)
+        :else
+        (loop [i (dec (dec n))
+               acc (pb/reify-formula (->FDRel (if strict? :< :<=)
+                                              (clojure.core/nth xs (dec n))
+                                              (clojure.core/nth ys (dec n)))
+                                     ctx polarity)]
+          (if (neg? i)
+            acc
+            (let [xi (clojure.core/nth xs i)
+                  yi (clojure.core/nth ys i)]
+              (recur (dec i)
+                     (pb/reify-formula (sat/OR (->FDRel :< xi yi)
+                                               (sat/AND (->FDRel := xi yi) acc))
+                                       ctx polarity))))))))
 
   FDDisjunctive
   (post-formula [this ctx polarity]

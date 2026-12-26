@@ -835,9 +835,23 @@
           (emit-clause-general! ctx lits))
         (emit-clause-general! ctx lits)))))
 
+(declare emit-pb-ge!)
+
+(defn- distinct-sym-vars? [lits]
+  (let [n (count lits)]
+    (or (clojure.core/<= n 1)
+        (loop [xs (seq lits) seen (transient #{})]
+          (if xs
+            (let [v (sym-var-fn (first xs))]
+              (if (contains? seen v)
+                false
+                (recur (next xs) (conj! seen v))))
+            true)))))
+
 (defn emit-card!
   "Experimental. Emit a native rolling-stones.core/Constraint over plain symbolic literals.
-   Folds Boolean constants (including negated Booleans) into the threshold before storing."
+   Folds Boolean constants (including negated Booleans) into the threshold before storing,
+   and normalizes repeated/complementary variables via PB constraints so Sat4j and Neon agree."
   [ctx constraint]
   (when-not @(:unsat? ctx)
     (loop [xs (seq (:literals constraint))
@@ -852,6 +866,7 @@
         (let [clean (persistent! rem)
               m (count clean)
               k (-' (->num (:n constraint)) trues)
+              distinct? (distinct-sym-vars? clean)
               emit-native! (fn []
                              (let [nk (long k)]
                                (if (:store ctx)
@@ -863,6 +878,9 @@
             (cond
               (clojure.core/<= k 0) nil
               (clojure.core/> k m) (ctx-unsat! ctx)
+              (not distinct?)
+              (emit-pb-ge! ctx (normalize-ge (mapv (fn [l] [1 l]) clean) k
+                                             sym-var-fn sym-neg?-fn sym-negate-fn))
               (clojure.core/= k 1) (emit-clause! ctx clean)
               (clojure.core/= k m) (doseq [l clean] (emit-clause! ctx [l]))
               :else (emit-native!))
@@ -870,11 +888,18 @@
             (cond
               (neg? k) (ctx-unsat! ctx)
               (clojure.core/>= k m) nil
+              (not distinct?)
+              (emit-pb-ge! ctx (normalize-le (mapv (fn [l] [1 l]) clean) k
+                                             sym-var-fn sym-neg?-fn sym-negate-fn))
               (zero? k) (doseq [l clean] (emit-clause! ctx [(sat/negate l)]))
               :else (emit-native!))
             :exactly
             (cond
               (or (neg? k) (clojure.core/> k m)) (ctx-unsat! ctx)
+              (not distinct?)
+              (let [terms (mapv (fn [l] [1 l]) clean)]
+                (emit-pb-ge! ctx (normalize-ge terms k sym-var-fn sym-neg?-fn sym-negate-fn))
+                (emit-pb-ge! ctx (normalize-le terms k sym-var-fn sym-neg?-fn sym-negate-fn)))
               (zero? k) (doseq [l clean] (emit-clause! ctx [(sat/negate l)]))
               (clojure.core/= k m) (doseq [l clean] (emit-clause! ctx [l]))
               :else (emit-native!))))))))
@@ -951,6 +976,25 @@
              :user-bools (persistent! @(:user-bools ctx))}
       (seq xors) (assoc :xors xors))))
 
+(defn- encode-objective-spec
+  "Encode a symbolic objective {:sense :terms [[coeff lit] ...] :offset n}, folding
+   Boolean constants (including (! true)/(! false)) into :offset without interning them."
+  [obj-spec encode-lit!]
+  (when obj-spec
+    (let [init-off (->num (or (:offset obj-spec) 0))
+          [ts off]
+          (reduce (fn [[acc o] [coeff l]]
+                    (let [c (->num coeff)
+                          fl (fold-lit-const l)]
+                      (cond
+                        (zero? c) [acc o]
+                        (true? fl) [acc (+' o c)]
+                        (false? fl) [acc o]
+                        :else [(conj! acc [c (encode-lit! fl)]) o])))
+                  [(transient []) init-off]
+                  (:terms obj-spec))]
+      (assoc obj-spec :terms (persistent! ts) :offset off))))
+
 (defn finalize-int-ir
   "Experimental. Finalize an integer-first compile context directly into an integer IR map."
   ([ctx] (finalize-int-ir ctx nil nil))
@@ -962,9 +1006,7 @@
      (if unsat?
        {:ir {:unsat? true}
         :user-bools user-bools}
-       (let [encode-terms! (fn [terms]
-                             (mapv (fn [[c l]] [c (int (intern-lit! ctx l))]) terms))
-             int-obj (when obj-spec (update obj-spec :terms encode-terms!))
+       (let [int-obj (encode-objective-spec obj-spec #(int (intern-lit! ctx %)))
              _ (doseq [v extra-vars] (intern-var! ctx v))
              _ (doseq [v user-bools] (intern-var! ctx v))
              vars (persistent! @(:id->sym ctx))
@@ -1815,53 +1857,106 @@
 ;; Low-level Sat4j IPBSolver execution (integer DIMACS IR)
 ;; ---------------------------------------------------------------------------
 
+(defn- distinct-int-vars? [lits]
+  (let [n (count lits)]
+    (or (clojure.core/<= n 1)
+        (loop [xs (seq lits) seen (transient #{})]
+          (if xs
+            (let [v (int-var-fn (int (first xs)))]
+              (if (contains? seen v)
+                false
+                (recur (next xs) (conj! seen v))))
+            true)))))
+
+(defn- cards-need-pb? [cards]
+  (boolean (some #(not (distinct-int-vars? (:literals %))) cards)))
+
+(declare add-norm-pb-to-solver!)
+
 (defn- add-card-to-solver! [^ISolver solver constraint]
   (let [raw-lits (:literals constraint)
         cnt (count raw-lits)
-        k-num (->num (:n constraint))]
-    (case (:type constraint)
-      :at-most
-      (cond
-        (neg? k-num) (throw (ContradictionException. "Contradiction on at-most with negative bound"))
-        (clojure.core/>= k-num cnt) nil
-        :else (.addAtMost solver (vec-int raw-lits) (int k-num)))
-      :at-least
-      (cond
-        (clojure.core/<= k-num 0) nil
-        (clojure.core/> k-num cnt) (throw (ContradictionException. "Contradiction on at-least exceeding literal count"))
-        :else (.addAtLeast solver (vec-int raw-lits) (int k-num)))
-      :exactly
-      (cond
-        (or (neg? k-num) (clojure.core/> k-num cnt))
-        (throw (ContradictionException. "Contradiction on exactly with out-of-range bound"))
-        :else (.addExactly solver (vec-int raw-lits) (int k-num))))))
+        k-num (->num (:n constraint))
+        t (:type constraint)]
+    (if-not (distinct-int-vars? raw-lits)
+      (let [op (case t :at-most :<= :at-least :>= :exactly :=)
+            pbc (sat/->PBConstraint op (mapv (fn [l] [1 (int l)]) raw-lits) k-num)
+            norm (normalize-pb-constraint pbc int-var-fn int-neg?-fn int-negate-fn)]
+        (cond
+          (clojure.core/= norm :tautology) nil
+          (clojure.core/= norm :contradiction)
+          (throw (ContradictionException. "Contradiction on normalized cardinality constraint"))
+          :else
+          (doseq [nr norm]
+            (let [ts (:terms nr)
+                  rhs (:rhs nr)]
+              (if (every? (fn [[c _]] (clojure.core/= c 1)) ts)
+                (let [ls (mapv (fn [[_ l]] (int l)) ts)]
+                  (cond
+                    (clojure.core/= rhs 1) (.addClause solver (vec-int ls))
+                    (clojure.core/= rhs (count ls)) (doseq [l ls] (.addClause solver (vec-int [l])))
+                    :else (.addAtLeast solver (vec-int ls) (int rhs))))
+                (add-norm-pb-to-solver! ^IPBSolver solver nr))))))
+      (case t
+        :at-most
+        (cond
+          (neg? k-num) (throw (ContradictionException. "Contradiction on at-most with negative bound"))
+          (clojure.core/>= k-num cnt) nil
+          :else (.addAtMost solver (vec-int raw-lits) (int k-num)))
+        :at-least
+        (cond
+          (clojure.core/<= k-num 0) nil
+          (clojure.core/> k-num cnt) (throw (ContradictionException. "Contradiction on at-least exceeding literal count"))
+          :else (.addAtLeast solver (vec-int raw-lits) (int k-num)))
+        :exactly
+        (cond
+          (or (neg? k-num) (clojure.core/> k-num cnt))
+          (throw (ContradictionException. "Contradiction on exactly with out-of-range bound"))
+          :else (.addExactly solver (vec-int raw-lits) (int k-num)))))))
+
+(defn- reduce-pb-gcd [terms rhs]
+  (let [g (gcd-terms terms)]
+    (if (clojure.core/> g 1)
+      [(mapv (fn [[c l]] [(quot (->num c) g) l]) terms)
+       (ceil-div (->num rhs) g)]
+      [terms (->num rhs)])))
 
 (defn- check-sat4j-pb-bounds!
-  "Guard Sat4j 2.3.6 against its signed 64-bit PB overflow bug: when every individual
-   coefficient fits in signed long (<= Long/MAX_VALUE) but their sum or RHS exceeds
-   Long/MAX_VALUE, Sat4j's long PB propagator wraps negative and can return false SAT."
+  "Guard Sat4j 2.3.6 against its signed 32-bit cardinality degree and 64-bit PB overflow bugs:
+   after GCD reduction, reject PB constraints whose RHS exceeds Integer/MAX_VALUE (2^31 - 1,
+   where residual cardinality simplification calls intValue() and wraps) or whose weight sum
+   exceeds Long/MAX_VALUE (2^63 - 1, where long PB propagation wraps)."
   [terms rhs]
   (when (seq terms)
-    (let [all-fit-long? (every? (fn [[c _]] (clojure.core/<= (->num c) Long/MAX_VALUE)) terms)
-          wsum (reduce +' 0 (map (comp ->num first) terms))
+    (let [wsum (reduce +' 0 (map (comp ->num first) terms))
           r (->num rhs)]
-      (when (and all-fit-long?
-                 (or (clojure.core/> wsum Long/MAX_VALUE)
-                     (clojure.core/> r Long/MAX_VALUE)))
-        (throw (ex-info (str "Sat4j 2.3.6 overflows 64-bit PB constraints when all individual coefficients "
-                             "fit in signed long (<= Long/MAX_VALUE) but their sum or RHS exceeds Long/MAX_VALUE; "
-                             "use :solver :neon for exact arbitrary-precision PB arithmetic")
+      (when (or (clojure.core/> wsum Long/MAX_VALUE)
+                (clojure.core/> r Integer/MAX_VALUE))
+        (throw (ex-info (str "Sat4j 2.3.6 overflows large PB bounds (reduced RHS > Integer/MAX_VALUE "
+                             "or weight sum > Long/MAX_VALUE); use :solver :neon for exact "
+                             "arbitrary-precision PB arithmetic")
                         {:rhs r :weight-sum wsum :solver :sat4j}))))))
 
 (defn- add-norm-pb-to-solver! [^IPBSolver solver norm]
   (let [terms (:terms norm)
         rhs (:rhs norm)]
-    (when-not (instance? NeonSolver solver)
-      (check-sat4j-pb-bounds! terms rhs))
-    (let [lits (vec-int (map second terms))
-          coeffs (vec-bigint (map first terms))
-          ^BigInteger brhs (->bigint rhs)]
-      (.addAtLeast solver lits coeffs brhs))))
+    (if (instance? NeonSolver solver)
+      (let [lits (vec-int (map second terms))
+            coeffs (vec-bigint (map first terms))
+            ^BigInteger brhs (->bigint rhs)]
+        (.addAtLeast solver lits coeffs brhs))
+      (let [[rterms rrhs] (reduce-pb-gcd terms rhs)
+            wsum (reduce +' 0 (map (comp ->num first) rterms))]
+        (cond
+          (clojure.core/<= rrhs 0) nil
+          (clojure.core/> rrhs wsum) (throw (ContradictionException. "Contradiction on reduced PB constraint"))
+          :else
+          (do
+            (check-sat4j-pb-bounds! rterms rrhs)
+            (let [lits (vec-int (map second rterms))
+                  coeffs (vec-bigint (map first rterms))
+                  ^BigInteger brhs (->bigint rrhs)]
+              (.addAtLeast solver lits coeffs brhs))))))))
 
 (defn- configure-strategy! [^ISolver solver strategy]
   (when-let [^IPhaseSelectionStrategy strat (resolve-phase-strategy strategy)]
@@ -2103,23 +2198,27 @@
                    :optimal? true
                    :lazy-cut-rounds cut-rounds}))))))
       ;; Non-trivial objective via PseudoOptDecorator
-      (do
-        (check-sat4j-pb-bounds! terms 0)
-        (let [obj-fn (ObjectiveFunction. (vec-int (map second terms))
-                                         (vec-bigint (map first terms)))
-              _ (.setObjectiveFunction solver obj-fn)
-              opt (PseudoOptDecorator. solver)]
-          (loop [best-model nil
-                 best-obj nil
-                 cut-rounds 0]
-            (let [res (if-not (apply-remaining-timeout! solver budget timeout-atom)
-                        [:timeout]
-                        (try
-                          (if (.admitABetterSolution opt)
-                            [:better (vec (.model opt)) (->num (.getObjectiveValue opt))]
-                            [:done])
-                          (catch ContradictionException _ [:done])
-                          (catch TimeoutException _ [:timeout])))]
+      (let [g (gcd-terms terms)
+            rterms (if (clojure.core/> g 1)
+                     (mapv (fn [[c l]] [(quot (->num c) g) l]) terms)
+                     terms)
+            rwsum (reduce +' 0 (map (comp ->num first) rterms))
+            _ (check-sat4j-pb-bounds! rterms rwsum)
+            obj-fn (ObjectiveFunction. (vec-int (map second rterms))
+                                       (vec-bigint (map first rterms)))
+            _ (.setObjectiveFunction solver obj-fn)
+            opt (PseudoOptDecorator. solver)]
+        (loop [best-model nil
+               best-obj nil
+               cut-rounds 0]
+          (let [res (if-not (apply-remaining-timeout! solver budget timeout-atom)
+                      [:timeout]
+                      (try
+                        (if (.admitABetterSolution opt)
+                          [:better (vec (.model opt)) (*' g (->num (.getObjectiveValue opt)))]
+                          [:done])
+                        (catch ContradictionException _ [:done])
+                        (catch TimeoutException _ [:timeout])))]
               (case (first res)
                 :better
                 (let [[_ m obj] res
@@ -2165,7 +2264,7 @@
                     {:model best-model
                      :objective (compute-user-objective norm-obj best-obj)
                      :optimal? false
-                     :lazy-cut-rounds cut-rounds}))))))))))
+                     :lazy-cut-rounds cut-rounds})))))))))
 
 (defn- trim-model [raw-model ^long num-vars]
   (if (clojure.core/<= (count raw-model) num-vars)
@@ -2604,54 +2703,61 @@
                            :lazy-cut-rounds @cut-rounds})))))))))))))
 
 (defn- run-pb-binary-optimization
-  "Assumption-guarded binary-search optimization over a normalized PB minimization objective."
+  "Assumption-guarded binary-search optimization over a normalized PB minimization objective.
+   Factors out the GCD of objective coefficients so scaled objectives probe only achievable values."
   [^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
   (let [cut-rounds (volatile! 0)
-        terms (:terms norm-obj)
+        raw-terms (:terms norm-obj)
         _ (when (instance? NeonSolver solver)
-            (doseq [[_ l] terms]
+            (doseq [[_ l] raw-terms]
               (.registerLiteral ^NeonSolver solver (int (int-var-fn l)))))
+        g (let [gv (gcd-terms raw-terms)] (if (clojure.core/> gv 1) gv 1))
+        terms (if (clojure.core/> g 1)
+                (mapv (fn [[c l]] [(quot (->num c) g) l]) raw-terms)
+                raw-terms)
+        scaled-norm (if (clojure.core/> g 1) (assoc norm-obj :terms terms) norm-obj)
         sum-c (reduce +' 0 (map first terms))
         neg-terms (mapv (fn [[c l]] [c (- (int l))]) terms)
+        to-user-obj (fn [scaled-val] (compute-user-objective norm-obj (*' g scaled-val)))
         init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
     (cond
       (or (nil? init-m) (clojure.core/= init-m :timeout)) nil
       :else
-      (let [init-obj (eval-norm-obj norm-obj init-m)]
+      (let [init-obj (eval-norm-obj scaled-norm init-m)]
         (loop [lo (num 0)
                hi (num init-obj)
                best-m init-m]
           (if (clojure.core/>= lo hi)
             {:model (trim-model best-m num-vars)
-             :objective (compute-user-objective norm-obj hi)
+             :objective (to-user-obj hi)
              :optimal? true
              :lazy-cut-rounds @cut-rounds}
             (let [mid (+' lo (quot (-' hi lo) 2))
                   rhs (-' sum-c mid)
-                  g (.nextFreeVarId solver true)
-                  ;; g => (sum(c_i * l_i) <= mid)  <=>  sum(c_i * !l_i) + rhs * !g >= rhs
+                  g-var (.nextFreeVarId solver true)
+                  ;; g-var => (sum(c_i * l_i) <= mid)  <=>  sum(c_i * !l_i) + rhs * !g-var >= rhs
                   added? (try
-                           (add-norm-pb-to-solver! solver {:terms (conj neg-terms [rhs (- g)]) :rhs rhs})
+                           (add-norm-pb-to-solver! solver {:terms (conj neg-terms [rhs (- g-var)]) :rhs rhs})
                            true
                            (catch ContradictionException _ false))]
               (if (not added?)
                 {:model (trim-model best-m num-vars)
-                 :objective (compute-user-objective norm-obj hi)
+                 :objective (to-user-obj hi)
                  :optimal? true
                  :lazy-cut-rounds @cut-rounds}
-                (let [res (find-valid-model-with-assumps! solver [g] lazy-cuts-fn budget timeout-atom cut-rounds)]
+                (let [res (find-valid-model-with-assumps! solver [g-var] lazy-cuts-fn budget timeout-atom cut-rounds)]
                   (cond
                     (clojure.core/= res :timeout)
                     (when allow-suboptimal?
                       {:model (trim-model best-m num-vars)
-                       :objective (compute-user-objective norm-obj hi)
+                       :objective (to-user-obj hi)
                        :optimal? false
                        :lazy-cut-rounds @cut-rounds})
 
                     (nil? res)
                     (let [next-lo (inc' mid)
                           ok? (try
-                                (.addClause solver (vec-int [(- g)]))
+                                (.addClause solver (vec-int [(- g-var)]))
                                 ;; Also add permanent lower bound: sum(terms) >= mid + 1
                                 (add-norm-pb-to-solver! solver {:terms terms :rhs next-lo})
                                 true
@@ -2660,20 +2766,20 @@
                       (if ok?
                         (recur next-lo hi best-m)
                         {:model (trim-model best-m num-vars)
-                         :objective (compute-user-objective norm-obj hi)
+                         :objective (to-user-obj hi)
                          :optimal? true
                          :lazy-cut-rounds @cut-rounds}))
 
                     :else
-                    (let [actual (eval-norm-obj norm-obj res)
+                    (let [actual (eval-norm-obj scaled-norm res)
                           next-hi (min mid actual)
-                          ok? (try (.addClause solver (vec-int [g])) true
+                          ok? (try (.addClause solver (vec-int [g-var])) true
                                    (catch ContradictionException _ false))]
                       (assert (clojure.core/< next-hi hi) "Binary search failed to make progress")
                       (if ok?
                         (recur lo next-hi res)
                         {:model (trim-model res num-vars)
-                         :objective (compute-user-objective norm-obj actual)
+                         :objective (to-user-obj actual)
                          :optimal? true
                          :lazy-cut-rounds @cut-rounds}))))))))))))
 
@@ -2775,8 +2881,58 @@
                   [])
          :offset (->num (nth vals 0))}))))
 
+(defn- use-sat-opt-plan?
+  "True iff pure-SAT single-var binary search (:sat-order or :sat-binary) is selected by both ir-stats and solve-ir."
+  [ir sat-opt objective opt-mode backend]
+  (and (some? sat-opt)
+       (empty? (:pbs ir))
+       (not= opt-mode :linear)
+       (not (and (clojure.core/= backend :neon)
+                 (clojure.core/= (:kind sat-opt) :binary)
+                 (some? objective)))))
+
+(defn- plan-opt-mode
+  "Determine optimization dispatch and solver classification identically for ir-stats and solve-ir."
+  [ir sat-opt objective effective-objective opt-mode backend]
+  (let [base-pb? (boolean (or (seq (:pbs ir))
+                              (and (not= backend :neon) (cards-need-pb? (:cards ir)))))
+        use-sat-opt? (use-sat-opt-plan? ir sat-opt objective opt-mode backend)]
+    (cond
+      (nil? effective-objective)
+      {:use-sat-opt? false :opt-mode nil :needs-pb? base-pb?}
+
+      use-sat-opt?
+      {:use-sat-opt? true
+       :opt-mode (if (clojure.core/= (:kind sat-opt) :order) :sat-order :sat-binary)
+       :needs-pb? base-pb?}
+
+      :else
+      (let [norm-obj (normalize-objective effective-objective)
+            terms (:terms norm-obj)
+            obj-span (reduce +' 0 (map first terms))
+            neon-native? (and (clojure.core/= backend :neon)
+                              (norm-obj-fits-long? norm-obj))
+            mode (cond
+                   (empty? terms) :const
+                   (and neon-native?
+                        (not= opt-mode :linear)
+                        (distinct-powers-of-two? terms))
+                   :sat-binary
+                   (or (clojure.core/= opt-mode :binary)
+                       (and (clojure.core/= opt-mode :auto)
+                            (clojure.core/> obj-span (if neon-native? 32 64))))
+                   :pb-binary
+                   :else :pb-linear)
+            ;; Pure-SAT single-var (:sat-opt) Lex-Bit (:sat-binary) and constant objectives need 0 PB constraints;
+            ;; general PB objectives (without :sat-opt) continue reporting :solver :pb.
+            needs-pb? (boolean (or base-pb?
+                                   (and (not= mode :const)
+                                        (not (and (some? sat-opt)
+                                                  (clojure.core/= mode :sat-binary))))))]
+        {:use-sat-opt? false :opt-mode mode :needs-pb? needs-pb?}))))
+
 (defn ir-stats
-  "Experimental. Compute a map of compiled solver statistics for an integer-level IR without invoking Sat4j.
+  "Experimental. Compute a map of compiled solver statistics for an integer-level IR without invoking the solver.
    Optional opts map may contain :objective, :sat-opt, :opt-strategy, :solver-fn."
   ([ir] (ir-stats ir nil))
   ([ir opts]
@@ -2795,10 +2951,7 @@
        (let [{:keys [objective sat-opt opt-strategy solver-fn]} opts
              effective-objective (or objective (sat-opt->objective sat-opt))
              opt-mode (or opt-strategy :auto)
-             use-sat-opt? (and (some? sat-opt)
-                               (empty? (:pbs ir))
-                               (not= opt-mode :linear))
-             needs-pb? (boolean (or (seq (:pbs ir)) (and effective-objective (not use-sat-opt?))))
+             {:keys [needs-pb? opt-mode]} (plan-opt-mode ir sat-opt objective effective-objective opt-mode backend)
              ^IntClauseStore cstore (:clause-store ir)
              clauses (:clauses ir)
              n-clauses (+ (if cstore (.clauseCount cstore) 0) (count clauses))
@@ -2818,31 +2971,9 @@
                            :total-constraints (+ n-clauses n-cards n-pbs n-xors)}
                     (pos? n-xors) (assoc :xor-constraints n-xors))]
          (if effective-objective
-           (let [opt-method (cond
-                              use-sat-opt?
-                              (if (clojure.core/= (:kind sat-opt) :order) :sat-order :sat-binary)
-                              effective-objective
-                              (let [norm-obj (normalize-objective effective-objective)
-                                    terms (:terms norm-obj)
-                                    obj-span (reduce +' 0 (map first terms))
-                                    neon-native? (and (clojure.core/= backend :neon)
-                                                      (norm-obj-fits-long? norm-obj))]
-                                (cond
-                                  (empty? terms) :const
-                                  (and neon-native?
-                                       (not= opt-mode :linear)
-                                       (distinct-powers-of-two? terms))
-                                  :sat-binary
-                                  (or (clojure.core/= opt-mode :binary)
-                                      (and (clojure.core/= opt-mode :auto)
-                                           (clojure.core/> obj-span (if neon-native? 32 64))))
-                                  :pb-binary
-                                  :else :pb-linear))
-                              :else nil)
-                 obj-terms (count (:terms effective-objective))]
-             (assoc base
-                    :opt-mode opt-method
-                    :objective-terms obj-terms))
+           (assoc base
+                  :opt-mode opt-mode
+                  :objective-terms (count (:terms effective-objective)))
            base))))))
 
 (defn- ir-model-vars
@@ -2939,10 +3070,7 @@
            effective-objective (or objective (sat-opt->objective sat-opt))
            backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
            opt-mode (or opt-strategy :auto)
-           use-sat-opt? (and (some? sat-opt)
-                             (empty? (:pbs ir))
-                             (not= opt-mode :linear))
-           needs-pb? (boolean (or (seq (:pbs ir)) (and effective-objective (not use-sat-opt?))))
+           {:keys [use-sat-opt? needs-pb?]} (plan-opt-mode ir sat-opt objective effective-objective opt-mode backend)
            num-vars (int (or (:num-vars ir) 0))
            model-vars (ir-model-vars ir nil)
            ^IntClauseStore cstore (:clause-store ir)
@@ -2962,10 +3090,7 @@
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
      :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
-     (and use-sat-opt?
-          (not (and (instance? NeonSolver solver)
-                    (clojure.core/= (:kind sat-opt) :binary)
-                    (some? objective))))
+     use-sat-opt?
      (b/cond
        :when-let [res (run-sat-var-optimization solver sat-opt num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)]
        (-> res
@@ -3078,7 +3203,8 @@
     (:unsat? ir) nil
     :let [{:keys [timeout-atom block-vars solver solver-fn strategy threads lazy-cuts-fn]} opts
           backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
-          needs-pb? (boolean (seq (:pbs ir)))
+          needs-pb? (boolean (or (seq (:pbs ir))
+                                 (and (not= backend :neon) (cards-need-pb? (:cards ir)))))
           num-vars (int (or (:num-vars ir) 0))
           model-vars (:model-vars ir)
           ^IntClauseStore cstore (:clause-store ir)
@@ -3490,7 +3616,7 @@
         (f)
         (finally
           (.setPhaseSelectionStrategy order previous)
-          (when neon?
+          (when (and neon? (not (clojure.core/== (.getPhaseMode ^NeonSolver solver) (int prev-mode))))
             (.setPhaseMode ^NeonSolver solver (int prev-mode))))))))
 
 (defn- run-query [s assumptions opts operations]
@@ -3774,7 +3900,7 @@
            int-pbs (mapv #(update % :terms encode-terms!) (:pbs compiled))
            int-xors (when (seq (:xors compiled))
                       (mapv (fn [[even? ls]] [even? (mapv encode! ls)]) (:xors compiled)))
-           int-obj (when obj-spec (update obj-spec :terms encode-terms!))
+           int-obj (encode-objective-spec obj-spec encode!)
            _ (doseq [v (:extra-vars compiled)] (encode! v))
            _ (doseq [v (:user-bools compiled)] (encode! v))
            vars (persistent! @order)

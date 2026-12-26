@@ -257,24 +257,29 @@
       (expired?) timeout
       (nil? problem) nil
       :else
-      (if-let [search (temporary-search ctx problem)]
-        (try
-          ;; Translate once per occurrence. A single FD or BV comparison can
-          ;; require several literals, and distinct occurrences can share them.
-          (let [fixed (fixed-groups ctx problem search)
-                translate (:translate adapter)
-                groups (into {} (for [[i {:keys [assume]}] switches :while (not (expired?))]
-                                  [i (if (boolean? assume) [assume]
-                                       (translate problem search assume))]))]
-            (shrink indices removed
-                    (fn [omit]
-                      (if (expired?)
-                        :timeout
-                        (:status (probe-literals! problem search
-                                   (concat fixed (map groups (remove omit indices))) run! nil))))))
-          (finally (close! search)))
-        ;; Even with every switch off the fixed background contradicts itself.
-        {:removed (into removed indices) :complete? true}))))
+      (let [search (try (temporary-search ctx problem)
+                        (catch clojure.lang.ExceptionInfo _ ::unsupported))]
+        (cond
+          (identical? search ::unsupported) nil
+          (some? search)
+          (try
+            ;; Translate once per occurrence. A single FD or BV comparison can
+            ;; require several literals, and distinct occurrences can share them.
+            (let [fixed (fixed-groups ctx problem search)
+                  translate (:translate adapter)
+                  groups (into {} (for [[i {:keys [assume]}] switches :while (not (expired?))]
+                                    [i (if (boolean? assume) [assume]
+                                         (translate problem search assume))]))]
+              (shrink indices removed
+                      (fn [omit]
+                        (if (expired?)
+                          :timeout
+                          (:status (probe-literals! problem search
+                                     (concat fixed (map groups (remove omit indices))) run! nil))))))
+            (finally (close! search)))
+          :else
+          ;; Even with every switch off the fixed background contradicts itself.
+          {:removed (into removed indices) :complete? true})))))
 
 (defn- shrink-model
   [{:keys [adapter compiled core-input] :as ctx} indices run! expired?]

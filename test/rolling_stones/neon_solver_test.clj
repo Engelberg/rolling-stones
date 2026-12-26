@@ -1861,17 +1861,20 @@
                             (pb/solve-pb [p1 [-2]] {:solver :sat4j})))
       (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
                             (pb/solve-pb [p2 [-3]] {:solver :sat4j}))))
-    ;; #25: Linear optimization with 2 * Long/MAX_VALUE weight sum
-    (let [neon-lin (pb/solve-pb [[1]] {:solver :neon
-                                       :minimize {1 Long/MAX_VALUE 2 Long/MAX_VALUE}
-                                       :opt-strategy :linear
-                                       :return :solution-report})]
-      (is (= :optimal (:status neon-lin)))
-      (is (= [1 -2] (:solution neon-lin)))
-      (is (= Long/MAX_VALUE (:objective neon-lin))))
+    ;; #25: Linear optimization with 2 * Long/MAX_VALUE weight sum (GCD reduces to [1, 1] on Sat4j!)
+    (doseq [eng [:neon :sat4j]]
+      (let [res (pb/solve-pb [[1]] {:solver eng
+                                    :minimize {1 Long/MAX_VALUE 2 Long/MAX_VALUE}
+                                    :opt-strategy :linear
+                                    :timeout 500
+                                    :return :solution-report})]
+        (is (= :optimal (:status res)))
+        (is (= [1 -2] (:solution res)))
+        (is (= Long/MAX_VALUE (:objective res)))))
+    ;; Unfactorable (gcd = 1) large linear objective still guarded on Sat4j 2.3.6
     (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
                           (pb/solve-pb [[1]] {:solver :sat4j
-                                              :minimize {1 Long/MAX_VALUE 2 Long/MAX_VALUE}
+                                              :minimize {1 Long/MAX_VALUE 2 (dec Long/MAX_VALUE)}
                                               :opt-strategy :linear
                                               :timeout 500
                                               :return :solution-report}))))
@@ -1900,3 +1903,158 @@
         (is (= 0 (.objective r))))
       (let [ns (doto (NeonSolver.) (.addClauseArray (int-array [1]) 1) (.setTimeoutMs ms))]
         (is (true? (.isSatisfiable ns)))))))
+
+(deftest audit8-bugs3-regression-test
+  (testing "Bugs #27 & #32: Sat4j PB guard catches mixed/2^31/2^63 overflow degrees while Neon solves exactly"
+    (let [w63 9223372036854775808N
+          p63 (pb/>= [[1 1] [w63 2]] w63)
+          w31 2147483648
+          p31 (at-least w31 {1 w31 2 1})
+          w32 4294967297
+          p32 (at-least w32 {1 w32 2 1})]
+      ;; Neon solves all exactly in either clause order
+      (is (nil? (pb/solve-pb [p63 [-2]] {:solver :neon})))
+      (is (nil? (pb/solve-pb [[-2] p63] {:solver :neon})))
+      (is (nil? (core/solve [p31 [-1]] {:solver :neon})))
+      (is (nil? (core/solve [[-1] p31] {:solver :neon})))
+      (is (= :unsat (:status (core/solve [[-1] p31] {:solver :neon :minimize [2] :return :solution-report}))))
+      (is (nil? (core/solve [p32 [-1]] {:solver :neon})))
+      ;; Sat4j 2.3.6 guard rejects all of them explicitly instead of returning false SAT
+      (doseq [m [[p63 [-2]] [[-2] p63] [p31 [-1]] [[-1] p31] [p32 [-1]]]]
+        (is (thrown-with-msg? ExceptionInfo #"Sat4j 2\.3\.6 overflows"
+                              (pb/solve-pb m {:solver :sat4j}))))))
+
+  (testing "Bugs #28: fd/automaton-intersect preserves :rolling-stones.fd/missing as a valid state name"
+    (let [m :rolling-stones.fd/missing
+          a {:start :s :accept #{m} :transitions {:s {1 m}}}
+          a-set (assoc-in a [:transitions :s 1] #{m})
+          run (fn [automaton] (fd/solve [(fd/in :x 0 1) (fd/regular [:x] automaton)]))]
+      (is (= {:x 1} (run a)))
+      (is (= {:x 1} (run (fd/automaton-intersect a "."))))
+      (is (= {:x 1} (run (fd/automaton-intersect "." a))))
+      (is (= {:x 1} (run (fd/automaton-intersect a-set "."))))
+      (is (= {:x 1} (run (fd/automaton-intersect "." a-set))))))
+
+  (testing "Bugs #29: Negated single-column FDTable and FDLex preserve undefined partial-operand cases"
+    (doseq [solver [:neon :sat4j]]
+      (let [q (fd/quot 2 :x)
+            run (fn [p] (vec (fd/solutions [(fd/in :x 0 1) (! p)] {:solver solver})))]
+        (is (= [{:x 0}] (run (fd/= q 2))))
+        (is (= [{:x 0}] (run (fd/member q [2]))))
+        (is (= [{:x 0}] (run (fd/table-in [q] [[2]]))))
+        (is (= [{:x 0}] (run (fd/lex< [q] [3])))))
+      ;; Out-of-bounds fd/nth in negated table and lex
+      (let [e (fd/nth [1] :x)]
+        (is (= [{:x 1}] (vec (fd/solutions [(fd/in :x 0 1) (! (fd/table-in [e] [[1]]))] {:solver solver}))))
+        (is (= [{:x 1}] (vec (fd/solutions [(fd/in :x 0 1) (! (fd/lex<= [e] [1]))] {:solver solver})))))))
+
+  (testing "Bugs #30: FD constant folding retains user Boolean variables inside custom IBooleanFormula"
+    (doseq [solver [:neon :sat4j]
+            f [(Bugs2AliasADirect.) (->BugsAliasFormula :a)]]
+      (let [b (fd/bool->int f)]
+        (is (= #{{:a false} {:a true}}
+               (set (fd/solutions [(fd/= (fd/nvalue [b]) 1)] {:solver solver}))))
+        (is (= #{{:a false} {:a true}}
+               (set (fd/solutions [(fd/= (fd/argmax [b]) 0)] {:solver solver}))))
+        (is (= #{{:a false} {:a true}}
+               (set (fd/solutions [(fd/= (fd/count [] b) 0)] {:solver solver}))))
+        (is (= #{{:a false} {:a true}}
+               (set (fd/solutions [(fd/= (fd/if-else true 1 b) 1)] {:solver solver}))))
+        (is (= #{{:a false} {:a true}}
+               (set (fd/solutions [(fd/= (fd/nvalue [b]) 1)] {:solver solver :distinct-by [:a]}))))
+        ;; Key collision still caught even when folded
+        (is (thrown-with-msg? ExceptionInfo #"both an FD integer variable and a Boolean variable"
+                              (fd/solutions [(fd/in :a 2 3) (fd/= (fd/nvalue [b]) 1)] {:solver solver}))))))
+
+  (testing "Bugs #31: Sampling preserves exact phase strategy object identity and numeric mode on NeonSolver"
+    (doseq [strat [:last-learned :positive :negative :rsat]]
+      (let [t (NeonSolver.)
+            strategy #(.getPhaseSelectionStrategy (.getOrder t))]
+        (with-open [ss (core/open-session core/solve [[1 2]]
+                                          {:solver-fn (constantly t) :strategy strat})]
+          (core/query-session ss [])
+          (let [old (strategy)
+                old-mode (.getPhaseMode t)]
+            (core/backbone-session ss [] {:sample 1})
+            (is (identical? old (strategy)) (str "Strategy object replaced for " strat))
+            (is (= old-mode (.getPhaseMode t)) (str "Phase mode changed for " strat)))))))
+
+  (testing "Bugs #33: Temporary PB guard overflow falls back to unguarded UNSAT core shrinking on Sat4j"
+    (let [m [(at-least 1 {1 9223372036854775806 2 1}) [3] [-3]]]
+      (doseq [eng [:neon :sat4j]]
+        (let [r (core/solve m {:solver eng :return :unsat-core-all-constraints})]
+          (is (= :unsat (:status r)))
+          (is (true? (get-in r [:core :completed-shrinking?])))
+          (is (= [1 2] (mapv :index (get-in r [:core :constraints]))))))))
+
+  (testing "Bugs #34: emit-card! and direct IR :cards normalize repeated literals identically on Sat4j and Neon"
+    (let [c (at-most 1 [:a :a :b])]
+      ;; Int compile ctx
+      (let [ctx (pb/make-int-compile-ctx)
+            _ (pb/emit-card! ctx c)
+            ir (:ir (pb/finalize-int-ir ctx))]
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir ir {:solver :sat4j})))))
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir ir {:solver :neon}))))))
+      ;; Symbolic compile ctx -> compiled->int-ir
+      (let [ctx (pb/make-compile-ctx)
+            _ (pb/emit-card! ctx c)
+            ir (:ir (pb/compiled->int-ir (pb/finalize-ctx ctx)))]
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir ir {:solver :sat4j})))))
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir ir {:solver :neon}))))))
+      ;; Direct raw integer IR with repeated literal in :cards
+      (let [raw-ir {:num-vars 2 :clauses [] :cards [(at-most 1 [1 1 2])] :pbs []}]
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir raw-ir {:solver :sat4j})))))
+        (is (= #{[-1 -2] [-1 2]}
+               (set (map :model (pb/solutions-ir raw-ir {:solver :neon}))))))))
+
+  (testing "Bugs #35: NeonSolver.addClauseStore with UNSAT store invalidates model, marks UNSAT, and records proof"
+    (let [t (doto (NeonSolver.) (.setRecordProof true))
+          st (doto (IntClauseStore.) (.addClause (int-array 0) 0))]
+      (.addClauseArray t (int-array [1]) 1)
+      (is (true? (.isSatisfiable t)))
+      (is (thrown? org.sat4j.specs.ContradictionException (.addClauseStore t st)))
+      (is (nil? (.model t)))
+      (is (false? (.verifyCurrentModel t)))
+      (is (false? (.isSatisfiable t)))
+      (is (true? (.verifyUnsatRupProof t)))))
+
+  (testing "Bugs #36: compiled->int-ir and finalize-int-ir fold Boolean constants in objective specs"
+    (doseq [obj [{:sense :min :terms [[3 true] [1 :p]] :offset 0}
+                 {:sense :min :terms [[3 (! false)] [1 :p]] :offset 0}
+                 {:sense :min :terms [[3 true] [5 false] [1 :p]] :offset 2}]]
+      (let [expected-min (if (= 2 (:offset obj)) 5 3)
+            r1 (pb/compiled->int-ir (pb/compile-symbolic-pb []) obj)
+            r2 (pb/finalize-int-ir (pb/make-int-compile-ctx) obj)]
+        (doseq [{:keys [vars ir int-obj]} [r1 r2]]
+          (is (= [:p] vars))
+          (is (= {:model [-1] :objective expected-min :optimal? true}
+                 (select-keys (pb/solve-ir ir {:objective int-obj}) [:model :objective :optimal?])))))))
+
+  (testing "Bugs #39: NeonSolver.getTimeout() saturates at Integer/MAX_VALUE without overflowing"
+    (let [t (NeonSolver.)]
+      (doseq [[ms exp-s] [[2147483647000 2147483647]
+                          [2147483648000 Integer/MAX_VALUE]
+                          [4294967296000 Integer/MAX_VALUE]
+                          [Long/MAX_VALUE Integer/MAX_VALUE]]]
+        (.setTimeoutMs t ms)
+        (is (= ms (.getTimeoutMs t)))
+        (is (= exp-s (.getTimeout t))))))
+
+  (testing "Bugs #40: fd/stats matches actual Neon optimization dispatch across 1-, 2-, 58-, and 59-bit domains"
+    (is (= {:opt-mode :pb-linear :solver :pb :objective-terms 1}
+           (select-keys (fd/stats [(fd/in :x 0 1 {:encoding :binary})] {:minimize :x :solver :neon})
+                        [:opt-mode :solver :objective-terms])))
+    (is (= {:opt-mode :sat-binary :solver :sat :objective-terms 2}
+           (select-keys (fd/stats [(fd/in :x 0 3 {:encoding :binary})] {:minimize :x :solver :neon})
+                        [:opt-mode :solver :objective-terms])))
+    (is (= {:opt-mode :sat-binary :solver :sat :objective-terms 58}
+           (select-keys (fd/stats [(fd/in :x 0 288230376151711743)] {:minimize :x :solver :neon})
+                        [:opt-mode :solver :objective-terms])))
+    (is (= {:opt-mode :pb-binary :solver :pb :objective-terms 59}
+           (select-keys (fd/stats [(fd/in :x 0 576460752303423487)] {:minimize :x :solver :neon})
+                        [:opt-mode :solver :objective-terms])))))

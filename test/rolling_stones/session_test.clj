@@ -1009,7 +1009,9 @@
   (is (= [] (sat/backbone [[1 2]] {:sample 10})))
   (doseq [n [-1 0.5 "1" nil]]
     (is (thrown? ExceptionInfo (sat/backbone [[1]] {:sample n}))))
-  (doseq [solver [(SolverFactory/newDefault) (org.sat4j.pb.SolverFactory/newDefault)]]
+  (doseq [solver [(SolverFactory/newDefault)
+                  (org.sat4j.pb.SolverFactory/newDefault)
+                  (rolling_stones.solver.NeonSolver.)]]
     (with-open [s (sat/open-session sat/solve [[1] [2 3]] {:strategy :positive :solver-fn (constantly solver)})]
       (let [order (.getOrder ^org.sat4j.minisat.core.ICDCL solver)
             original (.getPhaseSelectionStrategy order)

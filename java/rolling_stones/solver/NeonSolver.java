@@ -390,13 +390,14 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     /** Ultra-fast batch ingestion directly from a compiled IntClauseStore (zero per-clause Clojure calls!). */
     public void addClauseStore(IntClauseStore store) throws ContradictionException {
+        invalidateModel();
         if (store.isUnsat()) {
+            engine.addClause(litBuf, 0); // marks engine inconsistent & records empty clause if proof active
             throw new ContradictionException("Contradiction in IntClauseStore");
         }
         int[] data = store.rawData();
         int used = store.usedInts();
         int p = 0;
-        hasModel = false;
         while (p < used) {
             int len = data[p++];
             ensureLitBuf(len);
@@ -901,7 +902,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     public int getTimeout() {
         return timeoutConflicts > 0
                 ? (int) Math.min(Integer.MAX_VALUE, timeoutConflicts)
-                : (int) (timeoutMs / 1000L);
+                : (int) Math.min(Integer.MAX_VALUE, timeoutMs / 1000L);
     }
 
     @Override

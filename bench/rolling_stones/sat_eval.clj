@@ -42,23 +42,41 @@
 (defn parse-dimacs [path]
   (with-open [r (io/reader path)]
     (let [clauses (transient [])
-          max-v (volatile! 0)]
+          max-v (volatile! 0)
+          declared-vars (volatile! nil)
+          declared-clauses (volatile! nil)
+          finish (fn [cur]
+                   (let [rem (persistent! cur)
+                         cl-vec (persistent! (if (seq rem) (conj! clauses rem) clauses))
+                         dv @declared-vars
+                         dc @declared-clauses
+                         mv @max-v]
+                     (when (and (some? dv) (> mv dv))
+                       (throw (ex-info (str "DIMACS literal variable " mv " exceeds declared num-vars " dv)
+                                       {:path (str path) :max-var mv :declared-vars dv})))
+                     (when (and (some? dc) (not= (count cl-vec) dc))
+                       (throw (ex-info (str "DIMACS clause count " (count cl-vec) " does not match declared " dc)
+                                       {:path (str path) :clause-count (count cl-vec) :declared-clauses dc})))
+                     {:num-vars (if (some? dv) dv mv)
+                      :clauses cl-vec}))]
       (loop [lines (line-seq r) cur (transient [])]
         (if-not lines
-          (let [rem (persistent! cur)]
-            {:num-vars @max-v
-             :clauses (persistent! (if (seq rem) (conj! clauses rem) clauses))})
+          (finish cur)
           (let [line (str/trim (first lines))]
             (cond
-              (or (empty? line)
-                  (.startsWith line "c")
-                  (.startsWith line "p"))
+              (or (empty? line) (.startsWith line "c"))
               (recur (next lines) cur)
 
+              (.startsWith line "p")
+              (let [[_ fmt v-str c-str] (str/split line #"\s+")]
+                (when-not (and (= fmt "cnf") v-str c-str)
+                  (throw (ex-info (str "Invalid DIMACS problem line: " line) {:path (str path) :line line})))
+                (vreset! declared-vars (Integer/parseInt v-str))
+                (vreset! declared-clauses (Integer/parseInt c-str))
+                (recur (next lines) cur))
+
               (.startsWith line "%")
-              (let [rem (persistent! cur)]
-                {:num-vars @max-v
-                 :clauses (persistent! (if (seq rem) (conj! clauses rem) clauses))})
+              (finish cur)
 
               :else
               (let [next-cur
@@ -437,7 +455,8 @@
                      :conflicts (long (or (get-in res [:stats :conflicts]) 0))
                      :objective (count (:fixed res))}
 
-                    (= :timeout (:status res))
+                    (or (= :timeout (:status res))
+                        (= :sat (:status res)))
                     {:status :timeout :ms elapsed
                      :conflicts (long (or (get-in res [:stats :conflicts]) 0))}
 
