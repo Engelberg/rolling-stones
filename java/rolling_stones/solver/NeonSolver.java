@@ -51,9 +51,9 @@ import org.sat4j.specs.UnitClauseProvider;
  * phase strategies, opt-in multicore search, and wall-clock / conflict budgets.
  *
  * Note: Sat4j constraint-removal handles ({@code IConstr}, {@code removeConstr},
- * {@code removeSubsumedConstr}), {@code addConstr}, {@code SolverStats}, and listener/learner
- * hooks are unsupported stubs; {@code expireTimeout()} clears configured limits for subsequent
- * solves rather than interrupting an in-flight search.
+ * {@code removeSubsumedConstr}), {@code addConstr}, {@code primeImplicant}, {@code SolverStats},
+ * and listener/learner hooks are unsupported stubs; {@code expireTimeout()} clears configured
+ * limits for subsequent solves rather than interrupting an in-flight search.
  */
 public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> {
     private static final long serialVersionUID = 1L;
@@ -363,6 +363,11 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     }
 
     public void setRecordProof(boolean enable) {
+        if (enable == engine.recordProof) return; // idempotent: preserve cached model
+        if (enable) {
+            hasModel = false;
+            cachedModel = null;
+        }
         engine.setRecordProof(enable);
     }
 
@@ -878,8 +883,12 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override public IConstr addConstr(Constr constr) {
         throw new UnsupportedOperationException("addConstr not implemented");
     }
-    @Override public int[] primeImplicant() { return model(); }
-    @Override public boolean primeImplicant(int p) { return model(Math.abs(p)); }
+    @Override public int[] primeImplicant() {
+        throw new UnsupportedOperationException("primeImplicant not supported");
+    }
+    @Override public boolean primeImplicant(int p) {
+        throw new UnsupportedOperationException("primeImplicant not supported");
+    }
     @Override public int[] modelWithInternalVariables() { return model(); }
     @Override public void printStat(PrintStream out, String prefix) { out.println(prefix + getStat()); }
     @Override public void printStat(PrintWriter out, String prefix) { out.println(prefix + getStat()); }

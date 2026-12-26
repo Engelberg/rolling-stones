@@ -120,7 +120,7 @@ public final class IntClauseStore {
                 if (!dup) scratch[out++] = l;
             }
         } else {
-            // O(len) zero-boxing hash deduplication & tautology detection for wide clauses
+            // O(len) expected zero-boxing hash deduplication & tautology detection for wide clauses
             int need = len * 2;
             if (seenVar.length < need) {
                 int cap = 64;
@@ -142,7 +142,14 @@ public final class IntClauseStore {
             for (int i = 0; i < len; i++) {
                 int l = lits[i];
                 int v = (l > 0) ? l : -l;
-                int slot = (v * 0x9E3779B9) & mask;
+                // Murmur3 32-bit finalizer avalanche so strided IDs (e.g. 1 + 65536*i) spread uniformly
+                int h = v;
+                h ^= (h >>> 16);
+                h *= 0x85EBCA6B;
+                h ^= (h >>> 13);
+                h *= 0xC2B2AE35;
+                h ^= (h >>> 16);
+                int slot = h & mask;
                 while (true) {
                     if (st[slot] != tick) {
                         st[slot] = tick;

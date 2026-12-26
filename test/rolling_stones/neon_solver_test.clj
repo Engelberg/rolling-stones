@@ -1172,3 +1172,134 @@
       (is (= 1 (.getThreads s))))
     (is (= 16 (pb/resolve-threads 123456789012345678901234N)))
     (is (some? (core/solve [[1 2]] {:threads 123456789012345678901234N})))))
+
+;; ---------------------------------------------------------------------------
+;; 13. Follow-up Audit 4 regression tests (findings 13-20)
+;; ---------------------------------------------------------------------------
+
+(deftest audit4-202-regression-test
+  (testing "Audit4 #13: BitsliceCircuitSolver.extractTseitinGates never hangs when Pass 1 fills gate slots"
+    (let [rng (Random. 1)
+          cnf (into (vec (mapcat (fn [a]
+                                   (let [b (inc a) c (+ a 2)]
+                                     [[a b c] [a b c] [a b c]
+                                      [(- a) (- b)] [(- a) (- c)] [(- b) (- c)]]))
+                                 (range 1 121 3)))
+                    (repeatedly 880
+                      (fn []
+                        (let [gs (vec (take 3 (distinct (repeatedly #(.nextInt rng 40)))))]
+                          (mapv #(- -1 (* 3 %) (.nextInt rng 3)) gs)))))
+          res-box (promise)
+          t (doto (Thread. ^Runnable
+                    (fn []
+                      (deliver res-box (core/solve cnf {:timeout 3000 :return :solution-report}))))
+              (.setDaemon true))]
+      (.start t)
+      (.join t 5000)
+      (is (not (.isAlive t)) "BitsliceCircuitSolver hung in extractTseitinGates!")
+      (let [rep (deref res-box 0 nil)]
+        (is (= :sat (:status rep)))
+        (is (verify-int-cnf cnf (:solution rep))))))
+
+  (testing "Audit4 #14: Restricted backbone probe at Integer/MAX_VALUE never steals unmapped user variables"
+    (let [m [[2] [Integer/MAX_VALUE] (at-least 0 [1])]]
+      (with-open [s (core/open-session core/solve m)]
+        (is (= [2 Integer/MAX_VALUE] (core/backbone-session s [] {:vars [2 Integer/MAX_VALUE]})))
+        ;; Variable 1 must remain completely free in both polarities!
+        (is (= [1 2 Integer/MAX_VALUE] (core/query-session s [1])))
+        (is (= [-1 2 Integer/MAX_VALUE] (core/query-session s [-1])))
+        (is (= [2 Integer/MAX_VALUE] (core/backbone-session s []))))))
+
+  (testing "Audit4 #15: Large-weight binary PB optimization reserves objective-only IDs before guard allocation"
+    (let [rep (core/solve [[Integer/MAX_VALUE] [2 3]]
+                          {:minimize {1 10000000000000000000N 2 1}
+                           :return :solution-report})]
+      (is (= :optimal (:status rep)))
+      (is (= 0 (:objective rep)))
+      (is (= [-1 -2 3 Integer/MAX_VALUE] (:solution rep)))))
+
+  (testing "Audit4 #16: Linear BigInt optimization on sparse Integer/MAX_VALUE avoids PseudoOptDecorator OOM"
+    (let [w 10000000000000000000N
+          sol (core/solve [[Integer/MAX_VALUE]]
+                          {:minimize {Integer/MAX_VALUE w}
+                           :opt-strategy :linear})]
+      (is (= [Integer/MAX_VALUE] sol))
+      (is (= w (:objective (meta sol))))
+      (is (true? (:optimal? (meta sol)))))
+    ;; Multi-step descending linear BigInt optimization on sparse high ID
+    (let [rep (core/solve [[Integer/MAX_VALUE] [2 3]]
+                          {:minimize {1 10000000000000000000N 2 1 3 2}
+                           :opt-strategy :linear
+                           :return :solution-report})]
+      (is (= :optimal (:status rep)))
+      (is (= 1 (:objective rep)))
+      (is (= [-1 2 -3 Integer/MAX_VALUE] (:solution rep)))))
+
+  (testing "Audit4 #17: setRecordProof(true) after SAT (both idempotent and first-time) preserves valid models"
+    ;; Case A: Repeated setRecordProof(true) after SAT
+    (let [s (doto (NeonSolver.) (.setRecordProof true)
+                  (.addClauseArray (int-array [1 2]) 2))]
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (.setRecordProof s true)
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (is (verify-int-cnf [[1 2]] (vec (.model s)))))
+    ;; Case B: First-time setRecordProof(true) after SAT (no XOR)
+    (let [s (doto (NeonSolver.) (.addClauseArray (int-array [1 2]) 2))]
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (.setRecordProof s true)
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (is (verify-int-cnf [[1 2]] (vec (.model s))))))
+
+  (testing "Audit4 #18: Late setRecordProof(true) after mixed XOR + CNF clauses produces valid RUP proof"
+    (let [s (doto (NeonSolver.)
+                  (.addParityArray (int-array [1 2 3]) 3 true))]
+      (doseq [v [1 2 3]] (.addClauseArray s (int-array [v]) 1))
+      (.setRecordProof s true)
+      (is (false? (.isSatisfiable s)))
+      (is (true? (.verifyUnsatRupProof s)))))
+
+  (testing "Audit4 #19: open-session pins dynamic *default-solver* for core extraction and exception recovery"
+    (let [classes (atom [])
+          orig-build @#'pb/build-solver]
+      (with-redefs-fn
+        {#'pb/build-solver
+         (fn [ir]
+           (let [s (orig-build ir)]
+             (swap! classes conj (some-> s class .getName))
+             s))}
+        (fn []
+          (with-open [s (binding [sat/*default-solver* :sat4j]
+                          (core/open-session core/solve [[1 2] [2 3]]
+                                             {:return :unsat-core-all-constraints}))]
+            (let [r (core/query-session s [-1 -2])]
+              (is (= :unsat (:status r)))
+              (is (= :sat4j (get-in r [:stats :engine])))
+              (is (pos? (count @classes)))
+              (is (every? #(not= "rolling_stones.solver.NeonSolver" %) @classes)
+                  (str "Session switched engines during core extraction: " @classes))))))))
+
+  (testing "Audit4 #20: primeImplicant throws UOE, strided wide clauses stay fast, and 1-bit BV :opt-mode matches CoreGuidedOpt"
+    ;; 20a. primeImplicant signals UnsupportedOperationException consistently
+    (let [s (doto (NeonSolver.)
+                  (.addClauseArray (int-array [-1]) 1)
+                  (.addClauseArray (int-array [2]) 1))]
+      (is (true? (.isSatisfiable s)))
+      (is (thrown? UnsupportedOperationException (.primeImplicant s)))
+      (is (thrown? UnsupportedOperationException (.primeImplicant s -1))))
+    ;; 20b. Strided wide clause (1 + 65536*i) avoids hash collisions
+    (let [store (IntClauseStore.)
+          n 15000
+          strided (int-array (for [i (range n)] (+ 1 (* 65536 i))))
+          t0 (System/nanoTime)]
+      (.addClause store strided n)
+      (let [elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+        (is (< elapsed-ms 250.0) (str "Strided wide clause hash collided: " elapsed-ms " ms"))
+        (is (= 1 (.clauseCount store)))
+        (is (= n (.totalLiterals store)))))
+    ;; 20c. 1-bit vs 2-bit BV :opt-mode reporting matches CoreGuidedOpt
+    (is (= :pb-linear (:opt-mode (bv/stats [(bv/in :x 1)] {:minimize :x :solver :neon}))))
+    (is (= :sat-binary (:opt-mode (bv/stats [(bv/in :x 2)] {:minimize :x :solver :neon}))))))

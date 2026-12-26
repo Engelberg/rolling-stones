@@ -114,7 +114,9 @@ final class XorEngine {
 
     /**
      * Switch explicit XOR handling into pure-CNF proof-recording mode.
-     * Any already-registered explicit parities are encoded via e.addClause so they are both
+     * Caller (CdclEngine.setRecordProof) has already backtracked to depth 0 and snapshotted
+     * existing trail units and binWatches (including length 1 & 2 explicit parities); here we
+     * encode any un-encoded explicit parities of length >= 3 via e.addClause so they are both
      * enforced and recorded in e.proofOrigClauses for independent RUP verification.
      */
     boolean enableProofMode() {
@@ -125,19 +127,7 @@ final class XorEngine {
         explicitFallbackToCnf = true;
         if (!alreadyCnf && !explicitXors.isEmpty()) {
             for (RawXor rx : explicitXors) {
-                int len = rx.vars.length;
-                if (len == 1) {
-                    int lit = rx.rhs ? (rx.vars[0] << 1) : ((rx.vars[0] << 1) | 1);
-                    if (!e.addClause(new int[]{lit}, 1)) {
-                        e.inconsistent = true;
-                        return false;
-                    }
-                } else if (len == 2) {
-                    if (!add2XorClauses(rx.vars[0], rx.vars[1], rx.rhs)) {
-                        e.inconsistent = true;
-                        return false;
-                    }
-                } else if (len >= 3) {
+                if (rx.vars.length >= 3) {
                     if (!encodeXorToCnf(rx.vars, rx.rhs)) {
                         e.inconsistent = true;
                         return false;

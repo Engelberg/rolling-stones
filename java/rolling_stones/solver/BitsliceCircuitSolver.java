@@ -877,6 +877,7 @@ final class BitsliceCircuitSolver {
 
         // Pass 1: Detect AND/OR gates: ternary (y | ~a | ~b) + binaries (~y | a) and (~y | b)
         for (int i = 0; i < engine.clauseCount && count < outOp.length; i++) {
+            if ((i & 511) == 0 && engine.isTimeExpired()) return 0;
             int cref = engine.clauseRefs[i];
             int hdr0 = arena[cref];
             if (hdr0 < 0 || (hdr0 & 0x10000000) != 0) continue;
@@ -925,14 +926,20 @@ final class BitsliceCircuitSolver {
             }
         }
 
-        // Pass 2: Detect 3-var XOR blocks (only worth allocating hash table if formula looks circuit-like)
+        // If all output gate slots are already filled by Pass 1, skip Pass 2 immediately!
+        if (count >= outOp.length) return count;
+
+        // Pass 2: Detect 3-var XOR blocks (dynamically sized open-addressed table so it can never fill/spin!)
         if (count == 0 && ternVisited > 4096) return 0;
-        int tCap = 1;
-        while (tCap < Math.max(64, ternVisited * 2)) tCap <<= 1;
+        int tCap = 64;
+        int minCap = Math.min(32_768, Math.max(64, ternVisited * 2));
+        while (tCap < minCap) tCap <<= 1;
         long[] hKey = new long[tCap];
         byte[] hMask = new byte[tCap];
         int maskMod = tCap - 1;
+        int hUsed = 0;
         for (int i = 0; i < engine.clauseCount; i++) {
+            if ((i & 511) == 0 && engine.isTimeExpired()) return 0;
             int cref = engine.clauseRefs[i];
             int hdr0 = arena[cref];
             if (hdr0 < 0 || (hdr0 & 0x10000000) != 0) continue;
@@ -947,9 +954,31 @@ final class BitsliceCircuitSolver {
             if (v2 >= (1 << 20)) continue;
             long key = ((long) v0 << 40) | ((long) v1 << 20) | v2;
             int bit = 1 << ((p0 << 2) | (p1 << 1) | p2);
+            // Grow before load factor exceeds 50% so linear probing always terminates quickly
+            if (hUsed * 2 >= tCap) {
+                int newCap = tCap << 1;
+                long[] nKey = new long[newCap];
+                byte[] nMask = new byte[newCap];
+                int nMod = newCap - 1;
+                for (int s = 0; s < tCap; s++) {
+                    long ek = hKey[s];
+                    if (ek == 0L) continue;
+                    int ns = (int) ((ek * 0x9E3779B97F4A7C15L) >>> 32) & nMod;
+                    while (nKey[ns] != 0L) ns = (ns + 1) & nMod;
+                    nKey[ns] = ek;
+                    nMask[ns] = hMask[s];
+                }
+                hKey = nKey;
+                hMask = nMask;
+                tCap = newCap;
+                maskMod = nMod;
+            }
             int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> 32) & maskMod;
             while (hKey[slot] != 0L && hKey[slot] != key) slot = (slot + 1) & maskMod;
-            hKey[slot] = key;
+            if (hKey[slot] == 0L) {
+                hKey[slot] = key;
+                hUsed++;
+            }
             hMask[slot] |= (byte) bit;
         }
         // Complete even parity mask: 0b01101001 = 0x69; odd parity mask: 0b10010110 = 0x96

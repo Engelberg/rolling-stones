@@ -320,9 +320,59 @@ public final class CdclEngine {
     final ArrayList<int[]> proofClauses = new ArrayList<>();
 
     public void setRecordProof(boolean enable) {
-        this.recordProof = enable;
-        if (enable) {
-            xorEngine.enableProofMode();
+        if (enable == this.recordProof) return; // idempotent: never disturb live trail/model!
+        if (!enable) {
+            this.recordProof = false;
+            return;
+        }
+        if (hasAMO || hasCard || hasPB || hasBigPB) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
+        // Transition false -> true: invalidate cached SAT state, clear learned clauses,
+        // snapshot any previously added level-0 units / binaries / irredundant clauses into proofOrigClauses,
+        // and lower any un-encoded explicit XORs via addClause!
+        lastSolveWasSat = false;
+        lastAssumptions = EMPTY_INT;
+        if (depth > 0) backtrack(0);
+        if (learnedCount > 0) clearLearned();
+        proofOrigClauses.clear();
+        proofClauses.clear();
+        // 1. Snapshot level-0 units
+        for (int i = 0; i < trailEnd; i++) {
+            proofOrigClauses.add(new int[]{trail[i]});
+        }
+        // 2. Snapshot binary clauses (~p | q) for (p^1) < q
+        int maxLit = 2 * numVars + 1;
+        for (int p = 2; p <= maxLit; p++) {
+            int blen = binLen[p];
+            if (blen == 0) continue;
+            int a = p ^ 1;
+            int[] bw = binWatches[p];
+            for (int i = 0; i < blen; i++) {
+                int b = bw[i];
+                if (a < b) {
+                    proofOrigClauses.add(new int[]{a, b});
+                }
+            }
+        }
+        // 3. Snapshot irredundant arena clauses
+        for (int i = 0; i < clauseCount; i++) {
+            int cref = clauseRefs[i];
+            int hdr0 = arena[cref];
+            if (hdr0 < 0 || (hdr0 & CL_LEARNED_BIT) != 0) continue;
+            int clen = hdr0 & CL_LEN_MASK;
+            proofOrigClauses.add(Arrays.copyOfRange(arena, cref + 2, cref + 2 + clen));
+        }
+        this.recordProof = true;
+        if (inconsistent) {
+            proofClauses.add(EMPTY_INT);
+            return;
+        }
+        // 4. Lower any explicit parities of length >= 3 into CNF (and into proofOrigClauses via addClause!)
+        //    (length 1 and 2 parities were already snapshotted from trail / binWatches above!)
+        if (!xorEngine.enableProofMode()) {
+            inconsistent = true;
+            if (proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
         }
     }
 

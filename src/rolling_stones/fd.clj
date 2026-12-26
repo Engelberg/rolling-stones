@@ -4842,7 +4842,7 @@
                 [dm2 cs2]))))))))
 
 (defn- expand-regular
-  "Expand FDRegular (DFA/NFA) via forward + backward reachability pruning into layered GAC FDTables.
+  "Expand FDRegular (DFA/NFA) via forward + backward reachability pruning into layered FDTables.
    Returns [dm' extra-constraints]."
   [^FDRegular c dm fresh-aux-fd]
   (let [raw-exprs (:exprs c)
@@ -7581,7 +7581,7 @@
           p1 (clojure.core/nth columns j1)]
       (post-table-in-2col-direct! store (.get pids p0) p0 (.get pids p1) p1 valid-tuples j0 j1))
 
-    ;; 3 distinct direct-encoded columns with functional (c0, c1) -> c2 (DFA!) -> zero-aux-var GAC!
+    ;; 3 distinct direct-encoded columns with functional (c0, c1) -> c2 (DFA!) -> zero-aux-var direct encoding!
     (and (clojure.core/== ak 3)
          store pids
          (let [j0 (long (clojure.core/nth active-cols 0))

@@ -1792,7 +1792,8 @@
   "Create and populate a solver from integer-level IR:
    {:num-vars n, :clauses [...], :clause-store IntClauseStore, :cards [...], :pbs [...], :xors [...]}.
    Returns ISolver (IPBSolver when PB is needed) or nil on ContradictionException."
-  [{:keys [num-vars clauses clause-store cards pbs xors gates solver solver-fn strategy threads needs-pb?]}]
+  [{:keys [num-vars clauses clause-store cards pbs xors gates model-vars reserve-vars
+           solver solver-fn strategy threads needs-pb?]}]
   (let [backend (validate-solver-choice! {:solver solver :solver-fn solver-fn})
         n-threads (resolve-threads threads)
         ^ISolver s (cond
@@ -1833,7 +1834,15 @@
                   (.addParityArray ns buf n (boolean even?))))))
           (when gates
             (let [^ints ga gates]
-              (.addGateArray ns ga (quot (alength ga) 5)))))
+              (.addGateArray ns ga (quot (alength ga) 5))))
+          ;; Reserve all user/objective/projection variable IDs before any guard allocation
+          ;; so sparse nextFreeVarId hole-scanning at Integer/MAX_VALUE can never steal them!
+          (when (seq model-vars)
+            (doseq [v model-vars]
+              (.registerLiteral ns (int v))))
+          (when (seq reserve-vars)
+            (doseq [v reserve-vars]
+              (.registerLiteral ns (int v)))))
         (do
           (when clause-store
             (.loadIntoSolver ^IntClauseStore clause-store s))
@@ -2414,6 +2423,9 @@
   [^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
   (let [cut-rounds (volatile! 0)
         terms (:terms norm-obj)
+        _ (when (instance? NeonSolver solver)
+            (doseq [[_ l] terms]
+              (.registerLiteral ^NeonSolver solver (int (int-var-fn l)))))
         sum-c (reduce +' 0 (map first terms))
         neg-terms (mapv (fn [[c l]] [c (- (int l))]) terms)
         init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
@@ -2480,9 +2492,58 @@
                          :optimal? true
                          :lazy-cut-rounds @cut-rounds}))))))))))))
 
+(defn- run-pb-linear-neon
+  "Sparse-aware arbitrary-precision linear PB optimization on NeonSolver
+   (avoids Sat4j PseudoOptDecorator's new boolean[nVars()] allocation on sparse high IDs)."
+  [^NeonSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn]
+  (let [cut-rounds (volatile! 0)
+        terms (:terms norm-obj)
+        _ (doseq [[_ l] terms]
+            (.registerLiteral solver (int (int-var-fn l))))
+        sum-c (reduce +' 0 (map first terms))
+        neg-terms (mapv (fn [[c l]] [c (- (int l))]) terms)
+        init-m (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
+    (cond
+      (or (nil? init-m) (clojure.core/= init-m :timeout)) nil
+      :else
+      (loop [best-m init-m
+             best-obj (eval-norm-obj norm-obj init-m)]
+        (if (zero? best-obj)
+          {:model (trim-model best-m num-vars)
+           :objective (compute-user-objective norm-obj 0)
+           :optimal? true
+           :lazy-cut-rounds @cut-rounds}
+          (let [rhs (-' sum-c (dec' best-obj))
+                added? (try
+                         (add-norm-pb-to-solver! solver {:terms neg-terms :rhs rhs})
+                         true
+                         (catch ContradictionException _ false))]
+            (if-not added?
+              {:model (trim-model best-m num-vars)
+               :objective (compute-user-objective norm-obj best-obj)
+               :optimal? true
+               :lazy-cut-rounds @cut-rounds}
+              (let [res (find-valid-model-with-assumps! solver nil lazy-cuts-fn budget timeout-atom cut-rounds)]
+                (cond
+                  (clojure.core/= res :timeout)
+                  (when allow-suboptimal?
+                    {:model (trim-model best-m num-vars)
+                     :objective (compute-user-objective norm-obj best-obj)
+                     :optimal? false
+                     :lazy-cut-rounds @cut-rounds})
+
+                  (nil? res)
+                  {:model (trim-model best-m num-vars)
+                   :objective (compute-user-objective norm-obj best-obj)
+                   :optimal? true
+                   :lazy-cut-rounds @cut-rounds}
+
+                  :else
+                  (recur res (eval-norm-obj norm-obj res)))))))))))
+
 (defn- distinct-powers-of-two? [terms]
   (let [n (count terms)]
-    (and (pos? n)
+    (and (clojure.core/>= n 2)
          (clojure.core/<= n 60)
          (loop [xs (seq terms)
                 seen 0]
@@ -2670,6 +2731,9 @@
            ^IntClauseStore cstore (:clause-store ir)
            n-clauses (+ (if cstore (.clauseCount cstore) 0) (count (:clauses ir)))
            n-xors (count (:xors ir))
+           reserve-vars (cond-> []
+                          objective (into (map (comp int-var-fn second)) (:terms objective))
+                          sat-opt (into (map int-var-fn) (or (:le-lits sat-opt) (:bit-lits sat-opt))))
            encoding-stats (cond-> {:sat-vars num-vars
                                    :clauses n-clauses
                                    :card-constraints (count (:cards ir))
@@ -2677,7 +2741,7 @@
                                    :solver (cond solver-fn :custom, needs-pb? :pb, :else :sat)
                                    :engine backend}
                             (pos? n-xors) (assoc :xor-constraints n-xors))]
-     :when-let [^ISolver solver (build-solver (assoc ir :solver solver :solver-fn solver-fn :strategy strategy :threads threads :needs-pb? needs-pb?))]
+     :when-let [^ISolver solver (build-solver (assoc ir :reserve-vars reserve-vars :solver solver :solver-fn solver-fn :strategy strategy :threads threads :needs-pb? needs-pb?))]
      ;; solve-ir returns nil on failure. A one-shot report still needs the
      ;; counters of this search, including any optimization probes.
      :do (when-let [slot (::report-solver opts)] (vreset! slot solver))
@@ -2711,6 +2775,8 @@
                         (run-neon-optimization ^NeonSolver solver norm-obj num-vars opt-mode budget timeout-atom allow-suboptimal? lazy-cuts-fn)
                         use-bin-pb?
                         (run-pb-binary-optimization ^IPBSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)
+                        (instance? NeonSolver solver)
+                        (run-pb-linear-neon ^NeonSolver solver norm-obj num-vars budget timeout-atom allow-suboptimal? lazy-cuts-fn)
                         :else
                         (run-pb-optimization ^IPBSolver solver norm-obj budget timeout-atom allow-suboptimal? lazy-cuts-fn))]
        (-> res
@@ -3263,14 +3329,17 @@
   (session/validate-open! model opts)
   (let [start (System/nanoTime)
         retain? (session/core-return? (:return opts))
-        compile-opts (assoc (select-keys opts (conj session/open-options ::free-ids)) ::session/open true)
+        ;; Pin dynamic *default-solver* once at open-session so core shrinking and recovery never switch engines!
+        backend (validate-solver-choice! opts)
+        resolved-opts (if (:solver-fn opts) opts (assoc opts :solver backend))
+        compile-opts (assoc (select-keys resolved-opts (conj session/open-options ::free-ids)) ::session/open true)
         items (cond-> ((:items adapter) model compile-opts) retain? vec)
         compiled ((:compile adapter) items compile-opts)
         stats (model-stats adapter compiled compile-opts start)
         all (into (:user-bools compiled) ((:variables adapter) compiled))
         ;; Keep arbitrary caller options and lazy model inputs out of ordinary sessions.
-        build (partial build-search (select-keys opts [:strategy :solver :solver-fn :threads]))]
-    (session/open adapter (assoc compiled :user-keys all) stats opts build close-search!
+        build (partial build-search (select-keys resolved-opts [:strategy :solver :solver-fn :threads]))]
+    (session/open adapter (assoc compiled :user-keys all) stats resolved-opts build close-search!
                   (when retain? {:items items :opts compile-opts}))))
 
 (defn ^:no-doc backbone-model [adapter model opts]
