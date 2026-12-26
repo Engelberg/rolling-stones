@@ -463,11 +463,31 @@ final class BitsliceCircuitSolver {
             int[] eg = engine.explicitGates;
             for (int i = 0; i < rawCount; i++) {
                 int base = i * 5;
-                rawOp[i]  = eg[base];
-                rawOut[i] = eg[base + 1] >>> 1;
-                rawA[i]   = eg[base + 2];
-                rawB[i]   = eg[base + 3];
-                rawC[i]   = eg[base + 4];
+                int op = eg[base];
+                int outLit = eg[base + 1];
+                int inA = eg[base + 2];
+                int inB = eg[base + 3];
+                int inC = eg[base + 4];
+                if (outLit < 2 || inA < 2 || inB < 2) return STATUS_FALLBACK;
+                if ((op == OP_XOR3 || op == OP_MAJ3) && inC < 2) return STATUS_FALLBACK;
+                // Normalize negated gate outputs (~y = op(a,b,c) <=> y = ~op(a,b,c)) via De Morgan / duality
+                if ((outLit & 1) == 1) {
+                    switch (op) {
+                        case OP_AND:  op = OP_OR;  inA ^= 1; inB ^= 1; break;
+                        case OP_OR:   op = OP_AND; inA ^= 1; inB ^= 1; break;
+                        case OP_XOR:  inA ^= 1; break;
+                        case OP_XOR3: inA ^= 1; break;
+                        case OP_MAJ3: inA ^= 1; inB ^= 1; inC ^= 1; break;
+                        default: return STATUS_FALLBACK;
+                    }
+                } else if (op < OP_AND || op > OP_OR) {
+                    return STATUS_FALLBACK;
+                }
+                rawOp[i]  = op;
+                rawOut[i] = outLit >>> 1;
+                rawA[i]   = inA;
+                rawB[i]   = inB;
+                rawC[i]   = inC;
             }
         } else {
             // Tseitin gate extraction from raw CNF (AND, OR, XOR2)

@@ -756,9 +756,9 @@
                           (vec (repeat w false))
                           (into (vec (repeat s false)) (subvec bs 0 (clojure.core/- w s))))
                         :else
-                        (let [r (clojure.core/- s)]
-                          (if (clojure.core/>= r w)
-                            (vec (repeat w false))
+                        (if (clojure.core/<= s (clojure.core/- (long w)))
+                          (vec (repeat w false))
+                          (let [r (clojure.core/- s)]
                             (into (subvec bs r w) (repeat r false))))))
 
                     (instance? BVRotate expr)

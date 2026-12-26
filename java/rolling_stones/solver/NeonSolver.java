@@ -182,6 +182,8 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
                 iv = engine.allocVar();
                 extToInt[extVar] = iv;
                 recordIntToExt(iv, extVar);
+                hasModel = false;
+                cachedModel = null;
             }
             return iv;
         } else {
@@ -190,6 +192,8 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             int iv = engine.allocVar();
             sparseMap.put(extVar, iv);
             recordIntToExt(iv, extVar);
+            hasModel = false;
+            cachedModel = null;
             return iv;
         }
     }
@@ -272,38 +276,53 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     }
 
     public void addAtMostArray(int[] extLits, int len, int k) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(extLits[i]);
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addAtMost(litBuf, len, k)) {
             throw new ContradictionException("Contradiction on addAtMost");
         }
     }
 
     public void addAtLeastArray(int[] extLits, int len, int k) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(extLits[i]);
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addAtLeast(litBuf, len, k)) {
             throw new ContradictionException("Contradiction on addAtLeast");
         }
     }
 
     public void addExactlyArray(int[] extLits, int len, int k) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         addAtLeastArray(extLits, len, k);
         addAtMostArray(extLits, len, k);
     }
 
     public void addPBAtLeastLong(int[] extLits, long[] coeffs, int len, long rhs) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(extLits[i]);
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addPBLong(litBuf, coeffs, len, rhs)) {
             throw new ContradictionException("Contradiction on addPBAtLeast");
         }
@@ -364,11 +383,11 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     public void setRecordProof(boolean enable) {
         if (enable == engine.recordProof) return; // idempotent: preserve cached model
+        engine.setRecordProof(enable);
         if (enable) {
             hasModel = false;
             cachedModel = null;
         }
-        engine.setRecordProof(enable);
     }
 
     public boolean verifyUnsatRupProof() {
@@ -469,6 +488,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override
     public IVecInt createBlockingClauseForCurrentModel() {
         int[] m = model();
+        if (m == null) {
+            throw new IllegalStateException("No model available");
+        }
         int[] neg = new int[m.length];
         for (int i = 0; i < m.length; i++) neg[i] = -m[i];
         return new VecInt(neg);
@@ -483,12 +505,16 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addAtMost(IVecInt literals, int degree) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(literals.get(i));
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addAtMost(litBuf, len, degree)) {
             throw new ContradictionException("Contradiction on addAtMost");
         }
@@ -497,12 +523,16 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addAtLeast(IVecInt literals, int degree) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(literals.get(i));
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addAtLeast(litBuf, len, degree)) {
             throw new ContradictionException("Contradiction on addAtLeast");
         }
@@ -511,12 +541,16 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addExactly(IVecInt literals, int n) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         for (int i = 0; i < len; i++) {
             litBuf[i] = extLitToInt(literals.get(i));
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addAtLeast(litBuf, len, n)) {
             throw new ContradictionException("Contradiction on addExactly (atLeast)");
         }
@@ -542,6 +576,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addAtMost(IVecInt literals, IVecInt coeffs, int degree) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         ensureCoeffBuf(len);
@@ -550,6 +587,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             coeffBuf[i] = -(long) coeffs.get(i);
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addPBLong(litBuf, coeffBuf, len, -(long) degree)) {
             throw new ContradictionException("Contradiction on PB addAtMost");
         }
@@ -559,6 +597,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override
     public IConstr addAtMost(IVecInt literals, IVec<BigInteger> coeffs, BigInteger degree)
             throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         boolean fitsLong = degree.bitLength() <= 60;
@@ -567,6 +608,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             if (fitsLong && coeffs.get(i).bitLength() > 60) fitsLong = false;
         }
         hasModel = false;
+        cachedModel = null;
         if (fitsLong) {
             ensureCoeffBuf(len);
             for (int i = 0; i < len; i++) coeffBuf[i] = -coeffs.get(i).longValue();
@@ -585,6 +627,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addAtLeast(IVecInt literals, IVecInt coeffs, int degree) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         ensureCoeffBuf(len);
@@ -593,6 +638,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             coeffBuf[i] = coeffs.get(i);
         }
         hasModel = false;
+        cachedModel = null;
         if (!engine.addPBLong(litBuf, coeffBuf, len, degree)) {
             throw new ContradictionException("Contradiction on PB addAtLeast");
         }
@@ -602,6 +648,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override
     public IConstr addAtLeast(IVecInt literals, IVec<BigInteger> coeffs, BigInteger degree)
             throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         int len = literals.size();
         ensureLitBuf(len);
         boolean fitsLong = degree.bitLength() <= 60;
@@ -610,6 +659,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
             if (fitsLong && coeffs.get(i).bitLength() > 60) fitsLong = false;
         }
         hasModel = false;
+        cachedModel = null;
         if (fitsLong) {
             ensureCoeffBuf(len);
             for (int i = 0; i < len; i++) coeffBuf[i] = coeffs.get(i).longValue();
@@ -628,6 +678,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IConstr addExactly(IVecInt literals, IVecInt coeffs, int weight) throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         addAtLeast(literals, coeffs, weight);
         addAtMost(literals, coeffs, weight);
         return null;
@@ -636,6 +689,9 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override
     public IConstr addExactly(IVecInt literals, IVec<BigInteger> coeffs, BigInteger weight)
             throws ContradictionException {
+        if (engine.recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         addAtLeast(literals, coeffs, weight);
         addAtMost(literals, coeffs, weight);
         return null;

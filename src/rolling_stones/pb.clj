@@ -829,13 +829,37 @@
     (vswap! (:cards ctx) conj! constraint)))
 
 (defn emit-xor!
-  "Experimental. Emit a native GF(2) parity constraint: even? true => sum(lits) == 0 mod 2."
+  "Experimental. Emit a native GF(2) parity constraint: even? true => sum(lits) == 0 mod 2.
+   Folds Boolean constants (true toggles parity, false is dropped) before storing."
   [ctx even? lits]
   (when-not @(:unsat? ctx)
-    (if (:store ctx)
-      (let [int-lits (mapv #(int (intern-lit! ctx %)) lits)]
-        (vswap! (:xors ctx) conj! [(boolean even?) int-lits]))
-      (vswap! (:xors ctx) conj! [(boolean even?) (vec lits)]))))
+    (loop [xs (seq lits)
+           ev? (boolean even?)
+           kept (transient [])]
+      (if xs
+        (let [raw (first xs)
+              l (if (and (sat/not? raw) (boolean? (:literal raw)))
+                  (not (:literal raw))
+                  raw)]
+          (cond
+            (false? l) (recur (next xs) ev? kept)
+            (true? l)  (recur (next xs) (boolean (not ev?)) kept)
+            :else      (recur (next xs) ev? (conj! kept l))))
+        (let [clean (persistent! kept)]
+          (cond
+            (empty? clean)
+            (when-not ev? (ctx-unsat! ctx))
+
+            (clojure.core/= 1 (count clean))
+            (let [l (nth clean 0)]
+              (emit-clause! ctx [(if ev? (sat/negate l) l)]))
+
+            (:store ctx)
+            (let [int-lits (mapv #(int (intern-lit! ctx %)) clean)]
+              (vswap! (:xors ctx) conj! [ev? int-lits]))
+
+            :else
+            (vswap! (:xors ctx) conj! [ev? clean])))))))
 
 (defn emit-pb-ge!
   "Experimental. Emit a normalized positive-coeff PB inequality {:terms [[coeff lit] ...] :rhs k}."
@@ -901,15 +925,30 @@
                                (aset ga i (.intValue ^Number (nth gates-vec i)))
                                (recur (unchecked-inc i))))
                            ga))
+             sym-at (fn [^long idx]
+                      (let [s (vars (dec idx))]
+                        (if (identical? s aux-sentinel)
+                          (->AuxVar (Integer/valueOf (int idx)))
+                          s)))
+             var->int (fn [v]
+                        (if (and (instance? AuxVar v) (instance? Integer (.-id ^AuxVar v)))
+                          (let [id (.intValue ^Integer (.-id ^AuxVar v))]
+                            (if (and (pos? id) (clojure.core/<= id nvars)
+                                     (let [slot (vars (dec id))]
+                                       (or (identical? slot aux-sentinel)
+                                           (clojure.core/= slot v))))
+                              id
+                              (int (sym->int-map v))))
+                          (int (sym->int-map v))))
              lit->int (fn [l]
                         (if (sat/not? l)
-                          (clojure.core/- (int (sym->int-map (:literal l))))
-                          (int (sym->int-map l))))
+                          (clojure.core/- (int (var->int (:literal l))))
+                          (int (var->int l))))
              int->lit (fn [i]
                         (let [i (int i)]
                           (if (neg? i)
-                            (sat/! (vars (dec (clojure.core/- i))))
-                            (vars (dec i)))))]
+                            (sat/! (sym-at (clojure.core/- i)))
+                            (sym-at i))))]
          {:ir (cond-> {:unsat? false
                        :num-vars nvars
                        :model-vars (vec (range 1 (inc nvars)))
@@ -1281,7 +1320,13 @@
                                    (recur (inc j) acc)
                                    (let [gl (reify-formula (nth flat j) ctx :pos)]
                                      (if (true? gl)
-                                       ::tautology
+                                       (do
+                                         ;; Record user Boolean variables from any unvisited remaining guards!
+                                         (loop [k (inc j)]
+                                           (when (< k n)
+                                             (record-formula-user-bools! (nth flat k) ctx)
+                                             (recur (inc k))))
+                                         ::tautology)
                                        (recur (inc j) (if (false? gl) acc (conj! acc gl))))))
                                  (persistent! acc)))]
               (if (identical? guard-lits ::tautology)
@@ -2652,6 +2697,14 @@
                      nv)]
         (vec (range 1 (inc max-id)))))))
 
+(defn- remaining-budget-ms
+  "Convert remaining nanosecond budget to ms for CoreGuidedOpt:
+   returns -1 when expired (<= 0 ns), otherwise at least 1 ms (matching apply-remaining-timeout!)."
+  ^long [^long rem-ns]
+  (if (clojure.core/<= rem-ns 0)
+    -1
+    (max 1 (quot rem-ns 1000000))))
+
 (defn- run-neon-optimization
   "Native Java optimization on NeonSolver (Lex-Bit, Stratified OLL, Native Long Binary/Linear PB)."
   [^NeonSolver solver norm-obj num-vars opt-mode budget timeout-atom allow-suboptimal? lazy-cuts-fn]
@@ -2667,8 +2720,7 @@
               (recur (unchecked-inc i) (next xs))))
         mode-int (case opt-mode :binary 1 :linear 2 0)
         rem-ms (long (if (and budget (clojure.core/= (:mode budget) :ms))
-                       (let [r (quot (clojure.core/- (long (:deadline-ns budget)) (System/nanoTime)) 1000000)]
-                         (if (clojure.core/<= r 0) -1 (max 1 r)))
+                       (remaining-budget-ms (clojure.core/- (long (:deadline-ns budget)) (System/nanoTime)))
                        0))
         rem-conf (long (if (and budget (clojure.core/= (:mode budget) :conflicts))
                          (let [used (clojure.core/+ (long (:used-conflicts budget))

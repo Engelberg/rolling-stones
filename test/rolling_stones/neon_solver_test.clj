@@ -1303,3 +1303,202 @@
     ;; 20c. 1-bit vs 2-bit BV :opt-mode reporting matches CoreGuidedOpt
     (is (= :pb-linear (:opt-mode (bv/stats [(bv/in :x 1)] {:minimize :x :solver :neon}))))
     (is (= :sat-binary (:opt-mode (bv/stats [(bv/in :x 2)] {:minimize :x :solver :neon}))))))
+
+;; ---------------------------------------------------------------------------
+;; 14. Third-audit regression tests (findings 21-29)
+;; ---------------------------------------------------------------------------
+
+(deftest audit5-202-regression-test
+  (testing "Audit5 #21: BitsliceCircuitSolver preserves negated gate output polarity (including fixed & downstream uses)"
+    ;; Exact audit repro: 1023 exclusions force inputs 1..10 = true; 8 negated AND gates (~o = 1 & 2) -> outputs 11..18 false
+    (let [outs (range 11 19)
+          exclusions (for [m (range 1023)]
+                       (mapv #(if (bit-test m (dec %)) (- %) %) (range 1 11)))
+          nand (for [o outs c [[o 1] [o 2] [(- o) -1 -2]]] c)
+          ;; Downstream XOR gate consuming negated gate output (-11) and fixed output (-19):
+          ;; 19 <=> (~11) ^ 3  (i.e. 19 ^ 11 ^ 3 = 1); since 11=false and 3=true, 19 must be false; fix 19=false via [-19]!
+          extra-xor [[19 11 3] [19 -11 -3] [-19 11 -3] [-19 -11 3] [-19]]
+          ir {:num-vars 19 :clauses (vec (concat exclusions nand extra-xor))}
+          gates (int-array (concat (mapcat #(vector 1 (- %) 1 2 0) outs)
+                                   [2 19 -11 3 0]))
+          m-raw (:model (pb/solve-ir ir {:solver :neon :threads 1}))
+          m-gates (:model (pb/solve-ir (assoc ir :gates gates) {:solver :neon :threads 1}))]
+      (is (some? m-raw))
+      (is (= m-raw m-gates))
+      (is (verify-int-cnf (:clauses ir) m-gates))
+      ;; Also test negated XOR/OR/XOR3/MAJ3 outputs!
+      (let [;; ~20 = (1 | 2) => 20=false; ~21 = (1 ^ 2) => 21=true; ~22 = (1 ^ 2 ^ 3) => 22=false; ~23 = maj(1,2,3) => 23=false
+            cl-nor  [[20 1 2] [-20 -1] [-20 -2]]
+            cl-xnor [[21 1 2] [21 -1 -2] [-21 1 -2] [-21 -1 2]]
+            cl-nx3  [[22 1 2 3] [22 1 -2 -3] [22 -1 2 -3] [22 -1 -2 3]
+                     [-22 1 2 -3] [-22 1 -2 3] [-22 -1 2 3] [-22 -1 -2 -3]]
+            cl-nmaj [[23 1 2] [23 1 3] [23 2 3] [-23 -1 -2] [-23 -1 -3] [-23 -2 -3]]
+            ir2 {:num-vars 23 :clauses (vec (concat exclusions nand extra-xor cl-nor cl-xnor cl-nx3 cl-nmaj))}
+            gates2 (int-array (concat (mapcat #(vector 1 (- %) 1 2 0) outs)
+                                      [2 19 -11 3 0
+                                       5 -20 1 2 0
+                                       2 -21 1 2 0
+                                       3 -22 1 2 3
+                                       4 -23 1 2 3]))
+            m2-raw (:model (pb/solve-ir ir2 {:solver :neon :threads 1}))
+            m2-gates (:model (pb/solve-ir (assoc ir2 :gates gates2) {:solver :neon :threads 1}))]
+        (is (some? m2-raw))
+        (is (= m2-raw m2-gates))
+        (is (verify-int-cnf (:clauses ir2) m2-gates)))))
+
+  (testing "Audit5 #22: emit-xor! folds Boolean constants in both integer and symbolic contexts"
+    ;; Integer context: odd parity [true :x] with :x=true is UNSAT
+    (doseq [even? [false true]
+            [lits extra expected-sat?]
+            [[[true :x] [:x] even?]
+             [[false :x] [:x] (not even?)]
+             [[true false true] nil even?]
+             [[true false] nil (not even?)]
+             [[(! false) :x] [:x] even?]]]
+      ;; Path 1: make-int-compile-ctx -> finalize-int-ir
+      (let [ctx (pb/make-int-compile-ctx)]
+        (pb/emit-xor! ctx even? lits)
+        (when extra (pb/emit-clause! ctx extra))
+        (let [{:keys [ir vars]} (pb/finalize-int-ir ctx)]
+          (is (not-any? boolean? vars))
+          (doseq [backend [:neon :sat4j]]
+            (is (= expected-sat? (some? (pb/solve-ir ir {:solver backend})))
+                (str "int-ctx mismatch even=" even? " lits=" lits " backend=" backend)))))
+      ;; Path 2: make-compile-ctx -> finalize-ctx -> compiled->int-ir
+      (let [ctx (pb/make-compile-ctx)]
+        (pb/emit-xor! ctx even? lits)
+        (when extra (pb/emit-clause! ctx extra))
+        (let [compiled (pb/finalize-ctx ctx)
+              {:keys [ir vars]} (pb/compiled->int-ir compiled)]
+          (is (not-any? boolean? vars))
+          (doseq [backend [:neon :sat4j]]
+            (is (= expected-sat? (some? (pb/solve-ir ir {:solver backend})))
+                (str "sym-ctx mismatch even=" even? " lits=" lits " backend=" backend)))))))
+
+  (testing "Audit5 #23: Allocating a new variable invalidates stale model and rejects blocking until re-solve"
+    (doseq [alloc-fn [#(.newVar ^NeonSolver %)
+                      #(.nextFreeVarId ^NeonSolver % true)
+                      #(.registerLiteral ^NeonSolver % 3)]]
+      (let [s (doto (NeonSolver.) (.addClauseArray (int-array [1 2]) 2))]
+        (is (true? (.isSatisfiable s)))
+        (is (some? (.model s)))
+        ;; Non-reserving lookup preserves model
+        (is (= 3 (.nextFreeVarId s false)))
+        (is (some? (.model s)))
+        (is (true? (.verifyCurrentModel s)))
+        ;; Allocating/registering new var 3 invalidates stale model and blocks discardCurrentModel
+        (alloc-fn s)
+        (is (nil? (.model s)))
+        (is (false? (.verifyCurrentModel s)))
+        (is (thrown? IllegalStateException (.createBlockingClauseForCurrentModel s)))
+        (is (thrown? IllegalStateException (.discardCurrentModel s)))
+        ;; After a fresh solve, discarding one extension leaves the other extension satisfiable!
+        (is (true? (.isSatisfiable s)))
+        (let [m1 (vec (.model s))
+              v3 (nth m1 2)]
+          (.discardCurrentModel s)
+          (is (false? (.isSatisfiable s (VecInt. (int-array m1)))))
+          (is (true? (.isSatisfiable s (VecInt. (int-array [(nth m1 0) (nth m1 1) (- v3)])))))))))
+
+  (testing "Audit5 #24: Tautological OR with single PB inequality retains all user Boolean variables regardless of order"
+    (let [p (at-least 1 [:y])
+          expected-2 #{{:x false :y false} {:x false :y true}
+                       {:x true :y false}  {:x true :y true}}
+          as-maps (fn [sols]
+                    (set (map (fn [s]
+                                (let [tv (core/true-symbolic-variables s)]
+                                  {:x (contains? tv :x) :y (contains? tv :y)}))
+                              sols)))]
+      (doseq [form [(OR true :x p)
+                    (OR :x true p)
+                    (OR p true :x)
+                    (OR true p :x)
+                    (OR :x p true)
+                    (OR p :x true)]]
+        (is (= expected-2 (as-maps (core/solutions-symbolic-formula [form])))
+            (str "Lost solutions on tautological OR: " (pr-str form))))
+      ;; Nested guard after true
+      (let [sols (core/solutions-symbolic-formula [(OR true (AND :x :z) p)])]
+        (is (= 8 (count sols))))))
+
+  (testing "Audit5 #25: Late proof recording after an already-derived contradiction is rejected cleanly"
+    ;; Case 1: Completed UNSAT solve via XOR before setRecordProof(true)
+    (let [s (doto (NeonSolver.)
+              (.addParityArray (int-array [1 2 3]) 3 false)
+              (.addParityArray (int-array [1 2 3]) 3 true))]
+      (is (false? (.isSatisfiable s)))
+      (is (thrown? UnsupportedOperationException (.setRecordProof s true))))
+    ;; Case 2: Immediate contradiction during ingestion ([1 1] odd parity) before setRecordProof(true)
+    (let [s (NeonSolver.)]
+      (.addParity s (VecInt. (int-array [1 1])) false)
+      (is (thrown? UnsupportedOperationException (.setRecordProof s true))))
+    ;; Case 3: Recording from the start on immediate contradiction ([1 1] odd parity) verifies!
+    (let [s (doto (NeonSolver.) (.setRecordProof true))]
+      (.addParity s (VecInt. (int-array [1 1])) false)
+      (is (false? (.isSatisfiable s)))
+      (is (true? (.verifyUnsatRupProof s)))))
+
+  (testing "Audit5 #26: Proof recording rejects cardinality and PB constraints in both orders without corrupting state"
+    ;; Order 1: setRecordProof(true) BEFORE adding card/PB -> throws UOE and preserves model + proof mode
+    (let [s (doto (NeonSolver.) (.setRecordProof true) (.addClauseArray (int-array [1 2]) 2))]
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (is (thrown? UnsupportedOperationException (.addAtMostArray s (int-array [1 2 3 4]) 4 1)))
+      (is (thrown? UnsupportedOperationException (.addAtLeastArray s (int-array [1 2 3 4]) 4 2)))
+      (is (thrown? UnsupportedOperationException (.addExactlyArray s (int-array [1 2 3 4]) 4 1)))
+      (is (thrown? UnsupportedOperationException (.addPBAtLeastLong s (int-array [1 2]) (long-array [2 3]) 2 3)))
+      (is (thrown? UnsupportedOperationException (.addAtMost s (VecInt. (int-array [1 2 3 4])) 1)))
+      (is (thrown? UnsupportedOperationException (.addAtLeast s (VecInt. (int-array [1 2 3 4])) (VecInt. (int-array [2 3 4 5])) 5)))
+      (is (some? (.model s)))
+      (is (true? (.verifyCurrentModel s))))
+    ;; Order 2: Card/PB BEFORE setRecordProof(true) -> throws UOE and preserves valid SAT model!
+    (let [s (doto (NeonSolver.) (.addAtMostArray (int-array [1 2 3 4]) 4 1))]
+      (is (true? (.isSatisfiable s)))
+      (is (true? (.verifyCurrentModel s)))
+      (is (thrown? UnsupportedOperationException (.setRecordProof s true)))
+      (is (some? (.model s)))
+      (is (true? (.verifyCurrentModel s)))))
+
+  (testing "Audit5 #27: Sub-millisecond remaining optimization budget clamps to 1 ms instead of expiring prematurely"
+    (is (= -1 (#'pb/remaining-budget-ms -5)))
+    (is (= -1 (#'pb/remaining-budget-ms 0)))
+    (is (= 1  (#'pb/remaining-budget-ms 1)))
+    (is (= 1  (#'pb/remaining-budget-ms 999999)))
+    (is (= 1  (#'pb/remaining-budget-ms 1000000)))
+    (is (= 2  (#'pb/remaining-budget-ms 2500000)))
+    ;; 1 ms trivial optimization should actually run and solve (not expire with :starts 0)
+    (let [rep (core/solve [[1]] {:minimize {1 1} :timeout 1 :return :solution-report})]
+      (is (= :optimal (:status rep)))
+      (is (= 1 (:objective rep)))))
+
+  (testing "Audit5 #28: Integer compiler finalize-int-ir preserves distinct auxiliary identities and signed round trips"
+    (let [ctx (pb/make-int-compile-ctx)
+          a (pb/fresh-aux! ctx)
+          b (pb/fresh-aux-int! ctx)
+          c (pb/fresh-aux-int! ctx)
+          _ (pb/record-user-bool! ctx :u)
+          {:keys [lit->int int->lit]} (pb/finalize-int-ir ctx)]
+      (is (not= (int->lit b) (int->lit c)))
+      (is (= 1 (lit->int a)))
+      (is (= -1 (lit->int (! a))))
+      (is (= a (int->lit 1)))
+      (is (= (! a) (int->lit -1)))
+      ;; Signed round trips for anonymous aux IDs and user literals
+      (doseq [id [b (- b) c (- c)]]
+        (is (= id (lit->int (int->lit id)))))
+      (let [uid (lit->int :u)]
+        (is (= :u (int->lit uid)))
+        (is (= (! :u) (int->lit (- uid))))
+        (is (= (- uid) (lit->int (! :u)))))))
+
+  (testing "Audit5 #29: bv/shift handles Long/MIN_VALUE and Long/MAX_VALUE without overflow"
+    (is (= {:x 1} (bv/solve [(bv/in :x 2) (bv/= :x 1)
+                             (bv/= (bv/shift :x Long/MIN_VALUE) 0)])))
+    (is (= {:x 1} (bv/solve [(bv/in :x 2) (bv/= :x 1)
+                             (bv/= (bv/shift :x Long/MAX_VALUE) 0)])))
+    (is (= {:x 2} (bv/solve [(bv/in :x 2) (bv/= :x 2)
+                             (bv/= (bv/shift :x -1) 1)
+                             (bv/= (bv/shift :x -2) 0)
+                             (bv/= (bv/shift :x -3) 0)
+                             (bv/= (bv/shift :x 1) 0)
+                             (bv/= (bv/shift :x 2) 0)])))))

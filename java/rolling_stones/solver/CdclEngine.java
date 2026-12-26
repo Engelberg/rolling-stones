@@ -319,6 +319,15 @@ public final class CdclEngine {
     final ArrayList<int[]> proofOrigClauses = new ArrayList<>();
     final ArrayList<int[]> proofClauses = new ArrayList<>();
 
+    /**
+     * Enable or disable RUP proof recording for pure-CNF / parity formulas.
+     *
+     * Enabling proof recording before ingestion certifies UNSAT directly against the original input
+     * clauses. Late activation (after ingesting non-contradictory CNF/parity constraints) snapshots
+     * the currently active level-0 units, binary clauses, and irredundant arena clauses as proof
+     * premises (and lowers any un-encoded length >= 3 explicit XORs); late activation is rejected if
+     * a contradiction has already been derived or if non-CNF native constraints (AMO/Card/PB) exist.
+     */
     public void setRecordProof(boolean enable) {
         if (enable == this.recordProof) return; // idempotent: never disturb live trail/model!
         if (!enable) {
@@ -327,6 +336,9 @@ public final class CdclEngine {
         }
         if (hasAMO || hasCard || hasPB || hasBigPB) {
             throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
+        if (inconsistent) {
+            throw new UnsupportedOperationException("Cannot enable proof recording after a contradiction has already been derived");
         }
         // Transition false -> true: invalidate cached SAT state, clear learned clauses,
         // snapshot any previously added level-0 units / binaries / irredundant clauses into proofOrigClauses,
@@ -364,10 +376,6 @@ public final class CdclEngine {
             proofOrigClauses.add(Arrays.copyOfRange(arena, cref + 2, cref + 2 + clen));
         }
         this.recordProof = true;
-        if (inconsistent) {
-            proofClauses.add(EMPTY_INT);
-            return;
-        }
         // 4. Lower any explicit parities of length >= 3 into CNF (and into proofOrigClauses via addClause!)
         //    (length 1 and 2 parities were already snapshotted from trail / binWatches above!)
         if (!xorEngine.enableProofMode()) {
@@ -1507,6 +1515,9 @@ public final class CdclEngine {
      * Handles duplicates, complementary pairs, and level-0 assigned literals cleanly.
      */
     public boolean addAtLeast(int[] rawLits, int rawLen, int d) {
+        if (recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         lastSolveWasSat = false;
         lastAssumptions = EMPTY_INT;
         if (depth > 0) backtrack(0);
@@ -1587,6 +1598,9 @@ public final class CdclEngine {
     }
 
     public boolean addAtMost(int[] rawLits, int rawLen, int k) {
+        if (recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         if (k < 0) {
             if (depth > 0) backtrack(0);
             inconsistent = true;
@@ -1647,6 +1661,9 @@ public final class CdclEngine {
      * Supports arbitrary signs, repeated variables, and complementary literals.
      */
     public boolean addPBLong(int[] rawLits, long[] rawCoeffs, int rawLen, long rhs) {
+        if (recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         lastSolveWasSat = false;
         lastAssumptions = EMPTY_INT;
         if (depth > 0) backtrack(0);
@@ -1847,6 +1864,9 @@ public final class CdclEngine {
     }
 
     public boolean addPBBig(int[] rawLits, BigInteger[] rawCoeffs, int rawLen, BigInteger rhs) {
+        if (recordProof) {
+            throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
+        }
         lastSolveWasSat = false;
         lastAssumptions = EMPTY_INT;
         if (depth > 0) backtrack(0);
