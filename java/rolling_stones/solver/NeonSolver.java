@@ -79,6 +79,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     // Last model cache
     private boolean hasModel = false;
     private int[] cachedModel = null;
+    private long cachedModelEpoch = -1L;
 
     // Objective function (for Sat4j PseudoOptDecorator compatibility)
     private ObjectiveFunction objectiveFunction = null;
@@ -223,9 +224,30 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     }
 
     public int[] extractCurrentModel() {
+        if (!engine.lastSolveWasSat || engine.inconsistent) {
+            invalidateModel();
+            return null;
+        }
         hasModel = true;
         cachedModel = null;
+        cachedModelEpoch = -1L;
         return model();
+    }
+
+    /** Private incumbent snapshot for internal optimizers; does not publish a live wrapper model. */
+    int[] snapshotCurrentModel() {
+        if (!engine.lastSolveWasSat || engine.inconsistent) return null;
+        return buildCurrentModelArray();
+    }
+
+    void invalidateModel() {
+        hasModel = false;
+        cachedModel = null;
+        cachedModelEpoch = -1L;
+    }
+
+    private boolean hasActiveModel() {
+        return hasModel && engine.lastSolveWasSat && !engine.inconsistent;
     }
 
     private int extLitToInt(int extLit) {
@@ -378,7 +400,11 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     }
 
     public boolean verifyCurrentModel() {
-        return hasModel && engine.verifyModel();
+        if (!hasActiveModel()) {
+            invalidateModel();
+            return false;
+        }
+        return engine.verifyModel();
     }
 
     public void setRecordProof(boolean enable) {
@@ -487,7 +513,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
 
     @Override
     public IVecInt createBlockingClauseForCurrentModel() {
-        int[] m = model();
+        int[] m = getCachedModelPrivate();
         if (m == null) {
             throw new IllegalStateException("No model available");
         }
@@ -771,10 +797,7 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         return isSatisfiable(assumps) ? model() : null;
     }
 
-    @Override
-    public int[] model() {
-        if (!hasModel) return null;
-        if (cachedModel != null) return cachedModel;
+    private int[] buildCurrentModelArray() {
         // Include all mapped external variables sorted by external ID (matches Sat4j convention)
         int[] res = new int[mappedCount];
         boolean sorted = true;
@@ -801,13 +824,34 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
                 res[i] = ((k & 1L) != 0L) ? -ext : ext;
             }
         }
-        cachedModel = res;
         return res;
+    }
+
+    private int[] getCachedModelPrivate() {
+        if (!hasActiveModel()) {
+            invalidateModel();
+            return null;
+        }
+        if (cachedModel != null && cachedModelEpoch == engine.satEpoch) {
+            return cachedModel;
+        }
+        cachedModel = buildCurrentModelArray();
+        cachedModelEpoch = engine.satEpoch;
+        return cachedModel;
+    }
+
+    @Override
+    public int[] model() {
+        int[] m = getCachedModelPrivate();
+        return m != null ? Arrays.copyOf(m, m.length) : null;
     }
 
     @Override
     public boolean model(int var) {
-        if (!hasModel) throw new IllegalStateException("No model available");
+        if (!hasActiveModel()) {
+            invalidateModel();
+            throw new IllegalStateException("No model available");
+        }
         int iv = lookupExternalVar(var);
         return iv != 0 && engine.isTrue(iv);
     }

@@ -500,30 +500,36 @@
   ([a b] (->BVMul a b))
   ([a b & more] (reduce ->BVMul (->BVMul a b) more)))
 
+(defn- validate-shift-amount! [n fn-name]
+  (when-not (integer? n)
+    (throw (ex-info (str fn-name " expects an integer shift/rotate distance, got " (pr-str n))
+                    {:distance n :fn fn-name})))
+  n)
+
 (defn shl
   "Logical shift left by `n` bits (zero-fill, truncated to width)."
   [expr n]
-  (->BVShift expr (long n)))
+  (->BVShift expr (validate-shift-amount! n "bv/shl")))
 
 (defn shr
   "Logical shift right by `n` bits (zero-fill)."
   [expr n]
-  (->BVShift expr (clojure.core/- (long n))))
+  (->BVShift expr (clojure.core/-' (validate-shift-amount! n "bv/shr"))))
 
 (defn shift
   "Logical shift by `n` bits: positive shifts left, negative shifts right."
   [expr n]
-  (->BVShift expr (long n)))
+  (->BVShift expr (validate-shift-amount! n "bv/shift")))
 
 (defn rol
   "Rotate left by `n` bits within the bitvector's width."
   [expr n]
-  (->BVRotate expr (long n)))
+  (->BVRotate expr (validate-shift-amount! n "bv/rol")))
 
 (defn ror
   "Rotate right by `n` bits within the bitvector's width."
   [expr n]
-  (->BVRotate expr (clojure.core/- (long n))))
+  (->BVRotate expr (clojure.core/-' (validate-shift-amount! n "bv/ror"))))
 
 (defn concat
   "Concatenate high-order bitvector `hi` and low-order bitvector `lo`."
@@ -748,22 +754,23 @@
 
                     (instance? BVShift expr)
                     (let [bs (lower-bv-expr ctx (:expr expr) w)
-                          s (long (:shift expr))]
+                          s (:shift expr)]
                       (cond
                         (zero? s) bs
                         (pos? s)
                         (if (clojure.core/>= s w)
                           (vec (repeat w false))
-                          (into (vec (repeat s false)) (subvec bs 0 (clojure.core/- w s))))
+                          (let [k (int s)]
+                            (into (vec (repeat k false)) (subvec bs 0 (clojure.core/- w k)))))
                         :else
                         (if (clojure.core/<= s (clojure.core/- (long w)))
                           (vec (repeat w false))
-                          (let [r (clojure.core/- s)]
+                          (let [r (int (clojure.core/-' s))]
                             (into (subvec bs r w) (repeat r false))))))
 
                     (instance? BVRotate expr)
                     (let [bs (lower-bv-expr ctx (:expr expr) w)
-                          s (mod (long (:shift expr)) w)]
+                          s (int (mod (:shift expr) w))]
                       (if (zero? s)
                         bs
                         (into (subvec bs (clojure.core/- w s) w) (subvec bs 0 (clojure.core/- w s)))))

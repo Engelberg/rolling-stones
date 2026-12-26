@@ -3,8 +3,9 @@
    solver engines against Sat4j with strict verification and holdout discipline.
 
    Usage:
-     clojure.main -m rolling-stones.sat-eval [--suite dev|holdout|quick]
+     clojure.main -m rolling-stones.sat-eval [--suite dev|holdout|all|quick]
                                              [--solver sat4j|neon|both]
+                                             [--threads 1|auto|N]
                                              [--timeout-ms 20000]
                                              [--runs 1]
                                              [--filter name1,name2]"
@@ -73,16 +74,38 @@
                             (str/split line #"\s+"))]
                 (recur (next lines) next-cur)))))))))
 
-(defn verify-cnf-model [clauses model]
-  (let [pos-set (into #{} (filter pos?) model)]
-    (every? (fn [cl]
-              (some (fn [l]
-                      (let [li (int l)]
-                        (if (pos? li)
-                          (contains? pos-set li)
-                          (not (contains? pos-set (- li))))))
-                    cl))
-            clauses)))
+(defn verify-cnf-model
+  "Verify that `model` is a consistent assignment (no 0, no contradictory v and -v)
+   and satisfies every clause in `clauses` via an explicitly supplied literal.
+   When `num-vars` is provided, also requires every variable 1..num-vars to be assigned."
+  ([clauses model] (verify-cnf-model clauses model nil))
+  ([clauses model num-vars]
+   (let [assigned (reduce (fn [m lit]
+                            (if-not (integer? lit)
+                              (reduced ::invalid)
+                              (let [li (int lit)]
+                                (if (zero? li)
+                                  (reduced ::invalid)
+                                  (let [v (Math/abs li)
+                                        sign (pos? li)
+                                        prev (get m v)]
+                                    (if (and (some? prev) (not= prev sign))
+                                      (reduced ::invalid)
+                                      (assoc m v sign)))))))
+                          {}
+                          model)]
+     (and (not= assigned ::invalid)
+          (or (nil? num-vars)
+              (every? #(contains? assigned %) (range 1 (inc (int num-vars)))))
+          (every? (fn [cl]
+                    (some (fn [l]
+                            (let [li (int l)
+                                  v (Math/abs li)
+                                  want (pos? li)
+                                  actual (get assigned v)]
+                              (and (some? actual) (= actual want))))
+                          cl))
+                  clauses)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Timing & solver dispatch helpers
@@ -177,7 +200,7 @@
                       :clauses clauses :cards [] :pbs []}]
               (fn [solver-kind timeout-ms]
                 (eval-ir ir expected-sat? solver-kind timeout-ms {}
-                         (fn [m _] (verify-cnf-model clauses m))))))})
+                         (fn [m _] (verify-cnf-model clauses m num-vars))))))})
 
 (defn- fd-bench [cat name model opts expected-obj verify-sol-fn]
   {:category cat
@@ -490,7 +513,7 @@
                (let [ir (#'pb/integer-items->ir raw159 {})]
                  (fn [solver-kind timeout-ms]
                    (eval-ir ir true solver-kind timeout-ms {}
-                            (fn [m _] (verify-cnf-model raw159 m))))))}
+                            (fn [m _] (verify-cnf-model raw159 m (:num-vars ir)))))))}
 
      ;; 4. XOR / Parity / BV Crypto
      (formula-bench :xor-bv "lights-out-10x10" (lo/puzzle->model lo10) {} true nil
@@ -554,6 +577,30 @@
      (fd-bench :holdout-cp "binairo-12x12" (:model (pz/binairo)) {} nil (:verify (pz/binairo)))
      (fd-bench :holdout-cp "mastermind-8x6" (:model (pz/mastermind)) {} nil (:verify (pz/mastermind)))]))
 
+(defn quick-suite
+  "Fast self-contained smoke benchmark subset across categories (no external SATLIB files required)."
+  []
+  (let [gr10 (tsplib/load-resource "benchmarks/tsplib/gr10_euc.tsp")
+        lo10 (random-lights-out-board 10 10 42)]
+    [(formula-bench :xor-bv "lights-out-10x10" (lo/puzzle->model lo10) {} true nil
+                    #(verify-lights-out lo10 %))
+     (bv-bench :xor-bv "bv-mixer-16" (bvc/invert-mixer->model (bvc/forward-mix16 0xCAFE))
+               {} nil #(= 0xCAFE (:x %)))
+     (fd-bench :pb-opt "tsp-gr10-hcp" (tsp/hcp->model gr10) {:minimize :total-cost} 241 nil)
+     (fd-bench :pb-opt "golomb-7" (golomb/puzzle->model 7) {:minimize [:m 6]} 25 nil)
+     (session-sudoku-bench)
+     (backbone-sudoku-bench)]))
+
+(defn select-suite [suite]
+  (case suite
+    :dev (dev-suite)
+    :holdout (holdout-suite)
+    :all (into (dev-suite) (holdout-suite))
+    :quick (quick-suite)
+    (throw (ex-info (str "Unknown --suite " (pr-str suite)
+                         "; expected one of :dev, :holdout, :all, or :quick")
+                    {:suite suite :supported [:dev :holdout :all :quick]}))))
+
 ;; ---------------------------------------------------------------------------
 ;; Runner & Reporting
 ;; ---------------------------------------------------------------------------
@@ -569,12 +616,60 @@
     (if (odd? n) (nth s m) (/ (+ (nth s (dec m)) (nth s m)) 2.0))))
 
 (defn- run-one [runner solver-kind timeout-ms runs]
-  ;; 1 quick warmup only for fast problems (<200ms) so JIT is warm without wasting minutes
+  ;; 1 quick warmup only for fast problems (<500ms) so JIT is warm without wasting minutes
   (let [r0 (runner solver-kind timeout-ms)]
     (if (or (<= runs 1) (> (:ms r0) 500.0) (= :timeout (:status r0)))
-      r0
-      (let [samples (vec (repeatedly runs #(runner solver-kind timeout-ms)))]
-        (assoc (peek samples) :ms (median (map :ms samples)))))))
+      (assoc r0
+             :runs 1
+             :ok-runs (if (= :timeout (:status r0)) 0 1)
+             :timeouts (if (= :timeout (:status r0)) 1 0))
+      (let [samples (vec (repeatedly runs #(runner solver-kind timeout-ms)))
+            timeouts (filterv #(= :timeout (:status %)) samples)
+            ok (filterv #(not= :timeout (:status %)) samples)
+            n-to (count timeouts)]
+        (if (empty? ok)
+          (let [sorted-to (vec (sort-by :ms timeouts))
+                chosen (nth sorted-to (quot (count sorted-to) 2))]
+            (assoc chosen
+                   :status :timeout
+                   :ms (median (map :ms timeouts))
+                   :runs runs
+                   :ok-runs 0
+                   :timeouts n-to))
+          (let [statuses (distinct (map :status ok))
+                _ (when (> (count statuses) 1)
+                    (throw (ex-info "Inconsistent status across repeated runs!"
+                                    {:solver solver-kind :samples samples})))
+                objs (distinct (remove nil? (map :objective ok)))
+                _ (when (> (count objs) 1)
+                    (throw (ex-info "Inconsistent objective across repeated runs!"
+                                    {:solver solver-kind :samples samples})))
+                sorted-ok (vec (sort-by :ms ok))
+                chosen (nth sorted-ok (quot (count sorted-ok) 2))
+                ok-status (:status chosen)
+                base (assoc chosen
+                            :ms (median (map :ms ok))
+                            :runs runs
+                            :ok-runs (count ok)
+                            :timeouts n-to)]
+            (if (pos? n-to)
+              (assoc base :status :partial-timeout :ok-status ok-status)
+              base)))))))
+
+(defn- complete-result? [res]
+  (and (not= :timeout (:status res))
+       (not= :partial-timeout (:status res))
+       (zero? (long (or (:timeouts res) 0)))))
+
+(defn- summarize-comparison [rows]
+  (let [complete (filterv :complete? rows)
+        excluded (- (count rows) (count complete))]
+    {:total (count rows)
+     :complete (count complete)
+     :excluded excluded
+     :geomean (when (seq complete) (geomean (map :ratio complete)))
+     :sat4j-sum (reduce + 0.0 (map #(get-in % [:sat4j :ms]) complete))
+     :neon-sum (reduce + 0.0 (map #(get-in % [:neon :ms]) complete))}))
 
 (defn- parse-args [args]
   (loop [xs (seq args)
@@ -595,10 +690,7 @@
 
 (defn -main [& args]
   (let [{:keys [suite solver timeout-ms runs filter threads]} (parse-args args)
-        all-benches (case suite
-                      :dev (dev-suite)
-                      :holdout (holdout-suite)
-                      :all (into (dev-suite) (holdout-suite)))
+        all-benches (select-suite suite)
         benches (if filter
                   (filterv #(or (contains? filter (:name %))
                                 (contains? filter (name (:category %))))
@@ -618,35 +710,48 @@
                       (let [runner (build)
                             s4j (run-one runner :sat4j timeout-ms runs)
                             neo (run-one runner :neon timeout-ms runs)
-                            ratio (/ (max 0.1 (:ms s4j)) (max 0.1 (:ms neo)))
-                            st (str (clojure.core/name (:status s4j)) "/" (clojure.core/name (:status neo)))]
-                        (when (and (not= :timeout (:status s4j)) (not= :timeout (:status neo))
-                                   (not= (:status s4j) (:status neo)))
+                            complete? (and (complete-result? s4j) (complete-result? neo))
+                            ratio (when complete? (/ (max 0.1 (:ms s4j)) (max 0.1 (:ms neo))))
+                            s4j-st (or (:ok-status s4j) (:status s4j))
+                            neo-st (or (:ok-status neo) (:status neo))
+                            fmt-st (fn [r]
+                                     (let [base (clojure.core/name (:status r))
+                                           to (long (or (:timeouts r) 0))]
+                                       (if (and (= :partial-timeout (:status r)) (pos? to))
+                                         (str base "(" to "/" (:runs r) ")")
+                                         base)))
+                            st (str (fmt-st s4j) "/" (fmt-st neo))]
+                        (when (and (not= :timeout s4j-st) (not= :timeout neo-st)
+                                   (not= s4j-st neo-st))
                           (throw (ex-info "DISAGREEMENT between Sat4j and Neon!"
                                           {:name name :sat4j s4j :neon neo})))
                         (when (and (some? (:objective s4j)) (some? (:objective neo))
                                    (not= (:objective s4j) (:objective neo)))
                           (throw (ex-info "OBJECTIVE DISAGREEMENT!"
                                           {:name name :sat4j s4j :neon neo})))
-                        (println (format "%-14s %-22s %7.1fms %7.1fms %7.2fx %9d %9d %s"
+                        (println (format "%-14s %-22s %7.1fms %7.1fms %8s %9d %9d %s"
                                          (clojure.core/name category) name
                                          (double (:ms s4j)) (double (:ms neo))
-                                         ratio (long (:conflicts s4j)) (long (:conflicts neo)) st))
+                                         (if ratio (format "%7.2fx" ratio) "     n/a")
+                                         (long (or (:conflicts s4j) 0))
+                                         (long (or (:conflicts neo) 0))
+                                         st))
                         (flush)
-                        {:category category :name name :sat4j s4j :neon neo :ratio ratio}))
-                    benches)]
+                        {:category category :name name :sat4j s4j :neon neo
+                         :complete? complete? :ratio ratio}))
+                    benches)
+              overall (summarize-comparison rows)]
           (println (apply str (repeat 96 "-")))
           (doseq [[cat rs] (group-by :category rows)]
-            (println (format "  Category %-16s geomean speedup: %6.2fx  (sum: %.1fms -> %.1fms)"
-                             (clojure.core/name cat)
-                             (geomean (map :ratio rs))
-                             (reduce + 0.0 (map #(get-in % [:sat4j :ms]) rs))
-                             (reduce + 0.0 (map #(get-in % [:neon :ms]) rs)))))
-          (println (format "  OVERALL (%d cases)       geomean speedup: %6.2fx  (sum: %.1fms -> %.1fms)"
-                           (count rows)
-                           (geomean (map :ratio rows))
-                           (reduce + 0.0 (map #(get-in % [:sat4j :ms]) rows))
-                           (reduce + 0.0 (map #(get-in % [:neon :ms]) rows))))))
+            (let [s (summarize-comparison rs)]
+              (println (format "  Category %-16s geomean speedup: %7s  (sum: %.1fms -> %.1fms; %d/%d complete)"
+                               (clojure.core/name cat)
+                               (if (:geomean s) (format "%6.2fx" (:geomean s)) "    n/a")
+                               (:sat4j-sum s) (:neon-sum s) (:complete s) (:total s)))))
+          (println (format "  OVERALL (%d/%d complete) geomean speedup: %7s  (sum: %.1fms -> %.1fms)"
+                           (:complete overall) (:total overall)
+                           (if (:geomean overall) (format "%6.2fx" (:geomean overall)) "    n/a")
+                           (:sat4j-sum overall) (:neon-sum overall)))))
       (do
         (println (format "%-14s %-22s %9s %9s %8s %s"
                          "Category" "Benchmark" "Time" "Conflicts" "Status" "Obj"))
@@ -657,7 +762,7 @@
                                  res (run-one runner solver timeout-ms runs)]
                              (println (format "%-14s %-22s %7.1fms %9d %8s %s"
                                               (clojure.core/name category) name
-                                              (double (:ms res)) (long (:conflicts res))
+                                              (double (:ms res)) (long (or (:conflicts res) 0))
                                               (clojure.core/name (:status res)) (or (:objective res) "")))
                              (flush)
                              res))

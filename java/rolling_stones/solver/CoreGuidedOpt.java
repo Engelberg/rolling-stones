@@ -114,7 +114,7 @@ public final class CoreGuidedOpt {
             if (st == CdclEngine.STATUS_UNSAT) {
                 return null;
             }
-            int[] extModel = solver.extractCurrentModel();
+            int[] extModel = solver.snapshotCurrentModel();
             if (lazyCb != null) {
                 int cutRes = lazyCb.checkAndAddCuts(extModel);
                 if (cutRes > 0) {
@@ -138,6 +138,7 @@ public final class CoreGuidedOpt {
     }
 
     private OptResult run(int[] extLits, long[] coeffs, int len, int mode) {
+        solver.invalidateModel();
         // Translate external literals to internal literals (registering them first!)
         int[] intLits = new int[len];
         long weightSum = 0;

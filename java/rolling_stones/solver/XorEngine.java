@@ -796,6 +796,11 @@ final class XorEngine {
         return true;
     }
 
+    // Active column currently being compacted by propagateLit (-1 when idle)
+    private int propCol = -1;
+    private int propOut = 0;
+    private int propI = 0;
+
     private void addColWatch(int col, int rowIdx) {
         int[] arr = colWatchRows[col];
         int len = colWatchLen[col];
@@ -803,7 +808,13 @@ final class XorEngine {
             arr = new int[4];
             colWatchRows[col] = arr;
         } else {
-            for (int i = 0; i < len; i++) if (arr[i] == rowIdx) return;
+            if (col == propCol) {
+                // Skip compacted dead gap [propOut..propI-1]; only check live prefix and unvisited/appended tail
+                for (int i = 0; i < propOut; i++) if (arr[i] == rowIdx) return;
+                for (int i = propI; i < len; i++) if (arr[i] == rowIdx) return;
+            } else {
+                for (int i = 0; i < len; i++) if (arr[i] == rowIdx) return;
+            }
             if (len == arr.length) {
                 arr = Arrays.copyOf(arr, len * 2);
                 colWatchRows[col] = arr;
@@ -811,6 +822,38 @@ final class XorEngine {
         }
         arr[len] = rowIdx;
         colWatchLen[col] = len + 1;
+    }
+
+    private void finishColWatch(int col, int[] rows, int out, int i, int wlen) {
+        while (i < wlen) rows[out++] = rows[i++];
+        int curLen = colWatchLen[col];
+        for (int j = wlen; j < curLen; j++) {
+            rows[out++] = rows[j];
+        }
+        colWatchLen[col] = out;
+    }
+
+    /** Diagnostic check: verify every active row has distinct basicCol != watchCol with 1-bits and active watches. */
+    public boolean checkWatchInvariant() {
+        if (!active) return true;
+        for (int r = 0; r < numRows; r++) {
+            int bc = basicCol[r];
+            if (bc < 0) continue;
+            int wc = watchCol[r];
+            if (bc == wc || wc < 0) return false;
+            long[] row = mat[r];
+            if ((row[bc >>> 6] & (1L << (bc & 63))) == 0L) return false;
+            if ((row[wc >>> 6] & (1L << (wc & 63))) == 0L) return false;
+            boolean foundBc = false, foundWc = false;
+            int[] bcList = colWatchRows[bc];
+            int bcLen = colWatchLen[bc];
+            for (int k = 0; k < bcLen; k++) if (bcList[k] == r) { foundBc = true; break; }
+            int[] wcList = colWatchRows[wc];
+            int wcLen = colWatchLen[wc];
+            for (int k = 0; k < wcLen; k++) if (wcList[k] == r) { foundWc = true; break; }
+            if (!foundBc || !foundWc) return false;
+        }
+        return true;
     }
 
     private int findUnassignedNonBasic(int rowIdx, int excludeCol) {
@@ -943,14 +986,18 @@ final class XorEngine {
             if (col == bc) {
                 // Basic column was just assigned
                 if (newCol >= 0) {
+                    propCol = col;
+                    propOut = out;
+                    propI = i;
                     int pivConflict = pivotIntoBasis(r, newCol);
+                    propCol = -1;
+                    rows = colWatchRows[col]; // Refresh in case addColWatch grew colWatchRows[col]
                     if (pivConflict >= 0) {
                         // Keep col as watchCol of r (still bit 1 in mat[r]!)
                         watchCol[r] = col;
                         rows[out++] = r;
                         addColWatch(newCol, r);
-                        while (i < wlen) rows[out++] = rows[i++];
-                        colWatchLen[col] = out;
+                        finishColWatch(col, rows, out, i, wlen);
                         return pivConflict;
                     }
                     int nextW = findUnassignedNonBasic(r, newCol);
@@ -970,8 +1017,7 @@ final class XorEngine {
                             int slot = snapshotRowReason(r, impLit);
                             e.assignXor(impLit, slot);
                         } else if (e.val[impLit] < 0) {
-                            while (i < wlen) rows[out++] = rows[i++];
-                            colWatchLen[col] = out;
+                            finishColWatch(col, rows, out, i, wlen);
                             return snapshotRowReason(r, 0);
                         }
                     }
@@ -980,8 +1026,7 @@ final class XorEngine {
                 // All columns in row r are assigned -> check parity!
                 rows[out++] = r;
                 if (computeRowParityExcluding(r, -1)) {
-                    while (i < wlen) rows[out++] = rows[i++];
-                    colWatchLen[col] = out;
+                    finishColWatch(col, rows, out, i, wlen);
                     return snapshotRowReason(r, 0);
                 }
             } else {
@@ -1002,14 +1047,13 @@ final class XorEngine {
                     e.assignXor(impLit, slot);
                 } else {
                     if (computeRowParityExcluding(r, -1)) {
-                        while (i < wlen) rows[out++] = rows[i++];
-                        colWatchLen[col] = out;
+                        finishColWatch(col, rows, out, i, wlen);
                         return snapshotRowReason(r, 0);
                     }
                 }
             }
         }
-        colWatchLen[col] = out;
+        finishColWatch(col, rows, out, i, wlen);
         return -1;
     }
 

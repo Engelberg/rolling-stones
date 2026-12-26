@@ -655,17 +655,30 @@
   ([idx coll val opts]
    (->FDElement idx (vec coll) val (validate-index-base! opts "fd/element"))))
 
+(defn- validate-table-tuples! [tuples fn-name]
+  (mapv (fn [tup]
+          (mapv (fn [v]
+                  (when-not (and (integer? v)
+                                 (clojure.core/>= v Long/MIN_VALUE)
+                                 (clojure.core/<= v Long/MAX_VALUE))
+                    (throw (ex-info (str fn-name " expects 64-bit signed integer tuple entries, got "
+                                         (pr-str v) " in tuple " (pr-str tup))
+                                    {:value v :tuple tup :context fn-name})))
+                  (long v))
+                tup))
+        tuples))
+
 (defn table-in
   "Extensional positive table constraint: the tuple of values assigned to exprs
    must be one of tuples (collection of integer vectors)."
   [exprs tuples]
-  (->FDTable (vec exprs) (mapv #(mapv long %) tuples) true))
+  (->FDTable (vec exprs) (validate-table-tuples! tuples "fd/table-in") true))
 
 (defn table-notin
   "Extensional negative table constraint: the tuple of values assigned to exprs
    must NOT be any of tuples (collection of integer vectors)."
   [exprs tuples]
-  (->FDTable (vec exprs) (mapv #(mapv long %) tuples) false))
+  (->FDTable (vec exprs) (validate-table-tuples! tuples "fd/table-notin") false))
 
 ;; Phase 2 & 3 Global Constraints & Desugared Non-Linear Constraints
 (defrecord FDMinConstr [target exprs])
@@ -1467,6 +1480,18 @@
             (.putIfAbsent automaton-cache pattern res))
           res)))))
 
+(defn- validate-automaton-sym! [st sym target]
+  (if (clojure.core/= sym :any)
+    :any
+    (do
+      (when-not (and (integer? sym)
+                     (clojure.core/>= sym Long/MIN_VALUE)
+                     (clojure.core/<= sym Long/MAX_VALUE))
+        (throw (ex-info (str "fd/regular automaton transition symbol must be a 64-bit signed integer or :any, got "
+                             (pr-str sym) " in transition " (pr-str {st {sym target}}))
+                        {:state st :symbol sym :target target :transition {st {sym target}}})))
+      (long sym))))
+
 (defn- normalize-automaton [a]
   (let [m (if (string? a) (string->automaton a) a)]
     (when-not (and (map? m)
@@ -1475,9 +1500,21 @@
                    (map? (:transitions m)))
       (throw (ex-info "Automaton must be a regex string or map {:start ..., :accept ..., :transitions {...}}"
                       {:automaton a})))
-    {:start (:start m)
-     :accept (if (set? (:accept m)) (:accept m) (set (:accept m)))
-     :transitions (:transitions m)}))
+    (let [norm-trans (reduce-kv
+                       (fn [acc st sym-map]
+                         (when-not (map? sym-map)
+                           (throw (ex-info (str "Automaton transitions for state " (pr-str st) " must be a map")
+                                           {:state st :transitions sym-map})))
+                         (assoc acc st
+                                (reduce-kv (fn [sm sym target]
+                                             (assoc sm (validate-automaton-sym! st sym target) target))
+                                           {}
+                                           sym-map)))
+                       {}
+                       (:transitions m))]
+      {:start (:start m)
+       :accept (if (set? (:accept m)) (:accept m) (set (:accept m)))
+       :transitions norm-trans})))
 
 (defn automaton-cat
   "Concatenate one or more automata (regex strings or automaton maps) sequentially."
@@ -4695,7 +4732,7 @@
         _ (doseq [[st sym-map] transitions]
             (let [sid (int (get state->id st))
                   by-sym (reduce (fn [sm [sym target]]
-                                   (let [lsym (long sym)]
+                                   (let [lsym (long (validate-automaton-sym! st sym target))]
                                      (if (set? target)
                                        (reduce (fn [m t]
                                                  (update m lsym (fnil conj #{}) (int (get state->id t))))
@@ -4881,7 +4918,7 @@
                                                    (let [tids (if (set? target)
                                                                 (into #{} (map state->id) target)
                                                                 #{(state->id target)})
-                                                         k (if (clojure.core/= sym :any) :any (long sym))]
+                                                         k (validate-automaton-sym! st sym target)]
                                                      (assoc sm k tids)))
                                                  {}
                                                  sym-map))))

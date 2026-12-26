@@ -272,7 +272,8 @@ public final class CdclEngine {
     static final int[] EMPTY_INT = new int[0];
     int[] unsatCore = EMPTY_INT;
     private int[] lastAssumptions = EMPTY_INT;
-    private boolean lastSolveWasSat = false;
+    boolean lastSolveWasSat = false;
+    long satEpoch = 0;
     private int lastSatNumVars = 0;
 
     // Solver state & configuration
@@ -692,6 +693,7 @@ public final class CdclEngine {
                 }
             }
             this.lastSolveWasSat = true;
+            this.satEpoch++;
             this.lastSatNumVars = this.numVars;
             this.lastAssumptions = EMPTY_INT;
         }
@@ -765,6 +767,7 @@ public final class CdclEngine {
         this.hasConflictLimit = false;
         this.conflictLimit = Long.MAX_VALUE;
         if (inconsistent) {
+            lastSolveWasSat = false;
             if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
             return STATUS_UNSAT;
         }
@@ -1601,6 +1604,7 @@ public final class CdclEngine {
         if (recordProof) {
             throw new UnsupportedOperationException("RUP proof recording only supports pure CNF / parity formulas");
         }
+        lastSolveWasSat = false;
         if (k < 0) {
             if (depth > 0) backtrack(0);
             inconsistent = true;
@@ -3345,6 +3349,7 @@ public final class CdclEngine {
         this.conflictLimit = maxConflicts;
 
         if (inconsistent) {
+            lastSolveWasSat = false;
             if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
             return STATUS_UNSAT;
         }
@@ -3538,9 +3543,10 @@ public final class CdclEngine {
                 }
                 if (needRephase) rephase();
                 if (inconsistent) {
-            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
-            return STATUS_UNSAT;
-        }
+                    lastSolveWasSat = false;
+                    if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+                    return STATUS_UNSAT;
+                }
                 if (propagate() != 0) {
                     inconsistent = true;
                     if (recordProof) proofClauses.add(EMPTY_INT);
@@ -3553,9 +3559,10 @@ public final class CdclEngine {
             if (depth > nAssump && shouldRestart()) {
                 restart(nAssump);
                 if (inconsistent) {
-            if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
-            return STATUS_UNSAT;
-        }
+                    lastSolveWasSat = false;
+                    if (recordProof && proofClauses.isEmpty()) proofClauses.add(EMPTY_INT);
+                    return STATUS_UNSAT;
+                }
                 if (propagate() != 0) {
                     inconsistent = true;
                     return STATUS_UNSAT;
@@ -3581,6 +3588,7 @@ public final class CdclEngine {
                         timedOut = true;
                     } else if (bsStatus == STATUS_SAT) {
                         lastSolveWasSat = true;
+                        satEpoch++;
                         lastSatNumVars = numVars;
                         lastAssumptions = EMPTY_INT;
                     }
@@ -3602,6 +3610,7 @@ public final class CdclEngine {
                             timedOut = true;
                         } else if (laStatus == STATUS_SAT) {
                             lastSolveWasSat = true;
+                            satEpoch++;
                             lastSatNumVars = numVars;
                         }
                         return laStatus;
@@ -3652,6 +3661,7 @@ public final class CdclEngine {
                     timedOut = true;
                 } else if (laStatus == STATUS_SAT) {
                     lastSolveWasSat = true;
+                    satEpoch++;
                     lastSatNumVars = numVars;
                 }
                 return laStatus;
@@ -3666,6 +3676,7 @@ public final class CdclEngine {
                 }
                 if (v == 0) {
                     lastSolveWasSat = true;
+                    satEpoch++;
                     lastSatNumVars = numVars;
                     return STATUS_SAT;
                 }
@@ -3718,11 +3729,17 @@ public final class CdclEngine {
         return val[v << 1] > 0;
     }
 
+    /** Diagnostic check: verify XorEngine two-watch invariant for all active rows. */
+    public boolean checkXorWatchInvariant() {
+        return xorEngine.checkWatchInvariant();
+    }
+
     /**
      * Independent self-verification of the current model in val[] against every active
      * clause, binary watch, AMO, Cardinality, PB, BigPB, and explicit XOR constraint.
      */
     public boolean verifyModel() {
+        if (inconsistent) return false;
         for (int v = 1; v <= numVars; v++) {
             if (val[v << 1] == 0) return false;
         }

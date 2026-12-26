@@ -12,7 +12,7 @@
            [java.util Random]
            [org.sat4j.core Vec VecInt]
            [org.sat4j.minisat SolverFactory]
-           [rolling_stones.solver CdclEngine CoreGuidedOpt IntClauseStore NeonSolver]))
+           [rolling_stones.solver CdclEngine CoreGuidedOpt IntClauseStore NeonSolver RupChecker]))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic PRNG helpers
@@ -1502,3 +1502,255 @@
                              (bv/= (bv/shift :x -3) 0)
                              (bv/= (bv/shift :x 1) 0)
                              (bv/= (bv/shift :x 2) 0)])))))
+
+;; Custom IBooleanFormula test fixtures for Bugs.md findings #1 and #2
+(deftype ^:private BugsNeverDirect []
+  pb/IBooleanFormula
+  (post-formula [_ ctx polarity] (pb/post-formula false ctx polarity))
+  (reify-formula [_ _ _] false))
+
+(deftype ^:private BugsNeverExtended [])
+(extend-type BugsNeverExtended
+  pb/IBooleanFormula
+  (post-formula [_ ctx polarity] (pb/post-formula false ctx polarity))
+  (reify-formula [_ _ _] false))
+
+(defrecord ^:private BugsNeverRecord []
+  pb/IBooleanFormula
+  (post-formula [_ ctx polarity] (pb/post-formula false ctx polarity))
+  (reify-formula [_ _ _] false))
+
+(defrecord ^:private BugsAliasFormula [target]
+  pb/IBooleanFormula
+  (post-formula [_ ctx polarity] (pb/post-formula target ctx polarity))
+  (reify-formula [_ ctx polarity] (pb/reify-formula target ctx polarity)))
+
+(defrecord ^:private BugsPlainUserVar [id])
+
+(deftest audit6-bugs-regression-test
+  (testing "Bugs #1: Custom IBooleanFormula in CNF clauses (direct, extend-type, record, negated) is never treated as a free variable"
+    (doseq [solver [:neon :sat4j]
+            f [(BugsNeverDirect.) (BugsNeverExtended.) (->BugsNeverRecord)]]
+      ;; [f :x] and [(! :x)] is UNSAT (equivalent to (OR f :x) and (! :x))
+      (is (nil? (core/solve-symbolic-cnf [[f :x] [(! :x)]] {:solver solver})))
+      (is (nil? (core/solve-symbolic-cnf [[f :x false] [(! :x)]] {:solver solver})))
+      (is (nil? (pb/solve-symbolic-pb [[f :x] [(! :x)]] {:solver solver})))
+      ;; Negated custom formula (! f) is true, so [(! f)] is SAT with no phantom var
+      (is (= [] (core/solve-symbolic-cnf [[(! f)]] {:solver solver})))
+      ;; [(! f) :x] is tautological in :x (only :x is a user var)
+      (is (= #{[(! :x)] [:x]}
+             (set (core/solutions-symbolic-cnf [[(! f) :x]] {:solver solver})))))
+    ;; Plain user defrecord (not implementing IBooleanFormula) still works as a normal symbolic variable
+    (let [v (->BugsPlainUserVar 42)]
+      (is (= [v] (core/solve-symbolic-cnf [[v]] {:solver :neon})))))
+
+  (testing "Bugs #2: Tautological OR with custom IBooleanFormula produces identical solution sets regardless of operand order"
+    (doseq [solver [:neon :sat4j]
+            f [(BugsNeverDirect.) (BugsNeverExtended.) (->BugsNeverRecord)]]
+      (let [p (at-least 0 [])]
+        (is (= [[]] (vec (core/solutions-symbolic-formula [(OR true f p)] {:solver solver}))))
+        (is (= [[]] (vec (core/solutions-symbolic-formula [(OR f true p)] {:solver solver}))))))
+    ;; Variable-alias custom formula must expose :a in both orders and in projected enumeration
+    (doseq [solver [:neon :sat4j]]
+      (let [alias-a (->BugsAliasFormula :a)
+            p (at-least 0 [])
+            s1 (set (core/solutions-symbolic-formula [(OR true alias-a p)] {:solver solver}))
+            s2 (set (core/solutions-symbolic-formula [(OR alias-a true p)] {:solver solver}))
+            p1 (set (core/solutions-symbolic-formula [(OR true alias-a p)] {:solver solver :distinct-by [:a]}))]
+        (is (= #{[(! :a)] [:a]} s1))
+        (is (= s1 s2))
+        (is (= #{[(! :a)] [:a]} p1)))))
+
+  (testing "Bugs #3: extractCurrentModel, verifyCurrentModel, and CoreGuidedOpt never claim a nonexistent/stale model"
+    ;; 1. Before solving: extractCurrentModel returns nil and verifyCurrentModel is false
+    (let [t (NeonSolver.)]
+      (.addClauseArray t (int-array [1 2]) 2)
+      (is (nil? (.extractCurrentModel t)))
+      (is (false? (.verifyCurrentModel t)))
+      (is (nil? (.model t)))
+      (is (thrown? IllegalStateException (.model t 1)))
+      (is (thrown? IllegalStateException (.discardCurrentModel t))))
+    ;; 2. Contradictory unit + parity -> UNSAT; extractCurrentModel must return nil, verifyCurrentModel false
+    (let [t (NeonSolver.)]
+      (.addClauseArray t (int-array [1]) 1)
+      (.addParity t (VecInt. (int-array [1])) true)
+      (is (false? (.isSatisfiable t)))
+      (is (nil? (.extractCurrentModel t)))
+      (is (false? (.verifyCurrentModel t)))
+      (is (false? (.verifyModel (.getEngine t))))
+      (is (nil? (.model t)))
+      (is (thrown? IllegalStateException (.model t 1)))
+      (is (thrown? IllegalStateException (.discardCurrentModel t))))
+    ;; 3. After CoreGuidedOpt linear search proves optimality by adding infeasible bound, wrapper has no stale model
+    (let [t (NeonSolver.)]
+      (.addClauseArray t (int-array [1 2]) 2)
+      (let [r (CoreGuidedOpt/optimize t (int-array [1 2]) (long-array [1 1]) 2 2 0 0 false nil)]
+        (is (true? (.optimal r)))
+        (is (= 1 (.objective r)))
+        (is (some? (.model r)))
+        (is (nil? (.model t)))
+        (is (false? (.verifyCurrentModel t)))
+        (is (thrown? IllegalStateException (.model t 2)))
+        (is (thrown? IllegalStateException (.discardCurrentModel t)))
+        (is (false? (.isSatisfiable t)))))
+    ;; 4. Direct engine mutation invalidates live wrapper model consistently across all accessors
+    (let [t (NeonSolver.)]
+      (.addClauseArray t (int-array [1 2]) 2)
+      (is (true? (.isSatisfiable t)))
+      (is (true? (.verifyCurrentModel t)))
+      (.addClause (.getEngine t) (int-array [2 3]) 2) ; direct engine call
+      (is (nil? (.model t)))
+      (is (false? (.verifyCurrentModel t)))
+      (is (thrown? IllegalStateException (.model t 1)))
+      (is (thrown? IllegalStateException (.discardCurrentModel t)))))
+
+  (testing "Bugs #4: XorEngine preserves watches appended during pivotIntoBasis across backtracking"
+    (let [t (NeonSolver.)
+          e (.getEngine t)
+          a (int-array [8 10 2])]
+      (.setPhaseMode t CdclEngine/PHASE_NEGATIVE)
+      (.ensureVars e 5)
+      (.addParity e (int-array [2 4 8 10]) 4 true)
+      (.addParity e (int-array [4 6 8]) 3 true)
+      (is (= CdclEngine/STATUS_SAT (.solve e a 0 1)))
+      (is (true? (.checkXorWatchInvariant e)))
+      (.clearLearned e)
+      ;; Must still propagate both forced values (var 2 = true, var 3 = false) with 0 conflicts!
+      (is (= CdclEngine/STATUS_SAT (.solve e a 0 1)))
+      (is (true? (.checkXorWatchInvariant e)))
+      (is (true? (.isTrue e 2)))
+      (is (false? (.isTrue e 3)))))
+
+  (testing "Bugs #5: RupChecker simplifies verified lemmas against root trail across all literal permutations"
+    (let [original (mapv int-array [[8] [10]
+                                    [2 4 6] [2 4 7] [2 5 6] [2 5 7]
+                                    [3 4] [3 5]])
+          perms [[9 11 2 4] [2 4 9 11] [9 2 11 4] [4 11 9 2] [11 9 4 2] [2 9 4 11]]]
+      (doseq [step perms]
+        (is (true? (RupChecker/verifyInternal 5 original
+                                              (mapv int-array [step [2] []])))
+            (str "Failed RUP check for permutation " step)))))
+
+  (testing "Bugs #6: Mutating array returned by NeonSolver.model()/findModel() does not corrupt cached model or blocking"
+    (let [t (NeonSolver.)]
+      (.registerLiteral t 1)
+      (let [a (.findModel t)
+            v (aget a 0)]
+        (aset-int a 0 (- v))
+        ;; Subsequent model() and model(1) still reflect the real assignment
+        (is (= [v] (vec (.model t))))
+        (is (= (pos? v) (.model t 1)))
+        ;; discardCurrentModel blocks the real assignment v, leaving -v
+        (.discardCurrentModel t)
+        (is (= [(- v)] (vec (.findModel t)))))))
+
+  (testing "Bugs #7: :sat-opt :binary evaluates negative bit-lits accurately for :min and :max on both backends"
+    (doseq [solver [:neon :sat4j]]
+      (let [r-min (pb/solve-ir {:num-vars 1 :clauses [[-1]]}
+                               {:solver solver
+                                :sat-opt {:kind :binary :sense :min :lo 0 :hi 1 :bit-lits [-1]}})]
+        (is (= {:model [-1] :objective 1 :optimal? true}
+               (select-keys r-min [:model :objective :optimal?]))))
+      ;; Free 2-bit variable with mixed signs: bit0 = -1, bit1 = 2, lo = 10
+      ;; Min = 10 (x1=true, x2=false => [1 -2]), Max = 13 (x1=false, x2=true => [-1 2])
+      (let [ir {:num-vars 2 :clauses [[1 -1] [2 -2]]}
+            r-min (pb/solve-ir ir {:solver solver
+                                   :sat-opt {:kind :binary :sense :min :lo 10 :hi 13 :bit-lits [-1 2]}})
+            r-max (pb/solve-ir ir {:solver solver
+                                   :sat-opt {:kind :binary :sense :max :lo 10 :hi 13 :bit-lits [-1 2]}})]
+        (is (= {:model [1 -2] :objective 10 :optimal? true}
+               (select-keys r-min [:model :objective :optimal?])))
+        (is (= {:model [-1 2] :objective 13 :optimal? true}
+               (select-keys r-max [:model :objective :optimal?]))))))
+
+  (testing "Bugs #8: Standalone :sat-opt works across :auto, :binary, :linear and solutions-ir on both backends"
+    (doseq [solver [:neon :sat4j]
+            strat [:auto :binary :linear]]
+      (let [ir {:num-vars 1 :clauses [[1 -1]]}
+            opt {:kind :binary :sense :max :lo 0 :hi 1 :bit-lits [1]}
+            res (pb/solve-ir ir {:solver solver :sat-opt opt :opt-strategy strat})
+            sols (vec (pb/solutions-ir ir {:solver solver :sat-opt opt :opt-strategy strat}))]
+        (is (= {:model [1] :objective 1 :optimal? true}
+               (select-keys res [:model :objective :optimal?])))
+        (is (= 1 (count sols)))
+        (is (= [1] (:model (first sols))))
+        (is (= 1 (:objective (:stats (first sols))))))
+      ;; Also check standalone :order :sat-opt with :linear
+      (let [ir-ord {:num-vars 2 :clauses [[-1 2]]} ; le0 => le1, vals [10 20 50]
+            opt-ord {:kind :order :sense :max :vals [10 20 50] :le-lits [1 2]}
+            res-ord (pb/solve-ir ir-ord {:solver solver :sat-opt opt-ord :opt-strategy strat})]
+        (is (= {:model [-1 -2] :objective 50 :optimal? true}
+               (select-keys res-ord [:model :objective :optimal?]))))))
+
+  (testing "Bugs #9: Low-level emit-clause! and emit-card! fold Boolean and (! Boolean) without interning Booleans"
+    (doseq [solver [:neon :sat4j]]
+      ;; Int compile ctx
+      (let [c1 (pb/make-int-compile-ctx)]
+        (pb/emit-clause! c1 [(! true)])
+        (let [{:keys [ir vars]} (pb/finalize-int-ir c1)]
+          (is (not-any? boolean? vars))
+          (is (nil? (pb/solve-ir ir {:solver solver})))))
+      (let [c2 (pb/make-int-compile-ctx)]
+        (pb/emit-card! c2 (exactly 1 [false]))
+        (let [{:keys [ir vars]} (pb/finalize-int-ir c2)]
+          (is (not-any? boolean? vars))
+          (is (nil? (pb/solve-ir ir {:solver solver})))))
+      (let [c3 (pb/make-int-compile-ctx)]
+        (pb/emit-clause! c3 [(! true) :x])
+        (pb/emit-card! c3 (at-most 1 [(! false) :y]))
+        (let [{:keys [ir vars]} (pb/finalize-int-ir c3)]
+          (is (not-any? boolean? vars))
+          (is (= [1 -2] (:model (pb/solve-ir ir {:solver solver}))))))
+      ;; Symbolic compile ctx -> compiled->int-ir
+      (let [sc1 (pb/make-compile-ctx)]
+        (pb/emit-clause! sc1 [(! true)])
+        (let [{:keys [ir vars]} (pb/compiled->int-ir (pb/finalize-ctx sc1))]
+          (is (not-any? boolean? vars))
+          (is (nil? (pb/solve-ir ir {:solver solver})))))
+      (let [sc2 (pb/make-compile-ctx)]
+        (pb/emit-card! sc2 (exactly 1 [false]))
+        (let [{:keys [ir vars]} (pb/compiled->int-ir (pb/finalize-ctx sc2))]
+          (is (not-any? boolean? vars))
+          (is (nil? (pb/solve-ir ir {:solver solver})))))))
+
+  (testing "Bugs #10: Arbitrary-precision cardinality thresholds simplify without long overflow"
+    (doseq [solver [:neon :sat4j]]
+      (is (= [] (vec (core/solutions-symbolic-formula
+                       [(core/NOT (at-most Long/MAX_VALUE [:x]))] {:solver solver}))))
+      (is (= #{[(! :x)] [:x]}
+             (set (core/solutions-symbolic-formula
+                    [(at-least Long/MIN_VALUE [true :x])] {:solver solver}))))
+      (is (= #{[(! :x)] [:x]}
+             (set (core/solutions-symbolic-formula
+                    [(at-most 999999999999999999999N [:x])] {:solver solver}))))
+      ;; Guarded and reified extreme thresholds
+      (is (= #{[(! :g) (! :x)] [(! :g) :x] [:g (! :x)] [:g :x]}
+             (set (core/solutions-symbolic-formula
+                    [(OR :g (at-least Long/MIN_VALUE [:x]))] {:solver solver}))))
+      (is (= #{[(! :r) (! :x)] [(! :r) :x]}
+             (set (core/solutions-symbolic-formula
+                    [(IFF :r (core/NOT (at-most Long/MAX_VALUE [:x])))] {:solver solver}))))))
+
+  (testing "Bugs #11: bv/shr and bv/ror handle Long/MIN_VALUE, Long/MAX_VALUE, and non-dividing widths"
+    (doseq [solver [:neon :sat4j]]
+      (is (= {:x 3} (bv/solve [(bv/in :x 4) (bv/= (bv/ror :x Long/MIN_VALUE) 3)] {:solver solver})))
+      (is (= {:x 3} (bv/solve [(bv/in :x 4) (bv/= :x 3) (bv/= (bv/shr :x Long/MIN_VALUE) 0)] {:solver solver})))
+      (is (= {:x 3} (bv/solve [(bv/in :x 4) (bv/= :x 3) (bv/= (bv/shr :x Long/MAX_VALUE) 0)] {:solver solver})))
+      ;; Width 3 does not divide 2^63: ror by -2^63 == rol by 2^63 == rol by (2^63 mod 3 = 2)
+      ;; For 3-bit value 1 (0b001), rol by 2 gives 4 (0b100).
+      (is (= {:x 1} (bv/solve [(bv/in :x 3) (bv/= (bv/ror :x Long/MIN_VALUE) 4)] {:solver solver})))
+      ;; rol by -2^63 == rol by (-2^63 mod 3 = 1): rol(0b001, 1) = 0b010 = 2.
+      (is (= {:x 1} (bv/solve [(bv/in :x 3) (bv/= (bv/rol :x Long/MIN_VALUE) 2)] {:solver solver})))))
+
+  (testing "Bugs #12: fd/table-in, fd/table-notin, and fd/regular reject fractional/non-integer entries"
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer"
+                          (fd/table-in [:x] [[1.2]])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer"
+                          (fd/table-notin [:x] [[-1.2]])))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer"
+                          (fd/regular [:x] {:start :s :accept #{:e} :transitions {:s {1.2 :e}}})))
+    (is (thrown-with-msg? ExceptionInfo #"64-bit signed integer"
+                          (fd/regular [:x] {:start :s :accept #{:e} :transitions {:s {-0.5 :e}}})))
+    ;; :any wildcard still works in fd/regular
+    (is (= {:x 1} (fd/solve [(fd/in :x 1 1)
+                             (fd/regular [:x] {:start :s :accept #{:e} :transitions {:s {:any :e}}})])))))

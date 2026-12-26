@@ -127,9 +127,29 @@ public final class RupChecker {
                 return false; // Proof step is NOT RUP-implied!
             }
 
-            // Step verified! Add it to db (and propagate if unit!)
-            if (step.length == 1) {
-                int u = step[0];
+            // Step verified! Simplify against permanent root trail before attaching watches.
+            seenTick++;
+            int[] tmp = new int[step.length];
+            int k = 0;
+            boolean sat = false;
+            for (int l : step) {
+                byte vl = val[l];
+                if (vl > 0) { sat = true; break; }
+                if (vl < 0) continue;
+                int v = l >>> 1;
+                int s = (l & 1) == 0 ? seenTick : -seenTick;
+                if (seen[v] == s) continue;
+                if (seen[v] == -s) { sat = true; break; }
+                seen[v] = s;
+                tmp[k++] = l;
+            }
+            if (sat) continue;
+            if (k == 0) {
+                derivedEmpty = true;
+                break;
+            }
+            if (k == 1) {
+                int u = tmp[0];
                 if (val[u] < 0) {
                     derivedEmpty = true;
                     break;
@@ -146,35 +166,11 @@ public final class RupChecker {
                     baseTrailEnd = pRes;
                 }
             } else {
-                int[] copy = Arrays.copyOf(step, step.length);
+                int[] copy = Arrays.copyOf(tmp, k);
                 int cid = db.size();
                 db.add(copy);
                 addWatch(watches, wLen, copy[0] ^ 1, cid);
                 addWatch(watches, wLen, copy[1] ^ 1, cid);
-                // Re-check if newly added clause is already unit or falsified at base level
-                int unCnt = 0, unLit = 0;
-                boolean sat = false;
-                for (int l : copy) {
-                    if (val[l] > 0) { sat = true; break; }
-                    if (val[l] == 0) { unCnt++; unLit = l; }
-                }
-                if (!sat) {
-                    if (unCnt == 0) {
-                        derivedEmpty = true;
-                        break;
-                    }
-                    if (unCnt == 1) {
-                        val[unLit] = 1;
-                        val[unLit ^ 1] = -1;
-                        trail[baseTrailEnd++] = unLit;
-                        int pRes = propagatePlain(val, trail, baseTrailEnd, baseTrailEnd - 1, db, watches, wLen);
-                        if (pRes < 0) {
-                            derivedEmpty = true;
-                            break;
-                        }
-                        baseTrailEnd = pRes;
-                    }
-                }
             }
         }
         return derivedEmpty;
