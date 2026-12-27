@@ -1,4 +1,4 @@
-(defproject rolling-stones "2.0.2"
+(defproject rolling-stones "2.1.0"
   :description "rolling-stones is a Clojure interface for satisfaction and constraint solving"
   :url "https://github.com/Engelberg/rolling-stones"
   :license {:name "Eclipse Public License"

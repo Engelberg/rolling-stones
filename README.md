@@ -10,14 +10,14 @@ Satisfiability (aka SAT) was the first computer science problem to be proven NP-
 
 New to version 2.0: Rolling Stones can also solve many types of constraint programming problems that operate on integers with finite domains. It does this by compiling the constraints into Boolean formulas and then applying the Java SAT solver. The performance of the SAT solver on constraint programming problems is competitive with pure constraint programming solvers. The major features that are new in 2.0 are noted in the documentation with the v2.0 label.
 
-New to version 2.0.2: Rolling Stones originally was a wrapper for the Sat4j solver, but now ships with its own SAT solver (also written in Java for speed) as the default solver. Sat4j is still available as an option.
+New to version 2.1: Rolling Stones originally was a wrapper for the Sat4j solver, but now ships with its own SAT solver (also written in Java for speed) as the default solver. Sat4j is still available as an option.
 
 ## Usage
 
 Rolling Stones currently requires Clojure 1.9 or higher.
 
 ```
-[rolling-stones "2.0.2"]
+[rolling-stones "2.1.0"]
 
 (require '[rolling-stones.core :as sat :refer [! at-least at-most exactly]])
 ```
@@ -753,7 +753,7 @@ Not every FD constraint can appear inside an arbitrary Boolean formula. **Direct
 ## AI Disclosure
 
 Version 2.0 was primarily written by Gemini Neon, with design direction from me. Incremental solving and unsatisfiable core features were primarily written by Astra 6.3.
-Version 2.0.2 features a new SAT solver written by Gemini Neon.
+Version 2.1.0 features a new SAT solver written by Gemini Neon.
 Version 1.0.3 is the most recent version written without the use of AI.
 
 ## Acknowledgements

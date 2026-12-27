@@ -1,6 +1,6 @@
 # Rolling Stones Change Log
 
-## 2.0.2
+## 2.1.0
 
 * Added Rolling Stones' built-in Java hybrid SAT/Cardinality/Pseudo-Boolean/GF(2)-XOR/Lookahead/Bitsliced-Circuit solver (`:neon`) as the default backend, with [`:solver`](AdvancedTopicsTuningDebugging.md#4-solver-backend-selection-solver) (`:neon` or `:sat4j`) on all solvers and `open-session` calls — plus the dynamic var `rolling-stones.sat/*default-solver*` — so Sat4j 2.3.6 remains available on demand.
 * Added opt-in multicore solving on `:neon` via [`:threads`](AdvancedTopicsTuningDebugging.md#parallel-solving-threads) (positive integer `N` or `:auto`, defaulting to `1`) across all solvers and `open-session` calls, combining delayed cooperative CDCL portfolio search, parallel Lookahead cube-and-conquer, and parallel 64-wide bitsliced circuit evaluation.
