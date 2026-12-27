@@ -655,8 +655,13 @@
   ([idx coll val opts]
    (->FDElement idx (vec coll) val (validate-index-base! opts "fd/element"))))
 
-(defn- validate-table-tuples! [tuples fn-name]
+(defn- validate-table-tuples! [tuples expected-arity fn-name err-msg]
   (mapv (fn [tup]
+          (when (not= (clojure.core/count tup) expected-arity)
+            (throw (ex-info err-msg
+                            {:expected expected-arity
+                             :actual (clojure.core/count tup)
+                             :tuple tup})))
           (mapv (fn [v]
                   (when-not (and (integer? v)
                                  (clojure.core/>= v Long/MIN_VALUE)
@@ -672,13 +677,19 @@
   "Extensional positive table constraint: the tuple of values assigned to exprs
    must be one of tuples (collection of integer vectors)."
   [exprs tuples]
-  (->FDTable (vec exprs) (validate-table-tuples! tuples "fd/table-in") true))
+  (let [ev (vec exprs)]
+    (->FDTable ev (validate-table-tuples! tuples (clojure.core/count ev)
+                                          "fd/table-in" "table-in tuple arity mismatch")
+               true)))
 
 (defn table-notin
   "Extensional negative table constraint: the tuple of values assigned to exprs
    must NOT be any of tuples (collection of integer vectors)."
   [exprs tuples]
-  (->FDTable (vec exprs) (validate-table-tuples! tuples "fd/table-notin") false))
+  (let [ev (vec exprs)]
+    (->FDTable ev (validate-table-tuples! tuples (clojure.core/count ev)
+                                          "fd/table-notin" "table-notin tuple arity mismatch")
+               false)))
 
 ;; Phase 2 & 3 Global Constraints & Desugared Non-Linear Constraints
 (defrecord FDMinConstr [target exprs])
@@ -2087,13 +2098,11 @@
 
 (defn- collect-custom-formula-bools!
   "Discover real user Boolean variables inside a custom IBooleanFormula without registering
-   the formula object itself as a variable."
+   the formula object itself as a variable, even when it wraps FD relations."
   [f acc]
-  (let [dry-ctx (pb/make-compile-ctx)]
-    (try
-      (pb/record-formula-user-bools! f dry-ctx)
-      (reduce conj! acc (persistent! @(:user-bools dry-ctx)))
-      (catch Exception _ acc))))
+  (let [dry-ctx (pb/make-compile-ctx {:fd-collect-only? true})]
+    (pb/record-formula-user-bools! f dry-ctx)
+    (reduce conj! acc (persistent! @(:user-bools dry-ctx)))))
 
 ;; When folding an expression, reuse the variable walk to check arithmetic
 ;; leaves in discarded operands without lowering any of their operations.
@@ -3231,9 +3240,116 @@
 
                ;; Fast path for common Boolean connectives (avoids scanning 15 nonlinear record types first!)
                (sat/not? node)
-               (let [lit (:literal node)
-                     [e' dm1 cs1 ds1] (go lit doms true false)]
-                 [(if (identical? e' lit) node (sat/NOT e')) dm1 cs1 ds1])
+               (if (not guarded?)
+                 (let [[inner neg?] (loop [x (:literal node) odd? true]
+                                      (if (sat/not? x)
+                                        (recur (:literal x) (not odd?))
+                                        [x odd?]))]
+                   (cond
+                     (instance? FDTable inner)
+                     (if (not neg?)
+                       (go inner doms false false)
+                       (let [exprs (:exprs inner)
+                             k (clojure.core/count exprs)
+                             pos? (:positive? inner)
+                             err-msg (if pos? "table-in tuple arity mismatch" "table-notin tuple arity mismatch")
+                             tuples (distinct (:tuples inner))
+                             _ (doseq [t tuples]
+                                 (when (not= (clojure.core/count t) k)
+                                   (throw (ex-info err-msg {:expected k :actual (clojure.core/count t) :tuple t}))))
+                             [es' dm1 cs1 ds1] (desugar-arith-seq exprs doms true)]
+                         (if (empty? ds1)
+                           [(assoc inner :exprs es' :positive? (not pos?)) dm1 cs1 []]
+                           (let [g (fresh-aux-bool)
+                                 def-iff (sat/IFF g (apply sat/AND ds1))]
+                             (if pos?
+                               ;; Direct negation of table-in with partial operands: g => table-notin(es', tuples)
+                               (if (empty? tuples)
+                                 [true dm1 cs1 []]
+                                 (let [ng (sat/NOT g)
+                                       clauses (mapv (fn [t]
+                                                       (apply sat/OR ng
+                                                              (map-indexed (fn [j tv]
+                                                                             (->FDRel :!= (clojure.core/nth es' j) tv))
+                                                                           t)))
+                                                     tuples)]
+                                   [(apply sat/AND clauses) dm1 (conj cs1 def-iff) []]))
+                               ;; Direct negation of table-notin with partial operands: g => table-in(es', tuples)
+                               (cond
+                                 (empty? tuples)
+                                 [(sat/NOT g) dm1 (conj cs1 def-iff) []]
+
+                                 (clojure.core/= (clojure.core/count tuples) 1)
+                                 (let [t (first tuples)
+                                       eqs (mapv (fn [j]
+                                                   (sat/IMP g (->FDRel := (clojure.core/nth es' j)
+                                                                       (clojure.core/nth t j))))
+                                                 (range k))]
+                                   [(apply sat/AND eqs) dm1 (conj cs1 def-iff) []])
+
+                                 :else
+                                 (let [s-vars (mapv (fn [_] (fresh-aux-bool)) tuples)
+                                       at-least-one (apply sat/OR (sat/NOT g) s-vars)
+                                       tup-cs (reduce
+                                                (fn [acc [s t]]
+                                                  (let [acc (conj acc (sat/IMP s g))]
+                                                    (loop [j 0 a acc]
+                                                      (if (clojure.core/< j k)
+                                                        (recur (unchecked-inc j)
+                                                               (conj a (sat/IMP s (->FDRel := (clojure.core/nth es' j)
+                                                                                           (clojure.core/nth t j)))))
+                                                        a))))
+                                                [at-least-one]
+                                                (map vector s-vars tuples))]
+                                   [(apply sat/AND tup-cs) dm1 (conj cs1 def-iff) []])))))))
+
+                     (instance? FDLex inner)
+                     (if (not neg?)
+                       (go inner doms false false)
+                       (let [[xs' dm1 cs1 ds1] (desugar-arith-seq (:xs inner) doms true)
+                             [ys' dm2 cs2 ds2] (desugar-arith-seq (:ys inner) dm1 true)
+                             cs (into cs1 cs2)
+                             ds (into ds1 ds2)
+                             xs-neg ys'
+                             ys-neg xs'
+                             strict-neg? (not (:strict? inner))]
+                         (if (empty? ds)
+                           [(->FDLex xs-neg ys-neg strict-neg?) dm2 cs []]
+                           (let [g (fresh-aux-bool)
+                                 def-iff (sat/IFF g (apply sat/AND ds))
+                                 n (clojure.core/count xs-neg)]
+                             (cond
+                               (zero? n)
+                               [(if strict-neg? (sat/NOT g) true) dm2 (conj cs def-iff) []]
+
+                               (clojure.core/= n 1)
+                               [(sat/IMP g (->FDRel (if strict-neg? :< :<=) (first xs-neg) (first ys-neg)))
+                                dm2 (conj cs def-iff) []]
+
+                               :else
+                               (let [bs (into [g] (repeatedly (dec n) fresh-aux-bool))
+                                     chain-cs
+                                     (loop [i 0 acc (transient [])]
+                                       (let [bi (clojure.core/nth bs i)
+                                             xi (clojure.core/nth xs-neg i)
+                                             yi (clojure.core/nth ys-neg i)]
+                                         (if (clojure.core/= i (dec n))
+                                           (persistent!
+                                             (conj! acc (sat/IMP bi (->FDRel (if strict-neg? :< :<=) xi yi))))
+                                           (let [b-next (clojure.core/nth bs (inc i))]
+                                             (recur (unchecked-inc i)
+                                                    (-> acc
+                                                        (conj! (sat/IMP bi (->FDRel :<= xi yi)))
+                                                        (conj! (sat/OR (sat/NOT bi) (->FDRel :< xi yi) b-next))))))))]
+                                 [(apply sat/AND chain-cs) dm2 (conj cs def-iff) []]))))))
+
+                     :else
+                     (let [lit (:literal node)
+                           [e' dm1 cs1 ds1] (go lit doms true false)]
+                       [(if (identical? e' lit) node (sat/NOT e')) dm1 cs1 ds1])))
+                 (let [lit (:literal node)
+                       [e' dm1 cs1 ds1] (go lit doms true false)]
+                   [(if (identical? e' lit) node (sat/NOT e')) dm1 cs1 ds1]))
 
                (sat/or? node)
                (let [[ls' dm1 cs1 ds1] (desugar-form-seq (:literals node) doms true)]
@@ -5344,9 +5460,9 @@
           _ (doseq [c constraints]
               (when (fd-expr? c)
                 (reject-fd-expr-in-bool-pos! c)))]
-    ;; Sessions and :distinct-by still validate keys on an infeasible model.
+    ;; Sessions, :distinct-by, and fd/stats still preserve declared variable keys on early UNSAT.
     :let [empty-domain? (some (fn [[_ {:keys [dom]}]] (dom-empty? dom)) init-domains)
-          keep-keys? (or (::session/open opts) (some? (:distinct-by opts)))]
+          keep-keys? (or (::session/open opts) (some? (:distinct-by opts)) (::stats-mode? opts))]
     (and empty-domain? (not keep-keys?)) {:unsat? true}
 
     ;; 2. Validate Boolean vs FD variable key disjointness (§8.1)
@@ -6175,6 +6291,10 @@
 ;; ---------------------------------------------------------------------------
 ;; Stage 3: Lowering Relations & Globals via pb/IBooleanFormula
 ;; ---------------------------------------------------------------------------
+
+(defn- fd-collect-only? [ctx]
+  (let [ext (:ext ctx)]
+    (and (map? ext) (true? (:fd-collect-only? ext)))))
 
 (defn- fd-ctx [ctx]
   (let [ext (:ext ctx)]
@@ -8367,21 +8487,33 @@
 (extend-protocol pb/IBooleanFormula
   FDRel
   (post-formula [this ctx polarity]
-    (post-fd-rel! this ctx polarity))
+    (if (fd-collect-only? ctx)
+      (pb/record-formula-user-bools! this ctx)
+      (post-fd-rel! this ctx polarity)))
   (reify-formula [this ctx polarity]
-    (reify-fd-rel! this ctx polarity))
+    (if (fd-collect-only? ctx)
+      (do (pb/record-formula-user-bools! this ctx) (pb/fresh-aux! ctx))
+      (reify-fd-rel! this ctx polarity)))
 
   FDMember
   (post-formula [this ctx polarity]
-    (pb/post-formula (member->formula this ctx) ctx polarity))
+    (if (fd-collect-only? ctx)
+      (pb/record-formula-user-bools! this ctx)
+      (pb/post-formula (member->formula this ctx) ctx polarity)))
   (reify-formula [this ctx polarity]
-    (pb/reify-formula (member->formula this ctx) ctx polarity))
+    (if (fd-collect-only? ctx)
+      (do (pb/record-formula-user-bools! this ctx) (pb/fresh-aux! ctx))
+      (pb/reify-formula (member->formula this ctx) ctx polarity)))
 
   FDCount
   (post-formula [this ctx polarity]
-    (pb/post-formula (count->rel this) ctx polarity))
+    (if (fd-collect-only? ctx)
+      (pb/record-formula-user-bools! this ctx)
+      (pb/post-formula (count->rel this) ctx polarity)))
   (reify-formula [this ctx polarity]
-    (pb/reify-formula (count->rel this) ctx polarity))
+    (if (fd-collect-only? ctx)
+      (do (pb/record-formula-user-bools! this ctx) (pb/fresh-aux! ctx))
+      (pb/reify-formula (count->rel this) ctx polarity)))
 
   FDAllDifferent
   (post-formula [this ctx polarity]
@@ -8423,11 +8555,8 @@
       (if pos?
         (post-table-in! this ctx)
         (post-table-notin! this ctx))))
-  (reify-formula [this ctx polarity]
-    (if (clojure.core/= 1 (clojure.core/count (:exprs this)))
-      (let [m (->FDMember (first (:exprs this)) (into (sorted-set) (map first) (:tuples this)))]
-        (pb/reify-formula (if (:positive? this) m (sat/NOT m)) ctx polarity))
-      (throw (ex-info "Reified table-in/table-notin is not yet supported" {:constraint this}))))
+  (reify-formula [this _ctx _polarity]
+    (throw (ex-info "Reified table-in/table-notin is not supported" {:constraint this})))
 
   FDMinConstr
   (post-formula [this ctx _polarity]
@@ -8456,29 +8585,8 @@
   FDLex
   (post-formula [this ctx polarity]
     (post-lex! this ctx polarity))
-  (reify-formula [this ctx polarity]
-    (let [xs (:xs this)
-          ys (:ys this)
-          strict? (:strict? this)
-          n (clojure.core/count xs)]
-      (cond
-        (zero? n) (not strict?)
-        (clojure.core/= n 1)
-        (pb/reify-formula (->FDRel (if strict? :< :<=) (first xs) (first ys)) ctx polarity)
-        :else
-        (loop [i (dec (dec n))
-               acc (pb/reify-formula (->FDRel (if strict? :< :<=)
-                                              (clojure.core/nth xs (dec n))
-                                              (clojure.core/nth ys (dec n)))
-                                     ctx polarity)]
-          (if (neg? i)
-            acc
-            (let [xi (clojure.core/nth xs i)
-                  yi (clojure.core/nth ys i)]
-              (recur (dec i)
-                     (pb/reify-formula (sat/OR (->FDRel :< xi yi)
-                                               (sat/AND (->FDRel := xi yi) acc))
-                                       ctx polarity))))))))
+  (reify-formula [this _ctx _polarity]
+    (throw (ex-info "Reified lex</lex<= is not supported" {:constraint this})))
 
   FDDisjunctive
   (post-formula [this ctx polarity]
@@ -8541,10 +8649,13 @@
     (throw (ex-info "Reified value-precede is not supported" {:constraint this}))))
 
 (defn- validate-and-collect-fd-arith! [expr ctx]
-  (let [{:keys [domains]} (fd-ctx ctx)
-        lin (flatten-linear-expr expr domains)]
-    (doseq [[_ bexpr] (:bool-terms lin)]
-      (pb/record-formula-user-bools! bexpr ctx))))
+  (if (fd-collect-only? ctx)
+    (doseq [b (persistent! (collect-bool-vars-in-fd-arg expr (transient #{})))]
+      (pb/record-user-bool! ctx b))
+    (let [{:keys [domains]} (fd-ctx ctx)
+          lin (flatten-linear-expr expr domains)]
+      (doseq [[_ bexpr] (:bool-terms lin)]
+        (pb/record-formula-user-bools! bexpr ctx)))))
 
 (extend-protocol pb/IUserBoolCollector
   DomainDecl
@@ -9318,7 +9429,7 @@
 
 (defn- compile-with-stats [constraints opts]
   (let [t0 (System/nanoTime)
-        compiled (compile-fd-problem constraints opts)
+        compiled (compile-fd-problem constraints (assoc opts ::stats-mode? true))
         elapsed (/ (double (clojure.core/- (System/nanoTime) t0)) 1e6)]
     [compiled (compiled-stats compiled opts elapsed)]))
 

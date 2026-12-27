@@ -144,14 +144,34 @@
   [a b]
   (quot (+' a (dec' b)) b))
 
+(defn- checked-int-lit ^long [l]
+  (if (and (instance? Long l)
+           (let [v (.longValue ^Long l)]
+             (and (not (zero? v))
+                  (clojure.core/>= v (clojure.core/- Integer/MAX_VALUE))
+                  (clojure.core/<= v Integer/MAX_VALUE))))
+    (.longValue ^Long l)
+    (if (and (integer? l)
+             (not (zero? l))
+             (clojure.core/>= l (clojure.core/- Integer/MAX_VALUE))
+             (clojure.core/<= l Integer/MAX_VALUE))
+      (long l)
+      (throw (ex-info (str "Expected a non-zero 32-bit integer literal, got " (pr-str l))
+                      {:literal l})))))
+
 (defn- ^VecInt vec-int [coll]
   (if (vector? coll)
     (let [n (count coll)
           arr (int-array n)]
       (dotimes [i n]
-        (aset arr i (int (nth coll i))))
+        (aset arr i (int (checked-int-lit (nth coll i)))))
       (VecInt. arr))
-    (VecInt. (int-array coll))))
+    (let [v (vec coll)
+          n (count v)
+          arr (int-array n)]
+      (dotimes [i n]
+        (aset arr i (int (checked-int-lit (nth v i)))))
+      (VecInt. arr))))
 
 (defn- ^Vec vec-bigint [coll]
   (let [^"[Ljava.math.BigInteger;" arr (into-array BigInteger (map ->bigint coll))]
@@ -1862,7 +1882,7 @@
     (or (clojure.core/<= n 1)
         (loop [xs (seq lits) seen (transient #{})]
           (if xs
-            (let [v (int-var-fn (int (first xs)))]
+            (let [v (int-var-fn (int (checked-int-lit (first xs))))]
               (if (contains? seen v)
                 false
                 (recur (next xs) (conj! seen v))))
@@ -1873,6 +1893,52 @@
 
 (declare add-norm-pb-to-solver!)
 
+(defn- add-pb-to-sat-solver!
+  "Pure-CNF BDD encoding of a normalized positive-coeff PB inequality sum(c_i * l_i) >= rhs
+   for plain ISolver instances (e.g. lazy cardinality cuts with repeated variables on Sat4j MiniSat)."
+  [^ISolver solver {:keys [terms rhs]}]
+  (let [n (count terms)
+        suf (long-array (inc n))]
+    (loop [i (dec n) acc (long 0)]
+      (when (clojure.core/>= i 0)
+        (let [s (+ acc (long (first (nth terms i))))]
+          (aset suf i s)
+          (recur (dec i) s))))
+    (let [^java.util.HashMap memo (java.util.HashMap.)
+          build (fn build [^long i ^long rem]
+                  (cond
+                    (clojure.core/<= rem 0) true
+                    (clojure.core/> rem (aget suf i)) false
+                    (clojure.core/== i (dec n)) (int (checked-int-lit (second (nth terms i))))
+                    :else
+                    (let [k [i rem]
+                          cached (.get memo k)]
+                      (if (some? cached)
+                        cached
+                        (let [[c l] (nth terms i)
+                              li (int (checked-int-lit l))
+                              hi (build (inc i) (- rem (long c)))
+                              lo (build (inc i) rem)
+                              res (cond
+                                    (clojure.core/= hi lo) lo
+                                    (and (true? hi) (false? lo)) li
+                                    :else
+                                    (let [v (.nextFreeVarId solver true)
+                                          nv (- v)]
+                                      (if (false? lo)
+                                        (.addClause solver (vec-int [nv li]))
+                                        (.addClause solver (vec-int [nv li (int lo)])))
+                                      (when-not (true? hi)
+                                        (.addClause solver (vec-int [nv (- li) (int hi)])))
+                                      v))]
+                          (.put memo k res)
+                          res)))))
+          root (build 0 (long rhs))]
+      (cond
+        (false? root) (throw (ContradictionException. "Contradiction on normalized PB cut"))
+        (true? root) nil
+        :else (.addClause solver (vec-int [(int root)]))))))
+
 (defn- add-card-to-solver! [^ISolver solver constraint]
   (let [raw-lits (:literals constraint)
         cnt (count raw-lits)
@@ -1880,7 +1946,7 @@
         t (:type constraint)]
     (if-not (distinct-int-vars? raw-lits)
       (let [op (case t :at-most :<= :at-least :>= :exactly :=)
-            pbc (sat/->PBConstraint op (mapv (fn [l] [1 (int l)]) raw-lits) k-num)
+            pbc (sat/->PBConstraint op (mapv (fn [l] [1 (int (checked-int-lit l))]) raw-lits) k-num)
             norm (normalize-pb-constraint pbc int-var-fn int-neg?-fn int-negate-fn)]
         (cond
           (clojure.core/= norm :tautology) nil
@@ -1890,13 +1956,19 @@
           (doseq [nr norm]
             (let [ts (:terms nr)
                   rhs (:rhs nr)]
-              (if (every? (fn [[c _]] (clojure.core/= c 1)) ts)
+              (cond
+                (every? (fn [[c _]] (clojure.core/= c 1)) ts)
                 (let [ls (mapv (fn [[_ l]] (int l)) ts)]
                   (cond
                     (clojure.core/= rhs 1) (.addClause solver (vec-int ls))
                     (clojure.core/= rhs (count ls)) (doseq [l ls] (.addClause solver (vec-int [l])))
                     :else (.addAtLeast solver (vec-int ls) (int rhs))))
-                (add-norm-pb-to-solver! ^IPBSolver solver nr))))))
+
+                (instance? IPBSolver solver)
+                (add-norm-pb-to-solver! ^IPBSolver solver nr)
+
+                :else
+                (add-pb-to-sat-solver! solver nr))))))
       (case t
         :at-most
         (cond
@@ -1977,7 +2049,7 @@
                             b))]
           (loop [i 0]
             (when (clojure.core/< i n)
-              (aset buf i (.intValue ^Number (.nth v i)))
+              (aset buf i (int (checked-int-lit (.nth v i))))
               (recur (unchecked-inc i))))
           (.addClauseArray solver buf n))
         (.addClause solver (vec-int cl))))))
@@ -2005,11 +2077,11 @@
           (let [^IPersistentVector v lits]
             (loop [i 0]
               (when (clojure.core/< i n)
-                (aset arr i (.intValue ^Number (.nth v i)))
+                (aset arr i (int (checked-int-lit (.nth v i))))
                 (recur (unchecked-inc i)))))
           (loop [xs (seq lits) i 0]
             (when xs
-              (aset arr i (int (first xs)))
+              (aset arr i (int (checked-int-lit (first xs))))
               (recur (next xs) (unchecked-inc i)))))
         (case t
           :at-most (.addAtMostArray solver arr n k)

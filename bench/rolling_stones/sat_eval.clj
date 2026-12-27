@@ -81,48 +81,61 @@
               :else
               (let [next-cur
                     (reduce (fn [c tok]
-                              (let [n (Integer/parseInt tok)]
+                              (let [n (Long/parseLong tok)]
                                 (if (zero? n)
                                   (do (conj! clauses (persistent! c))
                                       (transient []))
-                                  (let [a (Math/abs n)]
-                                    (when (> a @max-v) (vreset! max-v a))
-                                    (conj! c n)))))
+                                  (do
+                                    (when (or (< n (- Integer/MAX_VALUE)) (> n Integer/MAX_VALUE))
+                                      (throw (ex-info (str "DIMACS literal out of valid 32-bit signed range: " n)
+                                                      {:path (str path) :literal n})))
+                                    (let [ni (int n)
+                                          a (Math/abs ni)]
+                                      (when (> a @max-v) (vreset! max-v a))
+                                      (conj! c ni))))))
                             cur
                             (str/split line #"\s+"))]
                 (recur (next lines) next-cur)))))))))
 
+(defn- valid-dimacs-lit? [lit num-vars]
+  (and (integer? lit)
+       (not (zero? lit))
+       (>= lit (- Integer/MAX_VALUE))
+       (<= lit Integer/MAX_VALUE)
+       (or (nil? num-vars)
+           (<= (Math/abs (long lit)) (long num-vars)))))
+
 (defn verify-cnf-model
-  "Verify that `model` is a consistent assignment (no 0, no contradictory v and -v)
-   and satisfies every clause in `clauses` via an explicitly supplied literal.
-   When `num-vars` is provided, also requires every variable 1..num-vars to be assigned."
+  "Verify that `model` is a consistent assignment (no 0, no contradictory v and -v, all valid
+   32-bit DIMACS IDs within 1..num-vars when supplied) and satisfies every clause in `clauses`
+   via an explicitly supplied literal. When `num-vars` is provided, also requires every variable
+   1..num-vars to be assigned and every clause literal to fall in 1..num-vars."
   ([clauses model] (verify-cnf-model clauses model nil))
   ([clauses model num-vars]
    (let [assigned (reduce (fn [m lit]
-                            (if-not (integer? lit)
+                            (if-not (valid-dimacs-lit? lit num-vars)
                               (reduced ::invalid)
-                              (let [li (int lit)]
-                                (if (zero? li)
+                              (let [li (int lit)
+                                    v (Math/abs li)
+                                    sign (pos? li)
+                                    prev (get m v)]
+                                (if (and (some? prev) (not= prev sign))
                                   (reduced ::invalid)
-                                  (let [v (Math/abs li)
-                                        sign (pos? li)
-                                        prev (get m v)]
-                                    (if (and (some? prev) (not= prev sign))
-                                      (reduced ::invalid)
-                                      (assoc m v sign)))))))
+                                  (assoc m v sign)))))
                           {}
                           model)]
      (and (not= assigned ::invalid)
           (or (nil? num-vars)
               (every? #(contains? assigned %) (range 1 (inc (int num-vars)))))
           (every? (fn [cl]
-                    (some (fn [l]
-                            (let [li (int l)
-                                  v (Math/abs li)
-                                  want (pos? li)
-                                  actual (get assigned v)]
-                              (and (some? actual) (= actual want))))
-                          cl))
+                    (and (every? #(valid-dimacs-lit? % num-vars) cl)
+                         (some (fn [l]
+                                 (let [li (int l)
+                                       v (Math/abs li)
+                                       want (pos? li)
+                                       actual (get assigned v)]
+                                   (and (some? actual) (= actual want))))
+                               cl)))
                   clauses)))))
 
 ;; ---------------------------------------------------------------------------

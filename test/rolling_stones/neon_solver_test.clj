@@ -2058,3 +2058,133 @@
     (is (= {:opt-mode :pb-binary :solver :pb :objective-terms 59}
            (select-keys (fd/stats [(fd/in :x 0 576460752303423487)] {:minimize :x :solver :neon})
                         [:opt-mode :solver :objective-terms])))))
+
+(deftype ^:private Bugs5MixedFormula [f]
+  pb/IBooleanFormula
+  (post-formula [_ ctx p] (pb/post-formula f ctx p))
+  (reify-formula [_ ctx p] (pb/reify-formula f ctx p)))
+
+(deftest audit9-bugs45-regression-test
+  (testing "Bugs #41: FDTable rejects mismatched tuple arity eagerly and remains non-reifiable consistently"
+    (doseq [ctor [fd/table-in fd/table-notin]
+            bad-tuples [[[1 2]] [[]] [[1] [1 2]]]]
+      (is (thrown-with-msg? ExceptionInfo #"tuple arity mismatch"
+                            (ctor [:x] bad-tuples))))
+    ;; Embedded reification of table-in/table-notin/lex</lex<= is consistently rejected (per README)
+    (doseq [solver [:neon :sat4j]]
+      (is (thrown-with-msg? ExceptionInfo #"Reified table-in/table-notin is not supported"
+                            (fd/solutions [(fd/in :x 0 2) (OR :b (fd/table-in [:x] [[1]]))] {:solver solver})))
+      (is (thrown-with-msg? ExceptionInfo #"Reified table-in/table-notin is not supported"
+                            (fd/solutions [(fd/in :x 0 2) (OR :b (fd/table-notin [:x] [[1]]))] {:solver solver})))
+      (is (thrown-with-msg? ExceptionInfo #"Reified lex</lex<= is not supported"
+                            (fd/solutions [(fd/in :x 0 2) (OR :b (fd/lex< [:x] [1]))] {:solver solver})))))
+
+  (testing "Bugs #42: Lazy cardinality cut with repeated literals works on both Sat4j and Neon"
+    (let [ir {:num-vars 2 :clauses [[1 2] [1 -2]]}
+          cut (at-most 1 [1 1 2])]
+      (doseq [solver [:sat4j :neon]]
+        ;; Initially present vs added lazily (UNSAT)
+        (is (nil? (pb/solve-ir (assoc ir :cards [cut]) {:solver solver})))
+        (is (= [] (vec (pb/solutions-ir (assoc ir :cards [cut]) {:solver solver}))))
+        (let [opts {:solver solver
+                    :lazy-cuts-fn (fn [m] (when (some #{1} m) {:cards [cut]}))}]
+          (is (nil? (pb/solve-ir ir opts)))
+          (is (= [] (vec (pb/solutions-ir ir opts)))))
+        ;; Multi-variable repeated-literal cut exercising BDD aux vars on Sat4j MiniSat:
+        ;; 2*x1 + x2 + x3 <= 2, checked both initially present and lazily added
+        (let [ir3 {:num-vars 3 :clauses [[1 2 3]]}
+              cut3 (at-most 2 [1 1 2 3])
+              expected (set (map :model (pb/solutions-ir (assoc ir3 :cards [cut3]) {:solver solver})))
+              cut3-violated? (fn [m]
+                               (let [pos (set (filter pos? m))]
+                                 (> (+ (if (pos 1) 2 0) (if (pos 2) 1 0) (if (pos 3) 1 0)) 2)))
+              opts3 {:solver solver
+                     :lazy-cuts-fn (fn [m] (when (cut3-violated? m) {:cards [cut3]}))}
+              one-shot (pb/solve-ir ir3 opts3)
+              all-lazy (set (map :model (pb/solutions-ir ir3 opts3)))]
+          (is (= 4 (count expected)))
+          (is (contains? expected (:model one-shot)))
+          (is (= expected all-lazy))))))
+
+  (testing "Bugs #43: Direct negation of multi-column FDTable and FDLex preserves undefined partial-operand branches"
+    (doseq [solver [:neon :sat4j]]
+      (let [p-in   (fd/table-in [(fd/quot 2 :x) :y] [[2 1]])
+            p-out  (fd/table-notin [(fd/quot 2 :x) :y] [[2 1]])
+            p-col2 (fd/table-in [:y (fd/quot 2 :x)] [[1 2]])
+            p-out2 (fd/table-notin [:y (fd/quot 2 :x)] [[1 2]])]
+        ;; Only {:x 1 :y 1} satisfies p-in; its negation accepts the other 3 (including both x=0)
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 0}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! p-in)] {:solver solver}))))
+        ;; Only {:x 1 :y 0} satisfies p-out (defined AND not [2 1]); its negation accepts the other 3
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! p-out)] {:solver solver}))))
+        ;; Partial operand in second column (both polarities)
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 0}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! p-col2)] {:solver solver}))))
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! p-out2)] {:solver solver}))))
+        ;; Multi-tuple negated table-notin with partial operand
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 1} {:x 2 :y 0}}
+               (set (fd/solutions [(fd/in :x 0 2) (fd/in :y 0 1)
+                                   (! (fd/table-notin [(fd/quot 2 :x) :y] [[2 1] [1 0]]))]
+                                  {:solver solver}))))
+        ;; Empty tuple list with partial operand
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                                   (! (fd/table-notin [(fd/quot 2 :x) :y] []))]
+                                  {:solver solver}))))
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 0} {:x 1 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                                   (! (fd/table-in [(fd/quot 2 :x) :y] []))]
+                                  {:solver solver}))))
+        ;; Double and triple direct negation
+        (is (= #{{:x 1 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! (! p-in))] {:solver solver}))))
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 0}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1) (! (! (! p-in)))] {:solver solver}))))
+        ;; Two-column FDLex direct negation with partial operand
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1} {:x 1 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                                   (! (fd/lex< [(fd/quot 2 :x) :y] [2 1]))]
+                                  {:solver solver}))))
+        (is (= #{{:x 0 :y 0} {:x 0 :y 1}}
+               (set (fd/solutions [(fd/in-all [:x :y] 0 1)
+                                   (! (fd/lex<= [(fd/quot 2 :x) :y] [2 1]))]
+                                  {:solver solver})))))))
+
+  (testing "Bugs #45: Direct integer IR validates literal IDs consistently across vectors, seqs, cards, and backends"
+    (doseq [solver [:neon :sat4j]
+            bad [4294967297 Long/MAX_VALUE -4294967295 Integer/MIN_VALUE 0 1.5]]
+      (is (thrown-with-msg? ExceptionInfo #"32-bit integer literal"
+                            (pb/solve-ir {:num-vars 1 :clauses [[bad]]} {:solver solver})))
+      (is (thrown-with-msg? ExceptionInfo #"32-bit integer literal"
+                            (pb/solve-ir {:num-vars 1 :clauses [(list bad)]} {:solver solver})))
+      (is (thrown-with-msg? ExceptionInfo #"32-bit integer literal"
+                            (pb/solve-ir {:num-vars 1 :clauses [] :cards [(at-least 1 [bad 1])]} {:solver solver})))))
+
+  (testing "Bugs #46: FD constant folding discovers Booleans inside custom formulas wrapping FD relations"
+    (doseq [solver [:neon :sat4j]
+            p [(AND (fd/= :x 1) :b)
+               (AND :b (fd/= :x 1))
+               (OR (fd/= :x 1) :b)]]
+      (let [f (Bugs5MixedFormula. p)
+            expected (set (fd/solutions [(fd/in :x 0 1) (fd/= (fd/nvalue [(fd/bool->int p)]) 1)]
+                                        {:solver solver}))
+            actual   (set (fd/solutions [(fd/in :x 0 1) (fd/= (fd/nvalue [(fd/bool->int f)]) 1)]
+                                        {:solver solver}))
+            proj     (set (fd/solutions [(fd/in :x 0 1) (fd/= (fd/nvalue [(fd/bool->int f)]) 1)]
+                                        {:solver solver :distinct-by [:b]}))]
+        (is (= 4 (count expected)))
+        (is (= expected actual))
+        (is (= #{{:b false} {:b true}} (set (map #(select-keys % [:b]) proj)))))))
+
+  (testing "Bugs #47: Standalone fd/stats preserves declared :fd-vars and :bool-vars on early UNSAT"
+    (doseq [m [[(fd/in :x 0 1) (fd/bool :b) (fd/= :x 2)]
+               [(fd/in :x []) (fd/bool :b)]]]
+      (let [fields [:unsat? :fd-vars :bool-vars :sat-vars :total-constraints]
+            st-standalone (select-keys (fd/stats m) fields)]
+        (with-open [ss (core/open-session fd/solve m)]
+          (let [st-session (select-keys (core/stats ss) fields)]
+            (is (= {:unsat? true :fd-vars 1 :bool-vars 1 :sat-vars 0 :total-constraints 0}
+                   st-standalone))
+            (is (= st-session st-standalone))))))))
