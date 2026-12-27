@@ -2187,4 +2187,41 @@
           (let [st-session (select-keys (core/stats ss) fields)]
             (is (= {:unsat? true :fd-vars 1 :bool-vars 1 :sat-vars 0 :total-constraints 0}
                    st-standalone))
-            (is (= st-session st-standalone))))))))
+            (is (= st-session st-standalone)))))))
+
+  (testing "Bugs #48: CoreGuidedOpt clears private assumption cores and subsequent public cores still work"
+    (let [vec-int->vec (fn [^org.sat4j.specs.IVecInt v]
+                         (mapv #(.get v %) (range (.size v))))]
+      ;; Binary PB (mode 1) and :auto with weight > 64 leave the solver satisfiable;
+      ;; private guard core must be cleared, and a follow-up public assumption -1 must yield [-1].
+      (doseq [n [1 63 64]
+              [mode w] [[1 10] [0 100]]]
+        (let [s (NeonSolver.)]
+          (dotimes [i n] (.registerLiteral s (inc i)))
+          (.addClauseArray s (int-array [1]) 1)
+          (let [r (CoreGuidedOpt/optimize s (int-array [1]) (long-array [w]) 1 mode 0 0 false nil)
+                expl (.unsatExplanation s)]
+            (is (true? (.optimal r)))
+            (is (= w (.objective r)))
+            (is (= [] (vec-int->vec expl))))
+          (is (false? (.isSatisfiable s (VecInt. (int-array [-1])))))
+          (is (= [-1] (vec-int->vec (.unsatExplanation s))))))
+      ;; Linear PB (mode 2) permanently constrains obj <= bestObj-1 (making the solver UNSAT),
+      ;; so unsatExplanation after optimization and after any follow-up assumption query is empty [].
+      (doseq [n [1 63]]
+        (let [s (NeonSolver.)]
+          (dotimes [i n] (.registerLiteral s (inc i)))
+          (.addClauseArray s (int-array [1]) 1)
+          (let [r (CoreGuidedOpt/optimize s (int-array [1]) (long-array [10]) 1 2 0 0 false nil)]
+            (is (true? (.optimal r)))
+            (is (= 10 (.objective r)))
+            (is (= [] (vec-int->vec (.unsatExplanation s)))))
+          (is (false? (.isSatisfiable s (VecInt. (int-array [-1])))))
+          (is (= [] (vec-int->vec (.unsatExplanation s))))))
+      ;; Early timeout exit also clears any private explanation
+      (let [s (NeonSolver.)]
+        (dotimes [i 63] (.registerLiteral s (inc i)))
+        (.addClauseArray s (int-array [1]) 1)
+        (let [r (CoreGuidedOpt/optimize s (int-array [1]) (long-array [10]) 1 1 1 1 true nil)]
+          (is (= [] (vec-int->vec (.unsatExplanation s))))
+          (is (or (.optimal r) (.timedOut r))))))))

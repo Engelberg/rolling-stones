@@ -84,7 +84,11 @@ public final class CoreGuidedOpt {
                                      int mode, long timeoutMs, long maxConflicts,
                                      boolean allowSuboptimal, LazyCutCallback lazyCb) {
         CoreGuidedOpt opt = new CoreGuidedOpt(solver, timeoutMs, maxConflicts, allowSuboptimal, lazyCb);
-        return opt.run(extLits, coeffs, len, mode);
+        try {
+            return opt.run(extLits, coeffs, len, mode);
+        } finally {
+            solver.clearUnsatExplanation();
+        }
     }
 
     private long remainingNanos() {

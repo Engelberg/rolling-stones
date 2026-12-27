@@ -256,6 +256,10 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
         cachedModelEpoch = -1L;
     }
 
+    void clearUnsatExplanation() {
+        engine.unsatCore = CdclEngine.EMPTY_INT;
+    }
+
     private boolean hasActiveModel() {
         return hasModel && engine.lastSolveWasSat && !engine.inconsistent;
     }
@@ -869,11 +873,22 @@ public final class NeonSolver implements IPBSolver, ICDCL<DataStructureFactory> 
     @Override
     public IVecInt unsatExplanation() {
         int[] core = engine.unsatCore;
-        int[] ext = new int[core.length];
-        for (int i = 0; i < core.length; i++) {
-            ext[i] = intLitToExt(core[i]);
+        if (core == null || core.length == 0) {
+            return new VecInt();
         }
-        return new VecInt(ext);
+        int[] ext = new int[core.length];
+        int out = 0;
+        for (int i = 0; i < core.length; i++) {
+            int intLit = core[i];
+            int iv = intLit >>> 1;
+            if (iv > 0 && iv < intToExt.length) {
+                int extVar = intToExt[iv];
+                if (extVar != 0) {
+                    ext[out++] = (intLit & 1) == 0 ? extVar : -extVar;
+                }
+            }
+        }
+        return out == ext.length ? new VecInt(ext) : new VecInt(Arrays.copyOf(ext, out));
     }
 
     // -----------------------------------------------------------------------
